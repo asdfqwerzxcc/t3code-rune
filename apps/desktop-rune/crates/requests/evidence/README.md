@@ -145,8 +145,9 @@ Second gate findings (round 2):
   questions; log in `integration-review.log` (`INTEGRATION_EXIT=0`, `INTEGRATION PASS`). Scene
   captures remain supplemental rendering evidence.
 - Single-select no auto-submit (4): `a_single_select_review_choice_waits_for_submit` (answer unit,
-  `settles` false) and `a_single_select_review_option_does_not_auto_submit` (Rune runtime: click
-  keeps the card open, reveals `note-design-0` and `Submit answer`, with no failed auto-submit).
+  `settles` false — fails on pre-fix code) and `a_single_select_review_option_does_not_auto_submit`
+  (Rune runtime: clicking `option-0` keeps the card open, reveals `note-design-0` and the
+  `Submit answer` button, with no error alert).
 - Existing pending item hydration (5): `hydrating_review_history_completes_an_existing_pending_item`
   (shim: pending item + dialog + request become one completed read-only item with the persisted
   answer/version; dialog and pending request cleared).
@@ -267,6 +268,14 @@ showing the empty composer) and removed as uninformative; `capture-submit-light.
 9. Round 2 compile: the new shim hydration test compared `item.id` with `Option<String>` from
    `on_dialog`; fixed to `item_id.as_deref()`, test suites green. The real integration harness first
    passed on its first run after the fixes (`STEP 1..7 ok`, `INTEGRATION PASS`, `INTEGRATION_EXIT=0`).
+10. Round 2 failing-first (`failing-first-round2.log`, against `3eba728`): host reissue test saw
+    two pending dialogs (`left: 2, right: 1`); deletion test failed `delete_thread forgets the
+    review`; cancel-without-cardVersion probe returned `stale review card: ... older version`;
+    shim hydration left the existing item `pending` instead of `completed`; requests unit test
+    failed `clicking a review option never auto-submits`. In the headless Rune `Runtime` the
+    pre-fix runtime probe did not observe the `after()` timer firing, so the load-bearing
+    no-auto-submit assertion is the answer unit test; the runtime test still covers the card
+    staying open with its note field and Submit button.
 
 ## Real host+shim integration (round 2)
 

@@ -219,9 +219,9 @@ fn a_single_select_review_option_does_not_auto_submit() {
     }
     rt.click("option-0");
     rt.settle_all();
-    // Past the old 200 ms settle delay: the card must still be open, with its note field and
-    // explicit Submit button, and no failed auto-submit.
-    for _ in 0..40 {
+    std::thread::sleep(std::time::Duration::from_millis(350));
+    rt.settle_all();
+    for _ in 0..10 {
         rt.frame(1.0 / 60.0);
     }
     assert!(has(&rt, "option-0"), "the card stays open after picking a single-select option");
@@ -232,7 +232,7 @@ fn a_single_select_review_option_does_not_auto_submit() {
         "the footer waits for the person to submit"
     );
     assert!(
-        rt.elements().iter().all(|el| el.text.as_deref() != Some("Failed to submit user input.")),
-        "picking did not attempt a submission"
+        rt.elements().iter().all(|el| el.role != "alert"),
+        "picking did not attempt a submission (no error alert)"
     );
 }
