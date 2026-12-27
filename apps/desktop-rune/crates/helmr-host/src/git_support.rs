@@ -355,14 +355,7 @@ fn provider_for_remote(url: &str) -> Option<Value> {
             json!({ "kind": "github", "name": "GitHub", "baseUrl": "https://github.com" }),
         );
     }
-    let remote = crate::gitlab::parse_gitlab_remote(url)?;
-    let hostname = remote.host.split(':').next().unwrap_or("").to_ascii_lowercase();
-    let name = if hostname == "gitlab.com" { "GitLab" } else { "GitLab Self-Hosted" };
-    Some(json!({
-        "kind": "gitlab",
-        "name": name,
-        "baseUrl": format!("https://{}", remote.host),
-    }))
+    crate::gitlab::provider_for_remote_url(url)
 }
 
 fn upstream_of(root: &Path) -> Option<String> {

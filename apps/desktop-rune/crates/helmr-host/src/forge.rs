@@ -22,8 +22,10 @@ pub enum Forge {
 /// The provider for a checkout: its `origin` when that remote is recognized, otherwise the first
 /// GitHub remote (the behavior HelmR already had), otherwise the first GitLab remote. Unlabelled
 /// hosts count as GitLab only when `glab auth status` reports a login for them.
-pub fn resolve(root: &Path) -> Result<Option<Forge>, String> {
-    let remotes = gitlab::git_remotes(root)?;
+fn resolve_remotes(
+    remotes: Vec<(String, String)>,
+    auth: &dyn Fn() -> Vec<String>,
+) -> Option<Forge> {
     let mut parsed: Vec<(String, Option<Forge>, Option<gitlab::RemoteCandidate>)> = Vec::new();
     for (name, url) in remotes {
         let github = github::parse_github_remote(&url).map(|repository| {
@@ -37,29 +39,41 @@ pub fn resolve(root: &Path) -> Result<Option<Forge>, String> {
         };
         parsed.push((name, github.or(labelled), candidate));
     }
-    if parsed.iter().any(|(_, _, candidate)| candidate.is_some()) {
-        let authenticated = gitlab::authenticated_hosts();
-        for (_, forge, candidate) in parsed.iter_mut() {
-            if forge.is_none()
-                && let Some(candidate) = candidate
-                && let Some(remote) = gitlab::refine_unknown_remote(candidate, &authenticated)
-            {
-                *forge = Some(Forge::GitLab(remote));
-            }
-        }
+    // A recognised origin wins outright, without consulting glab auth state.
+    if let Some((_, Some(forge), _)) = parsed.iter().find(|(name, _, _)| name == "origin") {
+        return Some(forge.clone());
     }
-    if let Some(origin) = parsed.iter().find(|(name, _, _)| name == "origin")
-        && origin.1.is_some()
-    {
-        return Ok(origin.1.clone());
+    let mut authenticated: Option<Vec<String>> = None;
+    if let Some((_, None, Some(candidate))) = parsed.iter().find(|(name, _, _)| name == "origin") {
+        let known = authenticated.get_or_insert_with(auth);
+        if let Some(remote) = gitlab::refine_unknown_remote(candidate, known) {
+            return Some(Forge::GitLab(remote));
+        }
     }
     if let Some(github) = parsed.iter().find_map(|(_, forge, _)| match forge {
         Some(Forge::GitHub(remote)) => Some(Forge::GitHub(remote.clone())),
         _ => None,
     }) {
-        return Ok(Some(github));
+        return Some(github);
     }
-    Ok(parsed.into_iter().find_map(|(_, forge, _)| forge))
+    if let Some(forge) = parsed.iter().find_map(|(_, forge, _)| forge.clone()) {
+        return Some(forge);
+    }
+    if parsed.iter().any(|(_, _, candidate)| candidate.is_some()) {
+        let known = authenticated.get_or_insert_with(auth);
+        for (_, _, candidate) in &parsed {
+            if let Some(candidate) = candidate
+                && let Some(remote) = gitlab::refine_unknown_remote(candidate, known)
+            {
+                return Some(Forge::GitLab(remote));
+            }
+        }
+    }
+    None
+}
+
+pub fn resolve(root: &Path) -> Result<Option<Forge>, String> {
+    Ok(resolve_remotes(gitlab::git_remotes(root)?, &gitlab::authenticated_hosts))
 }
 
 pub fn repository_identity_for(root: &Path) -> Option<Value> {
@@ -211,6 +225,15 @@ pub fn handle(projects: &[Project], request: &Value) -> Value {
         let github_reply = github::handle(projects, &github_req);
         let gitlab_reply = gitlab::handle(projects, &gitlab_req);
         return merge_replies(github_reply, gitlab_reply);
+    }
+    if let Some(id) = request.get("projectId").and_then(Value::as_str).filter(|id| !id.is_empty())
+        && !projects.iter().any(|project| project.id == id)
+    {
+        return json!({
+            "ok": false,
+            "reason": "not-found",
+            "message": format!("No project with this id was found: {id}"),
+        });
     }
     if target_is_gitlab(projects, request) {
         gitlab::handle(projects, &gitlab_request(request))
@@ -366,5 +389,65 @@ mod tests {
         let _ = std::fs::remove_dir_all(&gh_dir);
         let _ = std::fs::remove_dir_all(&gl_dir);
         let _ = std::fs::remove_dir_all(&local_dir);
+    }
+
+    #[test]
+    fn unknown_project_id_returns_not_found_without_calling_a_cli() {
+        let (dir, gh_project) = repo("unknown-id", Some("https://github.com/acme/atlas.git"));
+        let reply = handle(
+            &[gh_project],
+            &json!({"type": "github_pr_view", "projectId": "does-not-exist", "number": 1}),
+        );
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["reason"], "not-found");
+        assert!(reply["message"].as_str().unwrap_or("").contains("does-not-exist"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn recognised_origin_never_spawns_an_auth_probe_and_probe_is_lazy() {
+        let auth_that_panics = || -> Vec<String> { panic!("auth status must not run") };
+        let remotes = vec![
+            ("origin".to_string(), "https://github.com/acme/atlas.git".to_string()),
+            ("gitlab".to_string(), "https://git.acme.dev/acme/tool.git".to_string()),
+        ];
+        let forge = resolve_remotes(remotes, &auth_that_panics);
+        assert!(matches!(forge, Some(Forge::GitHub(_))));
+
+        let labelled = vec![
+            ("origin".to_string(), "https://gitlab.example.com/acme/tool.git".to_string()),
+            ("mirror".to_string(), "https://git.acme.dev/acme/tool.git".to_string()),
+        ];
+        assert!(matches!(resolve_remotes(labelled, &auth_that_panics), Some(Forge::GitLab(_))));
+
+        let calls = std::cell::Cell::new(0usize);
+        let auth = || -> Vec<String> {
+            calls.set(calls.get() + 1);
+            vec!["git.acme.dev".to_string()]
+        };
+        let unlabelled = vec![
+            ("origin".to_string(), "https://git.acme.dev/acme/tool.git".to_string()),
+            ("mirror".to_string(), "https://github.com/acme/atlas.git".to_string()),
+        ];
+        match resolve_remotes(unlabelled, &auth) {
+            Some(Forge::GitLab(remote)) => assert_eq!(remote.host, "git.acme.dev"),
+            _ => panic!("an authenticated unlabelled origin must win"),
+        }
+        assert_eq!(calls.get(), 1, "one cached auth probe resolves the origin");
+
+        let calls = std::cell::Cell::new(0usize);
+        let empty_auth = || -> Vec<String> {
+            calls.set(calls.get() + 1);
+            Vec::new()
+        };
+        let fallback = vec![
+            ("origin".to_string(), "https://git.acme.dev/acme/tool.git".to_string()),
+            ("upstream".to_string(), "https://gitlab.example.com/acme/tool.git".to_string()),
+        ];
+        match resolve_remotes(fallback, &empty_auth) {
+            Some(Forge::GitLab(remote)) => assert_eq!(remote.host, "gitlab.example.com"),
+            _ => panic!("labelled remote is the fallback when the origin is not authenticated"),
+        }
+        assert_eq!(calls.get(), 1);
     }
 }

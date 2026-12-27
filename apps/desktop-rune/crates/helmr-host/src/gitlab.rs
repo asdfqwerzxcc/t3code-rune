@@ -10,6 +10,7 @@
 //! stdout/stderr. Error text from glab is classified into honest categories and redacted before it
 //! reaches the UI.
 
+use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -29,9 +30,10 @@ const MAX_GLAB_PATCH: usize = 2 * 1024 * 1024;
 const MAX_MESSAGE: usize = 1200;
 const MAX_PR_FILE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_NOTES: usize = 100;
-const MAX_PAGES: usize = 5;
+const MAX_PAGES: usize = 10;
 const MAX_GRAPHQL_IIDS: usize = 100;
 const AUTH_CACHE_TTL: Duration = Duration::from_secs(30);
+const AUTH_STATUS_TIMEOUT: Duration = Duration::from_secs(8);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GitLabRemote {
@@ -249,7 +251,7 @@ fn auth_status_hosts(bin: &str) -> Vec<String> {
     for args in [vec!["auth", "status", "--all"], vec!["auth", "status"]] {
         let args: Vec<String> = args.into_iter().map(str::to_string).collect();
         let Ok((_, stdout, stderr)) =
-            glab_process(bin, Path::new("."), &args, &cleared, None, true)
+            run_glab_command(bin, Path::new("."), &args, &cleared, None, true, AUTH_STATUS_TIMEOUT)
         else {
             return Vec::new();
         };
@@ -311,36 +313,83 @@ pub fn git_remotes(root: &Path) -> Result<Vec<(String, String)>, String> {
     Ok(remotes)
 }
 
-/// The project's GitLab remote (labelled, or refined by `glab auth status`), preferring `origin`.
-pub fn gitlab_remote_for(root: &Path) -> Result<Option<GitLabRemote>, String> {
+/// The project's GitLab remote with the remote name it was found under. A labelled remote is
+/// used directly; `glab auth status` is consulted only when an unlabelled candidate could win
+/// (an unlabelled `origin`, or no labelled remote at all), so ordinary checkouts never spawn it.
+pub fn gitlab_remote_named_for(root: &Path) -> Result<Option<(String, GitLabRemote)>, String> {
     let remotes = git_remotes(root)?;
     if remotes.is_empty() {
         return Ok(None);
     }
-    let mut found: Vec<(String, GitLabRemote)> = Vec::new();
-    let mut unknown: Vec<(String, RemoteCandidate)> = Vec::new();
-    for (name, url) in &remotes {
-        if crate::github::parse_github_remote(url).is_some() {
+    let mut entries: Vec<(String, Option<GitLabRemote>, Option<RemoteCandidate>)> = Vec::new();
+    for (name, url) in remotes {
+        if crate::github::parse_github_remote(&url).is_some() {
             continue;
         }
-        if let Some(remote) = parse_gitlab_remote(url) {
-            found.push((name.clone(), remote));
-        } else if let Some(candidate) = parse_remote_candidate(url) {
-            unknown.push((name.clone(), candidate));
+        if let Some(remote) = parse_gitlab_remote(&url) {
+            entries.push((name, Some(remote), None));
+        } else if let Some(candidate) = parse_remote_candidate(&url) {
+            entries.push((name, None, Some(candidate)));
         }
     }
-    if !unknown.is_empty() {
-        let authenticated = authenticated_hosts();
-        for (name, candidate) in unknown {
-            if let Some(remote) = refine_unknown_remote(&candidate, &authenticated) {
-                found.push((name, remote));
+    let origin = entries.iter().find(|(name, _, _)| name == "origin");
+    if let Some((name, Some(remote), _)) = origin {
+        return Ok(Some((name.clone(), remote.clone())));
+    }
+    let mut authenticated: Option<Vec<String>> = None;
+    if let Some((name, None, Some(candidate))) = origin {
+        let known = authenticated.get_or_insert_with(authenticated_hosts);
+        if let Some(remote) = refine_unknown_remote(candidate, known) {
+            return Ok(Some((name.clone(), remote)));
+        }
+    }
+    if let Some((name, remote)) = entries
+        .iter()
+        .find(|(_, remote, _)| remote.is_some())
+        .and_then(|(name, remote, _)| remote.clone().map(|remote| (name.clone(), remote)))
+    {
+        return Ok(Some((name, remote)));
+    }
+    if entries.iter().any(|(_, _, candidate)| candidate.is_some()) {
+        let known = authenticated.get_or_insert_with(authenticated_hosts);
+        for (name, _, candidate) in &entries {
+            if let Some(candidate) = candidate
+                && let Some(remote) = refine_unknown_remote(candidate, known)
+            {
+                return Ok(Some((name.clone(), remote)));
             }
         }
     }
-    if let Some(origin) = found.iter().find(|(name, _)| name == "origin") {
-        return Ok(Some(origin.1.clone()));
+    Ok(None)
+}
+
+/// The project's GitLab remote (labelled, or refined by `glab auth status`), preferring `origin`.
+pub fn gitlab_remote_for(root: &Path) -> Result<Option<GitLabRemote>, String> {
+    Ok(gitlab_remote_named_for(root)?.map(|(_, remote)| remote))
+}
+
+/// Provider metadata for a refined GitLab remote, shared with local Git status.
+pub fn provider_info(remote: &GitLabRemote) -> Value {
+    let hostname = hostname_of(&remote.host).to_ascii_lowercase();
+    let name = if hostname == "gitlab.com" { "GitLab" } else { "GitLab Self-Hosted" };
+    json!({
+        "kind": "gitlab",
+        "name": name,
+        "baseUrl": format!("https://{}", remote.host),
+    })
+}
+
+/// Local Git status provider metadata for a GitLab remote URL (labelled or authenticated).
+pub fn provider_for_remote_url(url: &str) -> Option<Value> {
+    if let Some(remote) = parse_gitlab_remote(url) {
+        return Some(provider_info(&remote));
     }
-    Ok(found.into_iter().next().map(|(_, remote)| remote))
+    if crate::github::parse_github_remote(url).is_some() {
+        return None;
+    }
+    let candidate = parse_remote_candidate(url)?;
+    let remote = refine_unknown_remote(&candidate, &authenticated_hosts())?;
+    Some(provider_info(&remote))
 }
 
 /// A repository identity for a GitLab remote, in the shape the T3 UI reads. The canonical key is
@@ -410,18 +459,25 @@ fn redact(text: &str) -> String {
                 continue;
             }
         }
-        if head_lower.starts_with("bearer ")
-            || head_lower.starts_with("token=")
-            || head_lower.starts_with("token:")
-        {
-            let keep = chars[at..]
-                .iter()
-                .position(|c| matches!(c, ' ' | '=' | ':'))
-                .map_or(0, |at| at + 1);
+        let secret_marks = [
+            "bearer ",
+            "basic ",
+            "token=",
+            "token:",
+            "private_token=",
+            "private_token:",
+            "access_token=",
+            "access_token:",
+        ];
+        if let Some(mark) = secret_marks.iter().find(|mark| head_lower.starts_with(**mark)) {
+            let keep = mark.chars().count();
             out.extend(chars[at..at + keep].iter());
             out.push_str("[redacted]");
             at += keep;
-            while at < chars.len() && !chars[at].is_whitespace() {
+            while at < chars.len()
+                && !chars[at].is_whitespace()
+                && !matches!(chars[at], '&' | '"' | '\'' | ',' | ')' | ']' | '}')
+            {
                 at += 1;
             }
             continue;
@@ -547,6 +603,7 @@ fn run_glab_command(
     envs: &[(String, String)],
     stdin_text: Option<&str>,
     allow_nonzero: bool,
+    timeout: Duration,
 ) -> Result<(bool, String, String), GlabFailure> {
     let mut command = Command::new(bin);
     command
@@ -616,7 +673,7 @@ fn run_glab_command(
         }
         buf
     });
-    let deadline = Instant::now() + GLAB_TIMEOUT;
+    let deadline = Instant::now() + timeout;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -691,22 +748,12 @@ fn run_glab_with(
 ) -> Result<String, GlabFailure> {
     let args = api_request_args(host, request);
     let envs = glab_child_env(host, &|key| std::env::var(key).ok());
-    let (ok, stdout, stderr) = run_glab_command(bin, cwd, &args, &envs, request.stdin, false)?;
+    let (ok, stdout, stderr) =
+        run_glab_command(bin, cwd, &args, &envs, request.stdin, false, GLAB_TIMEOUT)?;
     if !ok {
         return Err(classify_glab_failure(&stderr, &stdout));
     }
     Ok(stdout)
-}
-
-fn glab_process(
-    bin: &str,
-    cwd: &Path,
-    args: &[String],
-    envs: &[(String, String)],
-    stdin_text: Option<&str>,
-    allow_nonzero: bool,
-) -> Result<(bool, String, String), GlabFailure> {
-    run_glab_command(bin, cwd, args, envs, stdin_text, allow_nonzero)
 }
 
 type Runner<'a> = dyn Fn(&Path, &str, &GlabRequest) -> Result<String, GlabFailure> + 'a;
@@ -735,6 +782,7 @@ fn as_str(value: &Value, key: &str) -> String {
 struct ResolvedProject {
     project: Project,
     remote: GitLabRemote,
+    remote_name: String,
     root: PathBuf,
 }
 
@@ -743,8 +791,8 @@ fn resolve_projects(projects: &[Project], request: &Value) -> (Vec<ResolvedProje
     let mut errors = Vec::new();
     for project in forge::selected_projects(projects, request) {
         let root = project.root_path();
-        let remote = match gitlab_remote_for(&root) {
-            Ok(Some(remote)) => remote,
+        let (remote_name, remote) = match gitlab_remote_named_for(&root) {
+            Ok(Some((name, remote))) => (name, remote),
             Ok(None) => {
                 errors.push(json!({
                     "projectId": project.id,
@@ -768,7 +816,7 @@ fn resolve_projects(projects: &[Project], request: &Value) -> (Vec<ResolvedProje
                 continue;
             }
         };
-        resolved.push(ResolvedProject { project, remote, root });
+        resolved.push(ResolvedProject { project, remote, remote_name, root });
     }
     (resolved, errors)
 }
@@ -781,7 +829,7 @@ fn project_payload(resolved: &ResolvedProject) -> Value {
         "repository": resolved.remote.project,
         "host": resolved.remote.host,
         "provider": "gitlab",
-        "remoteName": "origin",
+        "remoteName": resolved.remote_name,
     })
 }
 
@@ -830,8 +878,10 @@ fn find_target(projects: &[Project], request: &Value) -> Result<(ResolvedProject
     let mut last_error: Option<Value> = None;
     for project in pool {
         let root = project.root_path();
-        match gitlab_remote_for(&root) {
-            Ok(Some(remote)) => return Ok((ResolvedProject { project, remote, root }, number)),
+        match gitlab_remote_named_for(&root) {
+            Ok(Some((remote_name, remote))) => {
+                return Ok((ResolvedProject { project, remote, remote_name, root }, number));
+            }
             Ok(None) => {
                 last_error = Some(target_failure(
                     "no-gitlab-remote",
@@ -1126,48 +1176,68 @@ const LIST_STATES_GRAPHQL_QUERY: &str = r#"query($fullPath: ID!, $iids: [String!
   }
 }"#;
 
-fn review_decision_from_list_state(node: &Value, enterprise: Option<bool>) -> Option<&'static str> {
-    let changes_requested = node
-        .get("reviewers")
-        .and_then(|reviewers| reviewers.get("nodes"))
-        .and_then(Value::as_array)
-        .is_some_and(|reviewers| {
-            reviewers.iter().any(|reviewer| {
-                reviewer
-                    .get("mergeRequestInteraction")
-                    .and_then(|interaction| interaction.get("reviewState"))
-                    .and_then(Value::as_str)
-                    == Some("REQUESTED_CHANGES")
-            })
-        });
-    if changes_requested {
-        return Some("CHANGES_REQUESTED");
+struct ListState {
+    review_decision: Option<&'static str>,
+    reviewed_logins: Vec<String>,
+}
+
+fn list_state_from_node(node: &Value, enterprise: Option<bool>) -> ListState {
+    let mut reviewed_logins = Vec::new();
+    let mut changes_requested = false;
+    if let Some(reviewers) =
+        node.get("reviewers").and_then(|reviewers| reviewers.get("nodes")).and_then(Value::as_array)
+    {
+        for reviewer in reviewers {
+            let Some(login) =
+                reviewer.get("username").and_then(Value::as_str).filter(|login| !login.is_empty())
+            else {
+                continue;
+            };
+            let state = reviewer
+                .get("mergeRequestInteraction")
+                .and_then(|interaction| interaction.get("reviewState"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if state == "REQUESTED_CHANGES" {
+                changes_requested = true;
+            }
+            if matches!(state, "APPROVED" | "REQUESTED_CHANGES" | "REVIEWED") {
+                reviewed_logins.push(login.to_string());
+            }
+        }
     }
-    let approved = node.get("approved").and_then(Value::as_bool);
-    let approvals = node
-        .get("approvedBy")
-        .and_then(|list| list.get("nodes"))
-        .and_then(Value::as_array)
-        .map_or(0, Vec::len);
-    if approved.is_none() || (approved == Some(false) && approvals == 0 && enterprise.is_none()) {
-        return None;
-    }
-    if approved == Some(false) && (enterprise == Some(true) || approvals > 0) {
-        return Some("REVIEW_REQUIRED");
-    }
-    (approvals > 0).then_some("APPROVED")
+    let review_decision = if changes_requested {
+        Some("CHANGES_REQUESTED")
+    } else {
+        let approved = node.get("approved").and_then(Value::as_bool);
+        let approvals = node
+            .get("approvedBy")
+            .and_then(|list| list.get("nodes"))
+            .and_then(Value::as_array)
+            .map_or(0, Vec::len);
+        if approved.is_none() || (approved == Some(false) && approvals == 0 && enterprise.is_none())
+        {
+            None
+        } else if approved == Some(false) && (enterprise == Some(true) || approvals > 0) {
+            Some("REVIEW_REQUIRED")
+        } else if approvals > 0 {
+            Some("APPROVED")
+        } else {
+            None
+        }
+    };
+    ListState { review_decision, reviewed_logins }
 }
 
 /// One read-only GraphQL request per up-to-100 merge requests, mirroring T3's list-state query.
-/// Only runs when a review filter needs a verdict.
-fn fetch_list_review_decisions(
+fn fetch_list_states(
     run: &Runner,
     root: &Path,
     host: &str,
     project: &str,
     numbers: &[u64],
-) -> Result<Vec<(u64, Option<&'static str>)>, GlabFailure> {
-    let mut decisions = Vec::new();
+) -> Result<HashMap<u64, ListState>, GlabFailure> {
+    let mut states = HashMap::new();
     for chunk in numbers.chunks(MAX_GRAPHQL_IIDS) {
         let variables = json!({
             "fullPath": project,
@@ -1202,11 +1272,47 @@ fn fetch_list_review_decisions(
             .unwrap_or_default();
         for node in &nodes {
             if let Some(iid) = node.get("iid").and_then(Value::as_u64) {
-                decisions.push((iid, review_decision_from_list_state(node, enterprise)));
+                states.insert(iid, list_state_from_node(node, enterprise));
             }
         }
     }
-    Ok(decisions)
+    Ok(states)
+}
+
+/// Applies list-state verdicts to a page and, while reviewing, drops merge requests the viewer has
+/// already answered (GitLab's reviewer_username filter alone still returns those).
+fn apply_list_states(
+    run: &Runner,
+    root: &Path,
+    host: &str,
+    project: &str,
+    items: &mut Vec<Value>,
+    viewer: Option<&str>,
+    involvement: &str,
+) -> Result<(), GlabFailure> {
+    let numbers: Vec<u64> = items.iter().filter_map(|item| item["number"].as_u64()).collect();
+    if numbers.is_empty() {
+        return Ok(());
+    }
+    let states = fetch_list_states(run, root, host, project, &numbers)?;
+    for item in items.iter_mut() {
+        if let Some(number) = item["number"].as_u64()
+            && let Some(state) = states.get(&number)
+        {
+            item["reviewDecision"] =
+                state.review_decision.map(|value| json!(value)).unwrap_or(Value::Null);
+        }
+    }
+    if involvement == "reviewing"
+        && let Some(viewer) = viewer
+    {
+        items.retain(|item| {
+            item["number"].as_u64().and_then(|number| states.get(&number)).is_none_or(|state| {
+                !state.reviewed_logins.iter().any(|login| login.eq_ignore_ascii_case(viewer))
+            })
+        });
+    }
+    Ok(())
 }
 
 fn handle_pr_list(projects: &[Project], request: &Value, run: &Runner) -> Value {
@@ -1234,7 +1340,10 @@ fn handle_pr_list(projects: &[Project], request: &Value, run: &Runner) -> Value 
     let author_is_me = author_filter.as_deref().is_some_and(|author| {
         author.eq_ignore_ascii_case("me") || author.eq_ignore_ascii_case("@me")
     });
-    let review_filter = filters.get("review").and_then(Value::as_str).is_some();
+    let review_filter = filters.get("review").and_then(Value::as_str);
+    let needs_states = review_filter.is_some() || involvement == "reviewing";
+    let has_client_filter =
+        filters.as_object().is_some_and(|object| !object.is_empty()) || involvement == "reviewing";
     let mut results = Vec::new();
     for project in resolved {
         let host = project.remote.host.clone();
@@ -1322,8 +1431,13 @@ fn handle_pr_list(projects: &[Project], request: &Value, run: &Runner) -> Value 
                 _ => {}
             }
         }
-        let per_page = (limit + 1).min(100);
-        let mut collected: Vec<Value> = Vec::new();
+        match review_filter {
+            Some("approved") => base_params.push(("approved_by_usernames[]".into(), "Any".into())),
+            Some("none") => base_params.push(("approved_by_ids[]".into(), "None".into())),
+            _ => {}
+        }
+        let per_page = if has_client_filter { 100 } else { (limit + 1).min(100) };
+        let mut survivors: Vec<Value> = Vec::new();
         let mut page = 1usize;
         let mut more_pages = false;
         let mut failed: Option<GlabFailure> = None;
@@ -1337,56 +1451,54 @@ fn handle_pr_list(projects: &[Project], request: &Value, run: &Runner) -> Value 
                 .collect::<Vec<_>>()
                 .join("&");
             let path = format!("projects/{encoded}/merge_requests?{qs}");
-            match run(&project.root, &host, &GlabRequest::get(&path)) {
-                Ok(raw) => match parse_json(&raw, "merge_requests") {
-                    Ok(Value::Array(items)) => {
-                        let raw_count = items.len();
-                        collected.extend(items.iter().map(normalize_pr_item));
-                        if raw_count < per_page || collected.len() > limit || page >= MAX_PAGES {
-                            more_pages = raw_count >= per_page;
-                            break;
-                        }
-                        page += 1;
-                    }
-                    _ => {
-                        failed = Some(GlabFailure::new(
-                            "operation-failed",
-                            "glab merge_requests returned a response that was not a JSON array.",
-                        ));
-                        break;
-                    }
-                },
+            let raw = match run(&project.root, &host, &GlabRequest::get(&path)) {
+                Ok(raw) => raw,
                 Err(error) => {
                     failed = Some(error);
                     break;
                 }
-            }
-        }
-        if failed.is_none() && review_filter {
-            let numbers: Vec<u64> =
-                collected.iter().filter_map(|item| item["number"].as_u64()).collect();
-            if !numbers.is_empty() {
-                match fetch_list_review_decisions(
+            };
+            let items = match parse_json(&raw, "merge_requests") {
+                Ok(Value::Array(items)) => items,
+                _ => {
+                    failed = Some(GlabFailure::new(
+                        "operation-failed",
+                        "glab merge_requests returned a response that was not a JSON array.",
+                    ));
+                    break;
+                }
+            };
+            let raw_count = items.len();
+            let mut page_items: Vec<Value> = items.iter().map(normalize_pr_item).collect();
+            if needs_states
+                && let Err(error) = apply_list_states(
                     run,
                     &project.root,
                     &host,
                     &project.remote.project,
-                    &numbers,
-                ) {
-                    Ok(decisions) => {
-                        for item in &mut collected {
-                            if let Some(number) = item["number"].as_u64()
-                                && let Some((_, decision)) =
-                                    decisions.iter().find(|(iid, _)| *iid == number)
-                            {
-                                item["reviewDecision"] =
-                                    decision.map(|value| json!(value)).unwrap_or(Value::Null);
-                            }
-                        }
-                    }
-                    Err(error) => failed = Some(error),
-                }
+                    &mut page_items,
+                    viewer.as_deref(),
+                    involvement,
+                )
+            {
+                failed = Some(error);
+                break;
             }
+            survivors.extend(
+                page_items.into_iter().filter(|item| pr_matches_filters(item, &match_filters)),
+            );
+            if survivors.len() > limit {
+                more_pages = true;
+                break;
+            }
+            if raw_count < per_page {
+                break;
+            }
+            if page >= MAX_PAGES {
+                more_pages = true;
+                break;
+            }
+            page += 1;
         }
         if let Some(error) = failed {
             let mut entry = error.value();
@@ -1397,10 +1509,8 @@ fn handle_pr_list(projects: &[Project], request: &Value, run: &Runner) -> Value 
             errors.push(entry);
             continue;
         }
-        let filtered: Vec<Value> =
-            collected.into_iter().filter(|item| pr_matches_filters(item, &match_filters)).collect();
-        let truncated = more_pages || filtered.len() > limit;
-        let page_items: Vec<Value> = filtered.into_iter().take(limit).collect();
+        let truncated = more_pages || survivors.len() > limit;
+        let page_items: Vec<Value> = survivors.into_iter().take(limit).collect();
         let mut payload = project_payload(&project);
         payload["items"] = Value::Array(page_items);
         payload["truncated"] = json!(truncated);
@@ -1651,7 +1761,8 @@ fn handle_pr_view(projects: &[Project], request: &Value, run: &Runner) -> Value 
             ));
         }
     };
-    let changes_path = format!("projects/{encoded}/merge_requests/{number}/changes");
+    let changes_path =
+        format!("projects/{encoded}/merge_requests/{number}/changes?access_raw_diffs=true");
     let changes_raw = match run(&target.root, &host, &GlabRequest::get(&changes_path)) {
         Ok(raw) => raw,
         Err(error) => return failure_response(error),
@@ -1758,49 +1869,205 @@ fn handle_pr_view(projects: &[Project], request: &Value, run: &Runner) -> Value 
     payload
 }
 
-fn build_patch(changes: &Value) -> String {
-    let mut patch = String::new();
-    let Some(list) = changes.get("changes").and_then(Value::as_array) else {
-        return patch;
-    };
-    for change in list {
-        let old_path = change.get("old_path").and_then(Value::as_str).unwrap_or("");
-        let new_path = change.get("new_path").and_then(Value::as_str).unwrap_or(old_path);
-        let new_file = change.get("new_file").and_then(Value::as_bool).unwrap_or(false);
-        let deleted = change.get("deleted_file").and_then(Value::as_bool).unwrap_or(false);
-        let renamed = change.get("renamed_file").and_then(Value::as_bool).unwrap_or(false);
-        patch.push_str(&format!("diff --git a/{old_path} b/{new_path}\n"));
-        if new_file {
-            patch.push_str("new file mode 100644\n");
-        }
-        if deleted {
-            patch.push_str("deleted file mode 100644\n");
-        }
-        if renamed {
-            patch.push_str(&format!("rename from {old_path}\nrename to {new_path}\n"));
-        }
-        if change.get("too_large").and_then(Value::as_bool) == Some(true) {
-            patch.push_str(&format!("Binary files a/{old_path} and b/{new_path} differ\n"));
-            continue;
-        }
-        if new_file {
-            patch.push_str("--- /dev/null\n");
-        } else {
-            patch.push_str(&format!("--- a/{old_path}\n"));
-        }
-        if deleted {
-            patch.push_str("+++ /dev/null\n");
-        } else {
-            patch.push_str(&format!("+++ b/{new_path}\n"));
-        }
-        if let Some(diff) = change.get("diff").and_then(Value::as_str) {
-            patch.push_str(diff);
-            if !diff.is_empty() && !diff.ends_with('\n') {
-                patch.push('\n');
-            }
+fn quote_git_path(path: &str) -> String {
+    let plain = !path.is_empty()
+        && path.chars().all(|c| !c.is_whitespace() && !c.is_control() && c != '"' && c != '\\');
+    if plain {
+        return path.to_string();
+    }
+    let mut quoted = String::with_capacity(path.len() + 2);
+    quoted.push('"');
+    for ch in path.chars() {
+        match ch {
+            '\\' => quoted.push_str("\\\\"),
+            '"' => quoted.push_str("\\\""),
+            '\t' => quoted.push_str("\\t"),
+            '\n' => quoted.push_str("\\n"),
+            '\r' => quoted.push_str("\\r"),
+            _ => quoted.push(ch),
         }
     }
-    patch
+    quoted.push('"');
+    quoted
+}
+
+struct PatchSlice {
+    patch: String,
+    truncated: bool,
+    withheld_paths: Vec<String>,
+}
+
+/// Builds a unified patch from GitLab diff entries. An entry whose hunks GitLab withheld
+/// (`too_large` or `collapsed`) keeps its header with no hunks, which the UI renders as a withheld
+/// file, and marks the slice truncated. Entries that are not objects also mark it truncated.
+fn build_patch_entries(entries: &[Value]) -> PatchSlice {
+    let mut sections: Vec<String> = Vec::new();
+    let mut withheld_paths: Vec<String> = Vec::new();
+    let mut truncated = false;
+    for entry in entries {
+        if !entry.is_object() {
+            truncated = true;
+            continue;
+        }
+        let old_path = as_str(entry, "old_path");
+        let new_path = match entry.get("new_path").and_then(Value::as_str) {
+            Some(path) => path.to_string(),
+            None => old_path.clone(),
+        };
+        let new_file = entry.get("new_file").and_then(Value::as_bool).unwrap_or(false);
+        let deleted = entry.get("deleted_file").and_then(Value::as_bool).unwrap_or(false);
+        let renamed = entry.get("renamed_file").and_then(Value::as_bool).unwrap_or(false);
+        let hunks = entry.get("diff").and_then(Value::as_str).unwrap_or("");
+        let too_large = entry.get("too_large").and_then(Value::as_bool).unwrap_or(false);
+        let collapsed = entry.get("collapsed").and_then(Value::as_bool).unwrap_or(false);
+        let withheld = hunks.is_empty() && (too_large || collapsed);
+        let a_mode = entry.get("a_mode").and_then(Value::as_str).filter(|mode| !mode.is_empty());
+        let b_mode = entry.get("b_mode").and_then(Value::as_str).filter(|mode| !mode.is_empty());
+        let mut header: Vec<String> = Vec::new();
+        header.push(format!(
+            "diff --git {} {}",
+            quote_git_path(&format!("a/{old_path}")),
+            quote_git_path(&format!("b/{new_path}"))
+        ));
+        if new_file {
+            header.push(format!("new file mode {}", b_mode.unwrap_or("100644")));
+        }
+        if deleted {
+            header.push(format!("deleted file mode {}", a_mode.unwrap_or("100644")));
+        }
+        if !new_file
+            && !deleted
+            && let (Some(a_mode), Some(b_mode)) = (a_mode, b_mode)
+            && a_mode != b_mode
+        {
+            header.push(format!("old mode {a_mode}"));
+            header.push(format!("new mode {b_mode}"));
+        }
+        if renamed {
+            let similarity = if !hunks.is_empty() || withheld { 0 } else { 100 };
+            header.push(format!("similarity index {similarity}%"));
+            header.push(format!("rename from {}", quote_git_path(&old_path)));
+            header.push(format!("rename to {}", quote_git_path(&new_path)));
+        }
+        header.push(format!(
+            "--- {}",
+            if new_file {
+                "/dev/null".to_string()
+            } else {
+                quote_git_path(&format!("a/{old_path}"))
+            }
+        ));
+        header.push(format!(
+            "+++ {}",
+            if deleted {
+                "/dev/null".to_string()
+            } else {
+                quote_git_path(&format!("b/{new_path}"))
+            }
+        ));
+        if withheld {
+            truncated = true;
+            withheld_paths.push(new_path.clone());
+        }
+        let mut section = header.join("\n");
+        if !hunks.is_empty() {
+            section.push('\n');
+            section.push_str(hunks.trim_end_matches('\n'));
+        }
+        sections.push(section);
+    }
+    let patch =
+        if sections.is_empty() { String::new() } else { format!("{}\n", sections.join("\n")) };
+    PatchSlice { patch, truncated, withheld_paths }
+}
+
+const DIFF_PAGE_SIZE: usize = 30;
+
+/// Reads a merge request's diff from GitLab's paged `/diffs` endpoint (GitLab 15.7+), falling back
+/// to the legacy single-slice `/changes?access_raw_diffs=true` on a 404. Truncation from
+/// GitLab-side withholding, `overflow`, `changes_count` ending in `+`, and unread pages is kept.
+fn fetch_mr_diff(
+    run: &Runner,
+    root: &Path,
+    host: &str,
+    encoded: &str,
+    number: u64,
+) -> Result<(PatchSlice, Option<String>), GlabFailure> {
+    let mut patch = String::new();
+    let mut truncated = false;
+    let mut withheld_paths: Vec<String> = Vec::new();
+    let mut page = 1usize;
+    loop {
+        let path = format!(
+            "projects/{encoded}/merge_requests/{number}/diffs?per_page={DIFF_PAGE_SIZE}&page={page}"
+        );
+        match run(root, host, &GlabRequest::get(&path)) {
+            Ok(raw) => {
+                let value = parse_json(&raw, "diffs")?;
+                let entries = match value {
+                    Value::Array(entries) => entries,
+                    _ => {
+                        return Err(GlabFailure::new(
+                            "operation-failed",
+                            "glab diffs returned a response that was not a JSON array.",
+                        ));
+                    }
+                };
+                let raw_count = entries.len();
+                let slice = build_patch_entries(&entries);
+                if !slice.patch.is_empty() {
+                    patch.push_str(&slice.patch);
+                }
+                truncated |= slice.truncated;
+                for path in slice.withheld_paths {
+                    if !withheld_paths.contains(&path) {
+                        withheld_paths.push(path);
+                    }
+                }
+                if raw_count < DIFF_PAGE_SIZE {
+                    return Ok((PatchSlice { patch, truncated, withheld_paths }, None));
+                }
+                if page >= MAX_PAGES {
+                    return Ok((
+                        PatchSlice { patch, truncated: true, withheld_paths },
+                        Some((page + 1).to_string()),
+                    ));
+                }
+                page += 1;
+            }
+            Err(error) if error.reason == "not-found" && page == 1 => {
+                let legacy = format!(
+                    "projects/{encoded}/merge_requests/{number}/changes?access_raw_diffs=true"
+                );
+                let raw = run(root, host, &GlabRequest::get(&legacy))?;
+                let value = parse_json(&raw, "changes")?;
+                if !value.is_object() {
+                    return Err(GlabFailure::new(
+                        "operation-failed",
+                        "glab changes returned a response that was not a JSON object.",
+                    ));
+                }
+                let entries =
+                    value.get("changes").and_then(Value::as_array).cloned().unwrap_or_default();
+                let slice = build_patch_entries(&entries);
+                let overflow = value.get("overflow").and_then(Value::as_bool) == Some(true);
+                let count_plus = value
+                    .get("changes_count")
+                    .and_then(Value::as_str)
+                    .is_some_and(|count| count.trim_end().ends_with('+'));
+                let truncated = slice.truncated || overflow || count_plus;
+                return Ok((
+                    PatchSlice {
+                        patch: slice.patch,
+                        truncated,
+                        withheld_paths: slice.withheld_paths,
+                    },
+                    None,
+                ));
+            }
+            Err(error) => return Err(error),
+        }
+    }
 }
 
 fn handle_pr_diff(projects: &[Project], request: &Value, run: &Runner) -> Value {
@@ -1809,25 +2076,25 @@ fn handle_pr_diff(projects: &[Project], request: &Value, run: &Runner) -> Value 
         Err(error) => return error,
     };
     let encoded = encode_project_path(&target.remote.project);
-    let path = format!("projects/{encoded}/merge_requests/{number}/changes");
-    match run(&target.root, &target.remote.host, &GlabRequest::get(&path)) {
-        Ok(raw) => match parse_json(&raw, "changes") {
-            Ok(changes) => {
-                let full = build_patch(&changes);
-                let truncated = full.len() > MAX_GLAB_PATCH;
-                json!({
-                    "ok": true,
-                    "type": "forge_result",
-                    "provider": "gitlab",
-                    "projectId": target.project.id,
-                    "repository": target.remote.project,
-                    "host": target.remote.host,
-                    "patch": if truncated { cap_text(&full, MAX_GLAB_PATCH) } else { full },
-                    "truncated": truncated,
-                })
-            }
-            Err(error) => failure_response(error),
-        },
+    match fetch_mr_diff(run, &target.root, &target.remote.host, &encoded, number) {
+        Ok((slice, next_cursor)) => {
+            let size_truncated = slice.patch.len() > MAX_GLAB_PATCH;
+            let patch =
+                if size_truncated { cap_text(&slice.patch, MAX_GLAB_PATCH) } else { slice.patch };
+            let truncated = slice.truncated || size_truncated || next_cursor.is_some();
+            json!({
+                "ok": true,
+                "type": "forge_result",
+                "provider": "gitlab",
+                "projectId": target.project.id,
+                "repository": target.remote.project,
+                "host": target.remote.host,
+                "patch": patch,
+                "truncated": truncated,
+                "withheldPaths": slice.withheld_paths,
+                "nextCursor": next_cursor,
+            })
+        }
         Err(error) => failure_response(error),
     }
 }
@@ -1964,8 +2231,8 @@ fn issue_involvement_params(
         }
         "assigned" => {
             let viewer = viewer_username(run, root, host)?;
-            if let Some(name) = assignee {
-                params.push(("assignee_username".into(), name.to_string()));
+            if assignee.is_some() {
+                // handle_issue_list sends the named assignee itself; only host-side filtering here.
                 return Ok((params, Some(viewer)));
             }
             params.push(("assignee_username".into(), viewer));
@@ -2594,6 +2861,16 @@ mod tests {
             assert!(!redacted.contains("SECRET123"), "{redacted}");
             assert!(!redacted.contains("pass"), "{redacted}");
         }
+        for text in [
+            "private_token=SECRET123&x=1",
+            "access_token=SECRET123",
+            "Authorization: Basic QWxhZGRpbjpvcGVuc2VzYW1l",
+        ] {
+            let redacted = redact(text);
+            assert!(!redacted.contains("SECRET123"), "{redacted}");
+            assert!(!redacted.contains("QWxhZGRpbjpvcGVuc2VzYW1l"), "{redacted}");
+            assert!(redacted.contains("[redacted]"), "{redacted}");
+        }
         let redacted = redact("éé€glpat-SECRET123 ok");
         assert!(redacted.contains("[redacted]"), "{redacted}");
         assert!(!redacted.contains("SECRET123"), "{redacted}");
@@ -2783,6 +3060,344 @@ mod tests {
         git(&dir, &["remote", "add", "origin", "https://git.acme.invalid/acme/tool.git"]);
         // No glab login exists for this unlabelled host, so it stays unclaimed.
         assert!(gitlab_remote_for(&dir).unwrap().is_none());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pr_list_filter_pagination_reaches_older_matching_rows() {
+        let (dir, project) = gitlab_repo("paged-filter", "https://gitlab.example.com/acme/api.git");
+        let calls = std::cell::RefCell::new(Vec::<String>::new());
+        let run = |_root: &Path, _host: &str, req: &GlabRequest| -> Result<String, GlabFailure> {
+            if req.path == "graphql" {
+                calls.borrow_mut().push("graphql".into());
+                let body: Value = serde_json::from_str(req.stdin.unwrap_or("")).unwrap();
+                let iids: Vec<String> = body["variables"]["iids"]
+                    .as_array()
+                    .map(|items| {
+                        items.iter().filter_map(Value::as_str).map(str::to_string).collect()
+                    })
+                    .unwrap_or_default();
+                let nodes: Vec<String> = iids
+                    .iter()
+                    .map(|iid| {
+                        if iid.parse::<u64>().unwrap() > 100 {
+                            format!(r#"{{"iid": {iid}, "approved": true, "approvedBy": {{"nodes": [{{"username": "carol"}}]}}, "reviewers": {{"nodes": []}}}}"#)
+                        } else {
+                            format!(r#"{{"iid": {iid}, "approved": null, "approvedBy": {{"nodes": []}}, "reviewers": {{"nodes": []}}}}"#)
+                        }
+                    })
+                    .collect();
+                return Ok(format!(
+                    r#"{{"data": {{"metadata": {{"enterprise": true}}, "project": {{"mergeRequests": {{"nodes": [{}]}}}}}}}}"#,
+                    nodes.join(",")
+                ));
+            }
+            calls.borrow_mut().push(req.path.to_string());
+            if req.path.starts_with("projects/acme%2Fapi/merge_requests?") {
+                if req.path.contains("page=2") {
+                    let items: Vec<String> = [101u64, 102]
+                        .iter()
+                        .map(|iid| format!(r#"{{"iid": {iid}, "title": "Older {iid}", "author": {{"username": "ada"}}, "state": "opened", "web_url": "https://gitlab.example.com/acme/api/-/merge_requests/{iid}"}}"#))
+                        .collect();
+                    return Ok(format!("[{}]", items.join(",")));
+                }
+                let items: Vec<String> = (1..=100u64)
+                    .map(|iid| format!(r#"{{"iid": {iid}, "title": "New {iid}", "author": {{"username": "ada"}}, "state": "opened", "web_url": "https://gitlab.example.com/acme/api/-/merge_requests/{iid}"}}"#))
+                    .collect();
+                return Ok(format!("[{}]", items.join(",")));
+            }
+            Err(GlabFailure::new("not-found", "no fixture"))
+        };
+        let reply = handle_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_pr_list", "state": "open", "limit": 2, "filters": {"review": "approved"}}),
+            &run,
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        let result = &reply["results"][0];
+        let numbers: Vec<u64> = result["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["number"].as_u64())
+            .collect();
+        assert_eq!(
+            numbers,
+            vec![101, 102],
+            "older approved MRs beyond the first page must be found"
+        );
+        assert_eq!(result["truncated"], false);
+        {
+            let calls = calls.borrow();
+            assert_eq!(calls.iter().filter(|call| *call == "graphql").count(), 2);
+            let rest: Vec<&String> =
+                calls.iter().filter(|call| call.starts_with("projects/")).collect();
+            assert_eq!(rest.len(), 2);
+            assert!(rest[0].contains("approved_by_usernames%5B%5D=Any"), "{}", rest[0]);
+        }
+
+        let none = handle_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_pr_list", "state": "open", "limit": 2, "filters": {"review": "none"}}),
+            &run,
+        );
+        assert_eq!(none["ok"], true, "{none}");
+        assert_eq!(none["results"][0]["items"].as_array().map(Vec::len), Some(2));
+        assert_eq!(none["results"][0]["truncated"], true, "more clearing rows remain");
+        let none_path = calls
+            .borrow()
+            .iter()
+            .rev()
+            .find(|call| call.starts_with("projects/"))
+            .cloned()
+            .unwrap_or_default();
+        assert!(none_path.contains("approved_by_ids%5B%5D=None"), "{none_path}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn reviewing_involvement_drops_merge_requests_the_viewer_already_reviewed() {
+        let (dir, project) = gitlab_repo("reviewing", "https://gitlab.example.com/acme/api.git");
+        let mrs = r#"[
+          {"iid": 1, "title": "Mine approved", "author": {"username": "ada"}, "state": "opened", "web_url": "u1"},
+          {"iid": 2, "title": "Bob reviewed", "author": {"username": "bob"}, "state": "opened", "web_url": "u2"},
+          {"iid": 3, "title": "Mine reviewed", "author": {"username": "carl"}, "state": "opened", "web_url": "u3"},
+          {"iid": 4, "title": "Mine wants changes", "author": {"username": "dana"}, "state": "opened", "web_url": "u4"}
+        ]"#;
+        let graphql = r#"{"data": {"metadata": {"enterprise": false}, "project": {"mergeRequests": {"nodes": [
+            {"iid": 1, "approved": true, "approvedBy": {"nodes": [{"username": "ada"}]}, "reviewers": {"nodes": [{"username": "ada", "mergeRequestInteraction": {"reviewState": "APPROVED"}}]}},
+            {"iid": 2, "approved": null, "approvedBy": {"nodes": []}, "reviewers": {"nodes": [{"username": "bob", "mergeRequestInteraction": {"reviewState": "APPROVED"}}]}},
+            {"iid": 3, "approved": null, "approvedBy": {"nodes": []}, "reviewers": {"nodes": [{"username": "ada", "mergeRequestInteraction": {"reviewState": "REVIEWED"}}]}},
+            {"iid": 4, "approved": null, "approvedBy": {"nodes": []}, "reviewers": {"nodes": [{"username": "ada", "mergeRequestInteraction": {"reviewState": "REQUESTED_CHANGES"}}]}}
+        ]}}}}"#;
+        let run = |_root: &Path, _host: &str, req: &GlabRequest| -> Result<String, GlabFailure> {
+            match req.path {
+                "user" => Ok(r#"{"username": "ada"}"#.into()),
+                "graphql" => Ok(graphql.to_string()),
+                path if path.starts_with("projects/acme%2Fapi/merge_requests?") => {
+                    assert!(path.contains("reviewer_username=ada"), "{path}");
+                    Ok(mrs.to_string())
+                }
+                _ => Err(GlabFailure::new("not-found", "no fixture")),
+            }
+        };
+        let reply = handle_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_pr_list", "state": "open", "limit": 10, "involvement": "reviewing"}),
+            &run,
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        let numbers: Vec<u64> = reply["results"][0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["number"].as_u64())
+            .collect();
+        assert_eq!(numbers, vec![2], "only MRs the viewer has not answered");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diff_uses_paged_diffs_and_keeps_gitlab_side_truncation() {
+        let (dir, project) = gitlab_repo("diff-paged", "https://gitlab.example.com/acme/api.git");
+        let run = |_root: &Path, _host: &str, req: &GlabRequest| -> Result<String, GlabFailure> {
+            if req.path.contains("/diffs?") {
+                if req.path.contains("page=1") {
+                    let mut entries: Vec<String> = vec![
+                        r#"{"old_path": "big.bin", "new_path": "big.bin", "new_file": false, "deleted_file": false, "renamed_file": false, "collapsed": true, "too_large": false, "diff": ""}"#.to_string(),
+                    ];
+                    for at in 2..=30u64 {
+                        entries.push(format!(r#"{{"old_path": "f{at}.txt", "new_path": "f{at}.txt", "new_file": false, "deleted_file": false, "renamed_file": false, "diff": "@@ -1 +1 @@\n-a\n+b\n"}}"#));
+                    }
+                    return Ok(format!("[{}]", entries.join(",")));
+                }
+                return Ok(r#"[{"old_path": "last.txt", "new_path": "last.txt", "new_file": false, "deleted_file": false, "renamed_file": false, "diff": "@@ -1 +1 @@\n-x\n+y\n"}]"#.to_string());
+            }
+            if req.path.contains("/changes") {
+                panic!("paged /diffs must not fall back to /changes while it answers");
+            }
+            Err(GlabFailure::new("not-found", "no fixture"))
+        };
+        let reply = handle_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_pr_diff", "projectId": "p1", "number": 3}),
+            &run,
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["truncated"], true, "a collapsed entry marks the diff truncated");
+        assert_eq!(reply["withheldPaths"], json!(["big.bin"]));
+        let patch = reply["patch"].as_str().unwrap();
+        assert!(patch.contains("diff --git a/big.bin b/big.bin\n"), "{patch}");
+        assert!(!patch.contains("Binary files"));
+        assert!(patch.contains("diff --git a/f30.txt b/f30.txt"));
+        assert!(patch.contains("diff --git a/last.txt b/last.txt"), "second page must be included");
+
+        let legacy_run = |_root: &Path,
+                          _host: &str,
+                          req: &GlabRequest|
+         -> Result<String, GlabFailure> {
+            if req.path.contains("/diffs?") {
+                return Err(classify_glab_failure("404 Not Found", ""));
+            }
+            if req.path.contains("/changes") {
+                assert!(req.path.contains("access_raw_diffs=true"), "{}", req.path);
+                return Ok(r#"{"overflow": true, "changes_count": "5+", "changes": [{"old_path": "a.txt", "new_path": "a.txt", "new_file": false, "deleted_file": false, "renamed_file": false, "diff": "@@ -1 +1 @@\n-a\n+b\n"}]}"#.to_string());
+            }
+            Err(GlabFailure::new("not-found", "no fixture"))
+        };
+        let legacy = handle_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_pr_diff", "projectId": "p1", "number": 3}),
+            &legacy_run,
+        );
+        assert_eq!(legacy["ok"], true, "{legacy}");
+        assert_eq!(legacy["truncated"], true, "overflow/changes_count+ marks truncated");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn patch_headers_cover_deleted_renamed_quoted_and_withheld_entries() {
+        let slice = build_patch_entries(&[
+            json!({"old_path": "gone.txt", "new_path": "gone.txt", "deleted_file": true, "a_mode": "100755", "diff": "@@ -1 +0,0 @@\n-bye\n"}),
+            json!({"old_path": "old name.rs", "new_path": "new name.rs", "renamed_file": true, "diff": ""}),
+            json!({"old_path": "huge.zip", "new_path": "huge.zip", "too_large": true, "diff": ""}),
+        ]);
+        assert!(slice.truncated);
+        assert_eq!(slice.withheld_paths, vec!["huge.zip".to_string()]);
+        let patch = slice.patch;
+        assert!(patch.contains("diff --git a/gone.txt b/gone.txt\n"), "{patch}");
+        assert!(patch.contains("deleted file mode 100755\n"), "{patch}");
+        assert!(patch.contains("+++ /dev/null\n"), "{patch}");
+        assert!(patch.contains("diff --git \"a/old name.rs\" \"b/new name.rs\"\n"), "{patch}");
+        assert!(patch.contains("similarity index 100%\n"), "{patch}");
+        assert!(patch.contains("rename from \"old name.rs\"\n"), "{patch}");
+        assert!(patch.contains("rename to \"new name.rs\"\n"), "{patch}");
+        assert!(
+            patch.contains("diff --git a/huge.zip b/huge.zip\n--- a/huge.zip\n+++ b/huge.zip\n"),
+            "{patch}"
+        );
+        assert!(patch.ends_with("\n"));
+    }
+
+    #[test]
+    fn file_contents_build_encoded_path_and_ref_and_reject_deleted_or_binary() {
+        let (dir, project) =
+            gitlab_repo("file-contents", "https://gitlab.example.com/acme/api.git");
+        let run = |_root: &Path, _host: &str, req: &GlabRequest| -> Result<String, GlabFailure> {
+            if req.path.contains("/repository/files/src%2Fdir%2Fmy%20file.rs/raw?ref=abc123") {
+                return Ok("hello\n".to_string());
+            }
+            if req.path.contains("/repository/files/bad.bin/raw?ref=abc123") {
+                return Ok("bin\u{0}ary".to_string());
+            }
+            if req.path.contains("/repository/files/head.txt/raw?ref=headsha") {
+                return Ok("at head".to_string());
+            }
+            if req.path == "projects/acme%2Fapi/merge_requests/3" {
+                return Ok(r#"{"iid": 3, "sha": "headsha", "web_url": "https://gitlab.example.com/acme/api/-/merge_requests/3"}"#.to_string());
+            }
+            Err(GlabFailure::new("not-found", "no fixture"))
+        };
+        let reply = handle_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_pr_file_contents", "projectId": "p1", "number": 3, "newPath": "src/dir/my file.rs", "commit": "abc123"}),
+            &run,
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["path"], "src/dir/my file.rs");
+        assert_eq!(reply["commit"], "abc123");
+        assert_eq!(reply["sizeBytes"], 6);
+        assert_eq!(reply["newContents"], "hello\n");
+
+        let at_head = handle_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_pr_file_contents", "projectId": "p1", "number": 3, "path": "head.txt"}),
+            &run,
+        );
+        assert_eq!(at_head["ok"], true, "{at_head}");
+        assert_eq!(at_head["commit"], "headsha");
+        assert_eq!(at_head["newContents"], "at head");
+
+        let binary = handle_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_pr_file_contents", "projectId": "p1", "number": 3, "path": "bad.bin", "commit": "abc123"}),
+            &run,
+        );
+        assert_eq!(binary["ok"], false);
+        assert_eq!(binary["reason"], "binary-file");
+
+        let deleted = handle_with(
+            &[project],
+            &json!({"type": "github_pr_file_contents", "projectId": "p1", "number": 3, "path": "gone.txt", "commit": "abc123", "changeType": "deleted"}),
+            &run,
+        );
+        assert_eq!(deleted["ok"], false);
+        assert_eq!(deleted["reason"], "unsupported-change");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn assigned_issue_filter_sends_one_assignee_parameter_and_keeps_viewer_rows() {
+        let (dir, project) = gitlab_repo("assigned", "https://gitlab.example.com/acme/api.git");
+        let calls = std::cell::RefCell::new(Vec::<String>::new());
+        let run = |_root: &Path, _host: &str, req: &GlabRequest| -> Result<String, GlabFailure> {
+            match req.path {
+                "user" => Ok(r#"{"username": "ada"}"#.into()),
+                path if path.starts_with("projects/acme%2Fapi/issues?") => {
+                    calls.borrow_mut().push(path.to_string());
+                    Ok(r#"[
+                      {"iid": 1, "title": "Both", "web_url": "u1", "state": "opened", "assignees": [{"username": "ada"}, {"username": "bob"}]},
+                      {"iid": 2, "title": "Bob only", "web_url": "u2", "state": "opened", "assignees": [{"username": "bob"}]}
+                    ]"#.to_string())
+                }
+                _ => Err(GlabFailure::new("not-found", "no fixture")),
+            }
+        };
+        let reply = handle_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_issue_list", "state": "open", "limit": 10, "involvement": "assigned", "assignee": "bob"}),
+            &run,
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        let path = calls.borrow().first().cloned().unwrap_or_default();
+        assert_eq!(path.matches("assignee_username=").count(), 1, "{path}");
+        assert!(path.contains("assignee_username=bob"), "{path}");
+        let numbers: Vec<u64> = reply["results"][0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["number"].as_u64())
+            .collect();
+        assert_eq!(numbers, vec![1], "narrowed to the viewer as well");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn provider_metadata_matches_local_git_and_remote_name_is_preserved() {
+        let remote = parse_gitlab_remote("https://gitlab.example.com/acme/api.git").unwrap();
+        assert_eq!(
+            provider_for_remote_url("https://gitlab.example.com/acme/api.git"),
+            Some(provider_info(&remote))
+        );
+        assert!(provider_for_remote_url("https://git.acme.invalid/acme/api.git").is_none());
+
+        let dir = scratch("upstream-name");
+        git(&dir, &["init"]);
+        git(&dir, &["remote", "add", "upstream", "https://gitlab.example.com/acme/api.git"]);
+        let (name, _) = gitlab_remote_named_for(&dir).unwrap().unwrap();
+        assert_eq!(name, "upstream");
+        let project = project("p1", &dir);
+        let run = |_root: &Path, _host: &str, req: &GlabRequest| -> Result<String, GlabFailure> {
+            if req.path.starts_with("projects/acme%2Fapi/merge_requests?") {
+                Ok("[]".to_string())
+            } else {
+                Err(GlabFailure::new("not-found", "no fixture"))
+            }
+        };
+        let reply =
+            handle_with(&[project], &json!({"type": "github_pr_list", "state": "open"}), &run);
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["results"][0]["remoteName"], "upstream");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
