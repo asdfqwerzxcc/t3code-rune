@@ -21,8 +21,10 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 
 mod device_pair;
+mod forge;
 mod git_support;
 mod github;
+mod gitlab;
 mod inbound;
 mod projects;
 mod remote_status;
@@ -3711,7 +3713,7 @@ where
 fn project_summary(project: &projects::Project) -> Value {
     let mut summary = project.summary();
     summary["repositoryIdentity"] =
-        github::repository_identity_for(&project.root_path()).unwrap_or(Value::Null);
+        forge::repository_identity_for(&project.root_path()).unwrap_or(Value::Null);
     summary
 }
 
@@ -4420,7 +4422,7 @@ fn dispatch(shared: &Arc<Shared>, request: &Value) -> Option<Value> {
             if kind == "github_issue_comments" {
                 request["type"] = json!("github_issue_detail");
             }
-            github::handle(&projects, &request)
+            forge::handle(&projects, &request)
         }
         "git_status" => {
             let root = match request_root_or_error(shared, request) {

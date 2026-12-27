@@ -28,9 +28,9 @@ const PR_VIEW_FIELDS: &str = "additions,author,baseRefName,body,changedFiles,clo
 const ISSUE_VIEW_FIELDS: &str = "assignees,author,body,closedAt,comments,createdAt,labels,number,state,stateReason,title,updatedAt,url";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct GitHubRemote {
-    name: String,
-    repository: String,
+pub struct GitHubRemote {
+    pub name: String,
+    pub repository: String,
 }
 
 #[derive(Debug)]
@@ -62,7 +62,7 @@ fn trim_message(text: &str) -> String {
 }
 
 /// Parses HTTPS, SSH and `git@github.com:` GitHub remotes into `owner/repository`.
-fn parse_github_remote(url: &str) -> Option<String> {
+pub fn parse_github_remote(url: &str) -> Option<String> {
     let url = url.trim();
     if url.is_empty() {
         return None;
@@ -342,6 +342,8 @@ fn resolve_projects(projects: &[Project], request: &Value) -> (Vec<ResolvedProje
                 errors.push(json!({
                     "projectId": project.id,
                     "projectTitle": project.title,
+                    "provider": "github",
+                    "host": "github.com",
                     "reason": "no-github-remote",
                     "message": "No GitHub remote is configured for this project (add an origin or other GitHub remote URL).",
                 }));
@@ -351,6 +353,8 @@ fn resolve_projects(projects: &[Project], request: &Value) -> (Vec<ResolvedProje
                 errors.push(json!({
                     "projectId": project.id,
                     "projectTitle": project.title,
+                    "provider": "github",
+                    "host": "github.com",
                     "reason": "git-error",
                     "message": error,
                 }));
@@ -369,6 +373,7 @@ fn project_payload(resolved: &ResolvedProject) -> Value {
         "workspaceRoot": resolved.project.workspace_root,
         "repository": resolved.remote.repository,
         "host": "github.com",
+        "provider": "github",
         "remoteName": resolved.remote.name,
     })
 }
@@ -558,6 +563,8 @@ fn handle_pr_list(projects: &[Project], request: &Value) -> Value {
                     errors.push(json!({
                         "projectId": project.project.id,
                         "projectTitle": project.project.title,
+                        "provider": "github",
+                        "host": "github.com",
                         "reason": "operation-failed",
                         "message": "gh pr list returned a response that was not a JSON array.",
                     }));
@@ -567,6 +574,8 @@ fn handle_pr_list(projects: &[Project], request: &Value) -> Value {
                 let mut entry = error.value();
                 entry["projectId"] = json!(project.project.id);
                 entry["projectTitle"] = json!(project.project.title);
+                entry["provider"] = json!("github");
+                entry["host"] = json!("github.com");
                 errors.push(entry);
             }
         }
@@ -994,6 +1003,9 @@ fn handle_issue_list(projects: &[Project], request: &Value) -> Value {
                     errors.push(json!({
                         "projectId": project.project.id,
                         "projectTitle": project.project.title,
+                        "repository": project.remote.repository,
+                        "provider": "github",
+                        "host": "github.com",
                         "reason": "operation-failed",
                         "message": "gh api search/issues returned invalid JSON.",
                     }));
@@ -1004,6 +1016,8 @@ fn handle_issue_list(projects: &[Project], request: &Value) -> Value {
                 entry["projectId"] = json!(project.project.id);
                 entry["projectTitle"] = json!(project.project.title);
                 entry["repository"] = json!(project.remote.repository);
+                entry["provider"] = json!("github");
+                entry["host"] = json!("github.com");
                 errors.push(entry);
             }
         }
