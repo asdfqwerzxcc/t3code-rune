@@ -230,7 +230,9 @@ impl Asking {
             } else {
                 draft.selected.push(value);
             }
-            return Some(Picked { settles: !question.multi_select, set_aside: None });
+            // A review card never submits on a click: the person may still add a per-choice
+            // note or the shared comment before pressing Submit.
+            return Some(Picked { settles: false, set_aside: None });
         }
         let untouched = question.initial_answer.as_deref() == Some(&draft.text.text);
         let set_aside = (draft.has_text() && !untouched).then(|| draft.text.text.trim().to_owned());
@@ -630,6 +632,16 @@ mod tests {
                 "notes": { "B": "New choice" }
             } }))
         );
+    }
+
+    #[test]
+    fn a_single_select_review_choice_waits_for_submit() {
+        let mut asking = Asking::default();
+        let mut q = review("design", "v2", &["A", "B"]);
+        q.multi_select = false;
+        let picked = asking.pick(&q, &q.options[0]).unwrap();
+        assert!(!picked.settles, "clicking a review option never auto-submits");
+        assert!(asking.is_selected(&q, &q.options[0]));
     }
 
     #[test]

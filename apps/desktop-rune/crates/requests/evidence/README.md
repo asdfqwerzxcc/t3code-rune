@@ -12,7 +12,9 @@ is required. Nothing here touches Git approval or Git state.
 - `requests/src/answer.rs`: review answers `{ version, picked, none, comment, notes }`; reference
   options cannot be picked; picks and the shared comment no longer clear each other on a review
   card; per-choice notes are sent only for picked choices; unpicking or choosing "None of these"
-  clears that choice's notes; explicit "None of these"; `unsent_notes` keeps notes for cancellation.
+  clears that choice's notes; explicit "None of these"; `unsent_notes` keeps notes for cancellation;
+  a review pick never auto-submits (`Picked.settles` is always false for review cards, including
+  single-select) so the choice's note field and Submit button stay available.
 - `requests/src/state.rs`: `Answered::sync` follows the request item to a new version, keeps the
   draft and marks it stale; `Outbox::begin_bound` binds the once-only submission to the card
   version; unsent notes return to the composer when a card goes away without an answer.
@@ -26,18 +28,26 @@ is required. Nothing here touches Git approval or Git state.
   version that adds or removes questions updates immediately.
 - `timeline-user/src/viewer.rs`: `Media::alt` supplies the thumbnail's accessible label, falling
   back to the shot label/caption when no alt text is given.
-- `helmr-t3shim/src/main.rs`: maps review version/shots/flags from the dialog into T3 questions;
-  strictly validates every versioned answer (explicit answer object, matching version, offered
+- `helmr-t3shim/src/main.rs`: maps review version/shots/flags from the dialog into T3 questions
+  through one shared `normalize_t3_questions` helper (also used during hydration); strictly
+  validates every versioned answer (explicit answer object, matching version, offered
   non-reference picks only, valid none/comment/notes, no unknown ids, no notes for unpicked
-  choices); once-only guard per dialog; sends the raw review answer as `reviewAnswers` plus the
-  converted answer; records the accepted answer as `questionAnswer` + `reviewVersion` on the item
-  (immutable history) and pushes the updated item to clients; hydrates read-only items and
-  once-only markers from the host's `reviewHistory` on reconnect/restart; ignores a replayed
-  dialog for an already-submitted review; plain questions behave as before.
-- `helmr-host/src/main.rs`: keeps `PendingDialog.version`, `thread_id` and `questions`; `decide`
-  rejects a stale `cardVersion` without consuming the dialog, rejects a duplicate submission
-  (also after restart), and records the accepted review in `review_history` only when `!cancelled`
-  (insert-only) without touching projects/threads or approvals. `review_history` is persisted to
+  choices); a reissued dialog id updates its dialog, item and request in place instead of
+  appending a duplicate; once-only guard per dialog; sends the raw review answer as
+  `reviewAnswers` plus the converted answer; records the accepted answer as `questionAnswer` +
+  `reviewVersion` on the item (immutable history) and pushes the updated item to clients; on
+  reconnect/restart hydrates read-only items and once-only markers from the host's
+  `reviewHistory`, normalizing raw OmO questions and converting an existing pending item to the
+  completed read-only answer (clearing its dialog/request); ignores a replayed dialog for an
+  already-submitted review; plain questions behave as before.
+- `helmr-host/src/main.rs`: keeps `PendingDialog.version`, `thread_id` and `questions`; a dialog
+  reissued under the same id replaces the pending entry, so `decide` validates against the newest
+  version; `decide` rejects a stale `cardVersion` without consuming the dialog, accepts a
+  cancellation without `cardVersion` (checked before version validation), rejects a duplicate
+  submission (also after restart), and records the accepted review in `review_history` only when
+  `!cancelled` (insert-only) without touching projects/threads or approvals. Persisted history
+  stores normalized T3 questions; deleting a thread or project removes matching
+  `review_history` entries and persists the removal. `review_history` is persisted to
   `state_dir/review-history.json`, reloaded on host start, and attached to thread details as
   `reviewHistory` so a restarted shim can rebuild read-only history and refuse a resubmit.
 - `timeline-cards/src/answered.rs`: answered review cards render read-only (version, Read-only,
@@ -63,10 +73,10 @@ Result (`test-run.log`, `TEST_EXIT=0`):
 
 | crate / target | result |
 | --- | --- |
-| `helmr-host` (bin) | 73 passed, 0 failed |
-| `helmr-t3shim` (bin) | 32 passed, 0 failed |
-| `t3-requests` (lib) | 27 passed, 0 failed |
-| `t3-requests` `tests/review.rs` (Rune `Runtime`) | 6 passed, 0 failed |
+| `helmr-host` (bin) | 75 passed, 0 failed |
+| `helmr-t3shim` (bin) | 33 passed, 0 failed |
+| `t3-requests` (lib) | 28 passed, 0 failed |
+| `t3-requests` `tests/review.rs` (Rune `Runtime`) | 7 passed, 0 failed |
 | `t3-store` (lib) | 20 passed, 0 failed |
 | `t3-timeline-cards` (lib) | 24 passed, 0 failed |
 
@@ -114,7 +124,35 @@ New tests by invariant:
   model), shim keeps `questionAnswer` after `on_dialog_closed`.
 - Cancellation (finding 6): `a_cancelled_review_closes_read_only_without_an_answer` (shim closes
   without `questionAnswer`, no submitted record) and `a_cancelled_review_decision_records_no_history`
-  (host: `cancelled: true` removes the dialog but writes no `review_history` and no file).
+  (host: `cancelled: true` without `cardVersion` removes the dialog but writes no `review_history`
+  and no file).
+
+Second gate findings (round 2):
+
+- Reissued card version (1): `a_reissued_review_card_uses_the_new_version_and_persists_normalized_questions`
+  (host: v2 then same id v3 replaces the pending dialog; v2 refused as stale, v3 accepted once,
+  duplicate refused); the shim submit test now reissues the same id at v3 and asserts one item /
+  one request, stale v2 never reaches the host, v3 accepted, duplicate refused.
+- Normalized persistence (2): the reissue/restart host test sends snake_case
+  `multi_select`/`allow_custom_answer`, a string option, and an `attachment_id` shot, then restarts
+  `Core` and asserts camelCase `multiSelect`/`allowCustomAnswer`, object option, and `attachmentId`
+  in `review-history.json`; the shim restart test hydrates raw questions and asserts the same.
+- Real host+shim integration (3): `review-integration.ts` with `fake-omo.ts` + `fake-omo.cmd`
+  starts the real `helmr-host.exe` (engine=omo, `--omo-bin fake-omo.cmd`) and real
+  `helmr-t3shim.exe`, drives the shim WebSocket RPC (`message.dispatch`, subscription,
+  `runtime-request.respond`), and runs v2 -> same-id v3 reissue -> stale v2 refused -> v3 accepted
+  once -> duplicate refused -> host+shim process restart -> read-only item restored with normalized
+  questions; log in `integration-review.log` (`INTEGRATION_EXIT=0`, `INTEGRATION PASS`). Scene
+  captures remain supplemental rendering evidence.
+- Single-select no auto-submit (4): `a_single_select_review_choice_waits_for_submit` (answer unit,
+  `settles` false) and `a_single_select_review_option_does_not_auto_submit` (Rune runtime: click
+  keeps the card open, reveals `note-design-0` and `Submit answer`, with no failed auto-submit).
+- Existing pending item hydration (5): `hydrating_review_history_completes_an_existing_pending_item`
+  (shim: pending item + dialog + request become one completed read-only item with the persisted
+  answer/version; dialog and pending request cleared).
+- Deletion cleanup (7): `deleting_threads_forgets_review_history_and_reuse_starts_empty` (host:
+  `delete_thread` and `delete_project_now` remove matching review history, persist the empty file,
+  and a recreated thread id starts with `reviewHistory: {}`).
 - Separate from Git approval: host test asserts projects/threads/`pending_feedback` unchanged;
   the only dispatched command in captures is `runtime-request.respond` (see capture logs).
 - Missing asset: scene shot `c-missing` returns HTTP 404; card shows `Image unavailable`
@@ -226,13 +264,34 @@ showing the empty composer) and removed as uninformative; `capture-submit-light.
    no `none-of-these`; stale two-question header/footer lacked `1/2` and `Next question`;
    thumbnail label was `Preview A desktop` instead of the alt text; cancelled host decide wrote a
    `review_history` entry with `answers: null`; host review history vanished after a restart.
+9. Round 2 compile: the new shim hydration test compared `item.id` with `Option<String>` from
+   `on_dialog`; fixed to `item_id.as_deref()`, test suites green. The real integration harness first
+   passed on its first run after the fixes (`STEP 1..7 ok`, `INTEGRATION PASS`, `INTEGRATION_EXIT=0`).
+
+## Real host+shim integration (round 2)
+
+`integration-review.log` is produced by the automated Bun harness `review-integration.ts` using
+`fake-omo.ts` through `fake-omo.cmd` as an OmO-style JSONL dialog source:
+
+```
+cd apps/desktop-rune
+CARGO_TARGET_DIR=C:/Users/USER/.dori/repos/t3code-rune/apps/desktop-rune/target \
+  cargo +stable-x86_64-pc-windows-gnu build --offline -p helmr-host -p helmr-t3shim
+cd crates/requests/evidence
+HELMR_BIN_DIR=C:/Users/USER/.dori/repos/t3code-rune/apps/desktop-rune/target/debug \
+  bun review-integration.ts > integration-review.log 2>&1
+```
+
+The harness runs the real host and shim binaries; it verifies the v3 reissue, stale v2 refusal,
+once-only v3 submit, normalized `review-history.json`, full host+shim restart rehydration, and
+refusal after restart. The scene captures (`requests-scene`, `timeline-cards-scene`) stay as
+supplemental component-rendering evidence.
 
 ## Unverified / limits
 
-- The real OmO `question` dialog path for review cards was not exercised end to end (stand-in
-  server and unit tests only). `omo_question_answers` translates the review answer to
-  `{selected, text, notes, none}` and the host forwards it as before, but OmO accepting the extra
-  `notes`/`none` fields is unverified.
+- The real OmO `question` dialog path for review cards was not exercised with the real OmO
+  model/CLI; the integration harness uses a fake OmO speaking the same JSONL RPC protocol. OmO
+  accepting the extra `notes`/`none` fields is unverified.
 - Review history and once-only markers now persist across a host restart (`review-history.json`)
   and are rehydrated into a restarted shim from thread detail `reviewHistory`; covered by host and
   shim tests plus the stateful UI reopen capture. Other shim state (non-review items, pending

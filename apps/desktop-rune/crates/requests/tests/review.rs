@@ -206,3 +206,33 @@ fn a_single_select_review_card_still_offers_none_of_these() {
     assert!(has(&rt, "none-of-these"));
     assert!(!has(&rt, "note-design-0"), "no choice is selected with None");
 }
+
+#[test]
+fn a_single_select_review_option_does_not_auto_submit() {
+    let (mut rt, thread) = start(7);
+    rt.update(move |app: &mut App, tx: &mut Tx| {
+        fixtures::review_single_select(app, tx, &thread);
+    });
+    rt.settle_all();
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
+    rt.click("option-0");
+    rt.settle_all();
+    // Past the old 200 ms settle delay: the card must still be open, with its note field and
+    // explicit Submit button, and no failed auto-submit.
+    for _ in 0..40 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(has(&rt, "option-0"), "the card stays open after picking a single-select option");
+    assert!(has(&rt, "note-design-0"), "a picked single-select choice gets its note field");
+    assert!(has(&rt, "next"), "the explicit Submit button remains");
+    assert!(
+        rt.elements().iter().any(|el| el.text.as_deref() == Some("Submit answer")),
+        "the footer waits for the person to submit"
+    );
+    assert!(
+        rt.elements().iter().all(|el| el.text.as_deref() != Some("Failed to submit user input.")),
+        "picking did not attempt a submission"
+    );
+}

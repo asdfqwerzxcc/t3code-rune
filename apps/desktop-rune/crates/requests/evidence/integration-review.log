@@ -1,0 +1,12 @@
+STEP 1 ok: OmO-style v2 dialog emitted, same id reissued at v3 through real host+shim
+STEP 2 ok: v2 answer rejected after reissue: stale review card: this card is at version v3, but the answer was written for v2
+STEP 3 ok: v3 answer accepted once through real host+shim
+STEP 4 ok: duplicate submit refused: no pending permission request with that id
+STEP 5 ok: review history persisted normalized (camelCase, string option, attachmentId)
+STEP 6 ok: full host+shim restart restores read-only review history with normalized questions
+STEP 7 ok: submit after restart refused: no pending permission request with that id
+INTEGRATION PASS
+HOST: helmr-host listening on 127.0.0.1:57400 (tcp) engine=omo state=C:\Users\USER\AppData\Local\Temp\helmr-review-integration-16328-1798393850781\state
+SHIM: helmr-t3shim listening on http://127.0.0.1:57402
+HOST: helmr-host listening on 127.0.0.1:57404 (tcp) engine=omo state=C:\Users\USER\AppData\Local\Temp\helmr-review-integration-16328-1798393850781\state
+SHIM: helmr-t3shim listening on http://127.0.0.1:57406
