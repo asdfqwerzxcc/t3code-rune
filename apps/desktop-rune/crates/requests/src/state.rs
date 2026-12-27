@@ -23,8 +23,15 @@ pub type Key = (ThreadRef, Id);
 #[derive(Default)]
 pub struct Outbox(HashMap<Key, Sent>);
 
+#[derive(Clone, PartialEq)]
+struct Sent {
+    state: SentState,
+    /// The review card version a submission is bound to, when it has one.
+    version: Option<Id>,
+}
+
 #[derive(Clone, Copy, PartialEq)]
-enum Sent {
+enum SentState {
     Waiting,
     /// The server has it, but the thread may still say the request is open.
     Taken,
@@ -33,16 +40,23 @@ enum Sent {
 impl Outbox {
     /// False when an answer is out already, and then nothing may be sent.
     pub fn begin(&mut self, key: &Key) -> bool {
+        self.begin_bound(key, None)
+    }
+
+    /// Like [`Outbox::begin`], binding a review answer to the card version it was written for.
+    pub fn begin_bound(&mut self, key: &Key, version: Option<Id>) -> bool {
         if self.contains(key) {
             return false;
         }
-        self.0.insert(key.clone(), Sent::Waiting);
+        self.0.insert(key.clone(), Sent { state: SentState::Waiting, version });
         true
     }
 
     pub fn finish(&mut self, key: &Key, taken: bool) {
         if taken {
-            self.0.insert(key.clone(), Sent::Taken);
+            if let Some(sent) = self.0.get_mut(key) {
+                sent.state = SentState::Taken;
+            }
         } else {
             self.0.remove(key);
         }
@@ -52,9 +66,17 @@ impl Outbox {
         self.0.contains_key(key)
     }
 
+    /// The version the submission for this request is bound to.
+    #[cfg(test)]
+    pub fn bound_version(&self, key: &Key) -> Option<&Id> {
+        self.0.get(key)?.version.as_ref()
+    }
+
     /// Forgets answered requests that are gone from their thread.
     fn tidy(&mut self, thread: &ThreadRef, open: &HashSet<Id>) {
-        self.0.retain(|(at, id), sent| at != thread || *sent == Sent::Waiting || open.contains(id));
+        self.0.retain(|(at, id), sent| {
+            at != thread || sent.state == SentState::Waiting || open.contains(id)
+        });
     }
 }
 
@@ -66,15 +88,46 @@ pub struct Answered {
     aside: Vec<String>,
     /// The texts of the answer that was sent.
     sent: Option<Vec<String>>,
+    /// The card moved on while this draft was open; the draft is kept for the new version.
+    stale: bool,
 }
 
 impl Answered {
     pub fn new(item: &Arc<Item>) -> Self {
-        Self { item: item.clone(), asking: Asking::default(), aside: Vec::new(), sent: None }
+        Self {
+            item: item.clone(),
+            asking: Asking::default(),
+            aside: Vec::new(),
+            sent: None,
+            stale: false,
+        }
     }
 
     pub fn questions(&self) -> &[Question] {
         questions(&self.item)
+    }
+
+    pub fn card_version(&self) -> Option<Id> {
+        card_version(&self.item)
+    }
+
+    /// Whether the card changed version since its draft was opened.
+    pub fn is_stale(&self) -> bool {
+        self.stale
+    }
+
+    /// Follows the request's item when it is sent again. A new card version keeps the draft and
+    /// marks it stale; the answer is written against the version on show now.
+    pub fn sync(&mut self, item: &Arc<Item>) {
+        let before = card_version(&self.item);
+        let after = card_version(item);
+        if self.item.id == item.id && self.item.revision == item.revision && before == after {
+            return;
+        }
+        if self.item.id != item.id || before != after {
+            self.stale = true;
+        }
+        self.item = item.clone();
     }
 
     pub fn set_aside(&mut self, text: String) {
@@ -91,6 +144,7 @@ impl Answered {
         let mut texts = self.aside;
         if self.sent.is_none() {
             texts.extend(self.asking.unsent_text(questions(&self.item)));
+            texts.extend(self.asking.unsent_notes(questions(&self.item)));
         }
         texts.retain(|text| !sent.contains(text));
         (!texts.is_empty()).then(|| texts.join("\n\n"))
@@ -102,6 +156,11 @@ pub fn questions(item: &Item) -> &[Question] {
         ItemBody::UserInputRequest(request) => &request.questions,
         _ => &[],
     }
+}
+
+/// The version of the review card an item carries, when it is one.
+pub fn card_version(item: &Item) -> Option<Id> {
+    questions(item).iter().find_map(|question| question.version.clone())
 }
 
 /// The values typed for a secret request. They live here only until they are sent.
@@ -332,10 +391,26 @@ pub fn shell_changed(app: &mut App, environment: &str) {
 
 #[cfg(test)]
 mod tests {
+    use serde_json::json;
+
     use super::*;
 
     fn key(id: &str) -> Key {
         (ThreadRef { environment: "e".into(), thread: "t".into() }, id.into())
+    }
+
+    fn review_item(version: &str) -> Arc<Item> {
+        let item = json!({
+            "id": "item-question-r1", "threadId": "t", "type": "user_input_request",
+            "status": "waiting", "ordinal": 1,
+            "requestId": "r1",
+            "questions": [{
+                "id": "design", "header": "Design", "question": "Pick a design",
+                "multiSelect": true, "version": version,
+                "options": [{ "label": "A" }, { "label": "B" }]
+            }]
+        });
+        Arc::new(Item::from_wire(item).expect("an item"))
     }
 
     #[test]
@@ -357,5 +432,44 @@ mod tests {
         outbox.begin(&a);
         outbox.tidy(&a.0, &HashSet::new());
         assert!(outbox.contains(&a), "kept until the server replies");
+    }
+
+    #[test]
+    fn a_review_answer_is_bound_to_its_card_version() {
+        let (mut outbox, a) = (Outbox::default(), key("r1"));
+        assert!(outbox.begin_bound(&a, Some("v1".into())));
+        assert_eq!(outbox.bound_version(&a).map(|v| v.as_ref()), Some("v1"));
+        outbox.finish(&a, true);
+        assert_eq!(outbox.bound_version(&a).map(|v| v.as_ref()), Some("v1"));
+        assert!(!outbox.begin_bound(&a, Some("v1".into())), "once only for the version");
+        assert!(!outbox.begin_bound(&a, Some("v2".into())), "and once only for the request");
+    }
+
+    #[test]
+    fn a_new_card_version_keeps_the_draft_and_marks_it_stale() {
+        let first = review_item("v1");
+        let second = review_item("v2");
+        let mut answered = Answered::new(&first);
+        let question = answered.questions()[0].clone();
+        answered.asking.pick(&question, &question.options[1]);
+        assert_eq!(answered.card_version().as_deref(), Some("v1"));
+        assert!(!answered.is_stale());
+        answered.sync(&second);
+        assert_eq!(answered.card_version().as_deref(), Some("v2"));
+        assert!(answered.is_stale());
+        assert!(answered.asking.is_selected(&question, &question.options[1]), "draft kept");
+        assert_eq!(answered.card_version().as_deref(), Some("v2"));
+    }
+
+    #[test]
+    fn unsent_review_comments_go_back_to_the_composer_when_the_card_goes_away() {
+        let item = review_item("v2");
+        let mut answered = Answered::new(&item);
+        let question = answered.questions()[0].clone();
+        answered.asking.note_mut(&question, &question.options[0]).text = "Keep this note".to_owned();
+        answered.asking.draft_mut(&question).text = TextEdit::new("Keep this comment");
+        let left = answered.left_over().expect("unsent text");
+        assert!(left.contains("Keep this comment"), "left: {left}");
+        assert!(left.contains("A: Keep this note"), "left: {left}");
     }
 }

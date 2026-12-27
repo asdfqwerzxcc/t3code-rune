@@ -303,6 +303,8 @@ struct FixtureRun {
 struct PendingDialog {
     id: String,
     method: String,
+    /// The review card's version when this dialog carries one.
+    version: Option<String>,
 }
 
 #[derive(Clone)]
@@ -353,6 +355,8 @@ struct Core {
     fixture: Option<FixtureRun>,
     run_seq: u64,
     dialogs: Vec<PendingDialog>,
+    /// Accepted review answers, read-only, by dialog id. One per dialog, never overwritten.
+    review_history: HashMap<String, Value>,
     pending_inputs: VecDeque<PendingInput>,
     /// The thread whose next local queued turn should start once the OmO reader sees idle.
     autostart_thread: Option<String>,
@@ -544,6 +548,7 @@ impl Core {
             fixture: None,
             run_seq: 0,
             dialogs: Vec::new(),
+            review_history: HashMap::new(),
             pending_inputs: VecDeque::new(),
             autostart_thread: None,
             pending_queue_ops: HashMap::new(),
@@ -1702,9 +1707,23 @@ impl Core {
 
     fn decide(&mut self, request: &Value) -> Result<(), String> {
         let dialog_id = request.get("dialogId").and_then(Value::as_str).unwrap_or("");
+        if self.review_history.contains_key(dialog_id) {
+            return Err("this review card was already submitted".into());
+        }
         let Some(index) = self.dialogs.iter().position(|dialog| dialog.id == dialog_id) else {
             return Err("no pending dialog with that id".into());
         };
+        // A review answer is bound to the card version it was written for. A stale answer is
+        // refused before the dialog is taken, so the card stays pending for the current version.
+        if let Some(version) = self.dialogs[index].version.clone() {
+            let written = request.get("cardVersion").and_then(Value::as_str).unwrap_or("");
+            if written != version {
+                return Err(format!(
+                    "stale review card: this card is at version {version}, but the answer was written for {}",
+                    if written.is_empty() { "an older version" } else { written }
+                ));
+            }
+        }
         let dialog = self.dialogs.remove(index);
         let cancelled = request.get("cancelled").and_then(Value::as_bool).unwrap_or(false);
         let feedback = request
@@ -1763,6 +1782,16 @@ impl Core {
         if let Some(proc) = self.omo.as_mut() {
             write_json_line(&mut proc.stdin, &response)
                 .map_err(|error| format!("could not answer OmO: {error}"))?;
+        }
+        if let Some(version) = dialog.version.clone() {
+            // The submitted review is immutable history: kept once, never rewritten by a retry.
+            let answers = request
+                .get("reviewAnswers")
+                .cloned()
+                .unwrap_or_else(|| response.get("answers").cloned().unwrap_or(Value::Null));
+            self.review_history.entry(dialog.id.clone()).or_insert_with(
+                || json!({ "version": version, "answers": answers, "submittedAt": now_ms() }),
+            );
         }
         if let Some(thread_id) = self.active_thread.clone() {
             self.broadcast_event(
@@ -2459,7 +2488,21 @@ impl Core {
                         items.iter().filter_map(Value::as_str).map(str::to_string).collect()
                     })
                     .unwrap_or_default();
-                self.dialogs.push(PendingDialog { id: id.to_string(), method: method.to_string() });
+                let version =
+                    value.get("questions").and_then(Value::as_array).and_then(|questions| {
+                        questions.iter().find_map(|question| {
+                            question
+                                .get("version")
+                                .and_then(Value::as_str)
+                                .filter(|version| !version.trim().is_empty())
+                                .map(str::to_string)
+                        })
+                    });
+                self.dialogs.push(PendingDialog {
+                    id: id.to_string(),
+                    method: method.to_string(),
+                    version,
+                });
                 if let Some(thread_id) = self.active_thread.clone() {
                     self.broadcast_event(
                         &thread_id,
@@ -5465,6 +5508,80 @@ mod tests {
         let status = reopened.dori_status_reply();
         assert_eq!(status["unreadReplies"], 1);
         assert_eq!(status["lastReply"], "Pong three");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_review_card_is_version_bound_once_only_and_read_only_on_the_host() {
+        let base = std::env::temp_dir().join(format!(
+            "helmr-host-review-card-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(&base).unwrap();
+        let mut opts = test_options("review-card");
+        opts.state_dir = base.join("state");
+        opts.no_seed_thread = true;
+        let mut core = Core::new(opts);
+        core.active_thread = Some("thr-review".into());
+        let projects_before = serde_json::to_string(&core.projects).unwrap();
+        let threads_before = serde_json::to_string(&core.threads).unwrap();
+
+        let questions = json!([{
+            "id": "design", "header": "Design review", "question": "Pick a design",
+            "version": "v2", "multiSelect": true,
+            "options": [
+                { "label": "A. Auto", "value": "A", "recommended": true,
+                  "shots": [{ "id": "a-dark", "group": "Dark", "attachmentId": "att-a" }] },
+                { "label": "D. Reference", "value": "D", "reference": true }
+            ]
+        }]);
+        core.on_extension_ui(&json!({
+            "id": "dialog-review", "method": "question", "title": "Design review",
+            "questions": questions
+        }));
+        assert_eq!(core.dialogs.len(), 1);
+        assert_eq!(core.dialogs[0].version.as_deref(), Some("v2"), "the host keeps the version");
+
+        let answers = json!({ "design": { "version": "v2", "picked": ["A"], "none": false,
+            "comment": "Calmer", "notes": { "A": "Keep the spacing" } } });
+
+        // An answer written for an older version is refused and the card stays pending.
+        let stale = core.decide(&json!({
+            "dialogId": "dialog-review", "cardVersion": "v1",
+            "answers": { "design": { "selected": ["A"] } }, "reviewAnswers": answers
+        }));
+        assert!(stale.unwrap_err().contains("stale review card"));
+        assert_eq!(core.dialogs.len(), 1, "the card is not consumed by a stale answer");
+        assert!(core.review_history.is_empty());
+
+        // The answer for the card's current version is accepted and kept read-only.
+        core.decide(&json!({
+            "dialogId": "dialog-review", "cardVersion": "v2",
+            "answers": { "design": { "selected": ["A"], "text": "Calmer" } },
+            "reviewAnswers": answers
+        }))
+        .unwrap();
+        assert!(core.dialogs.is_empty());
+        let kept = core.review_history.get("dialog-review").expect("kept history");
+        assert_eq!(kept["version"], "v2");
+        assert_eq!(kept["answers"], answers);
+        let submitted_at = kept["submittedAt"].clone();
+
+        // Another submission for the same card is refused and does not rewrite history.
+        let again = core.decide(&json!({
+            "dialogId": "dialog-review", "cardVersion": "v2",
+            "answers": { "design": { "selected": ["D"] } },
+            "reviewAnswers": { "design": { "version": "v2", "picked": ["D"] } }
+        }));
+        assert!(again.unwrap_err().contains("already submitted"));
+        assert_eq!(core.review_history["dialog-review"]["answers"], answers);
+        assert_eq!(core.review_history["dialog-review"]["submittedAt"], submitted_at);
+
+        // Answering a design review does not touch Git state or ask for any approval.
+        assert_eq!(serde_json::to_string(&core.projects).unwrap(), projects_before);
+        assert_eq!(serde_json::to_string(&core.threads).unwrap(), threads_before);
+        assert!(core.pending_feedback.is_none());
         let _ = std::fs::remove_dir_all(&base);
     }
 }

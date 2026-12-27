@@ -29,6 +29,8 @@ pub struct Fixtures {
     pub long: ThreadRef,
     /// Stopped at an approval and a set of questions.
     pub asking: ThreadRef,
+    /// Waiting on a versioned design-review card with shot groups.
+    pub review: ThreadRef,
 }
 
 /// Fills the store with four projects and some twenty threads in every state a row can have.
@@ -46,11 +48,17 @@ pub fn fill(app: &mut App) -> Fixtures {
     }
     let reference =
         |thread: &str| ThreadRef { environment: ENVIRONMENT.into(), thread: thread.into() };
-    let shown =
-        Fixtures { project: "atlas".into(), long: reference("long"), asking: reference("asking") };
-    for (thread, projection) in
-        [(&shown.long, conversation::long(now)), (&shown.asking, conversation::asking(now))]
-    {
+    let shown = Fixtures {
+        project: "atlas".into(),
+        long: reference("long"),
+        asking: reference("asking"),
+        review: reference("review"),
+    };
+    for (thread, projection) in [
+        (&shown.long, conversation::long(now)),
+        (&shown.asking, conversation::asking(now)),
+        (&shown.review, conversation::review(now)),
+    ] {
         let open = store.details.entry(thread.clone()).or_default();
         open.keep_open();
         let snapshot =
@@ -60,6 +68,22 @@ pub fn fill(app: &mut App) -> Fixtures {
         }
     }
     shown
+}
+
+/// Sends the waiting review card again at another version, as the server would when the design
+/// changed while a draft was open.
+pub fn review_version(app: &mut App, tx: &mut Tx, thread: &ThreadRef, version: &str) {
+    let Some(open) = app.get_mut::<Store>().details.get_mut(thread) else { return };
+    let snapshot = json!({
+        "kind": "snapshot",
+        "snapshotSequence": 2,
+        "projection": conversation::review_at(Timestamp::now(), version),
+    });
+    if let Some(event) = DetailEvent::read(snapshot) {
+        open.detail.apply(event);
+        open.detail.revision = crate::next_revision();
+        app.emit(tx, DetailChanged(thread.clone()));
+    }
 }
 
 /// Closes a request of the asking thread, as its answer would.

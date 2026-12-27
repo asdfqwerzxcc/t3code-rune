@@ -1,0 +1,6 @@
+rune: GPU "Intel(R) Iris(R) Xe Graphics" (wgpu; Dx12, IntegratedGpu): the GPU a window would get (it drives the primary display)
+SENT orchestration.dispatchCommand {"type":"runtime-request.respond","commandId":"a9b92313-3041-4a7c-a8d9-a33186da1f65","threadId":"parent","requestId":"r1","answers":{"design":{"version":"v2","picked":["B"],"none":false,"comment":"B, with A's spacing","notes":{"B":"Keep one shared button"}}}}
+REVIEW submit {"type":"runtime-request.respond","commandId":"a9b92313-3041-4a7c-a8d9-a33186da1f65","threadId":"parent","requestId":"r1","answers":{"design":{"version":"v2","picked":["B"],"none":false,"comment":"B, with A's spacing","notes":{"B":"Keep one shared button"}}}}
+rune: 301 frames at 60 fps, gpu init 121.9 ms, first frame 15.76 ms, frame cpu mean 3.271 ms p50 1.185 p95 8.768 max 65.580, 3 instances
+rune: frame cpu p99 14.440 ms, over budget 2 of 300 frames after the first (16.67 ms a frame at 60 fps)
+rune: animating frames 103 (cpu p50 4.794 p95 8.687 ms), at-rest frames 197 (the window draws none; forced cpu p50 0.531 p95 8.670 ms), layout nodes 17, glyphs 0

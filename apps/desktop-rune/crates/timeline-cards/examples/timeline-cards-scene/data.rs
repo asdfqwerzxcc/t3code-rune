@@ -445,6 +445,39 @@ fn crew(now: Timestamp) -> Vec<Value> {
             "waiting",
             json!({ "handoffStatus": "pending", "environmentId": "rack" }),
         ),
+        it(
+            "request-review",
+            "user_input_request",
+            "completed",
+            json!({
+                "requestId": "review",
+                "questions": [{
+                    "id": "design",
+                    "header": "Design review",
+                    "question": "Compare account picker designs",
+                    "version": "v2",
+                    "multiSelect": true,
+                    "options": [
+                        { "label": "A. Auto account", "description": "One suggested account, filled in by default",
+                          "value": "A", "recommended": true,
+                          "shots": [{ "id": "a-desktop", "group": "Desktop", "label": "A desktop",
+                                "attachmentId": "att-review-a" }] },
+                        { "label": "B. One picker", "description": "A single picker for every account",
+                          "value": "B",
+                          "shots": [{ "id": "b-dark", "group": "Dark", "label": "B dark",
+                                "attachmentId": "att-review-b" }] },
+                        { "label": "D. Moving mid-thread", "description": "Reference only",
+                          "value": "D", "reference": true }
+                    ]
+                }],
+                "questionAnswer": { "answers": { "design": {
+                    "version": "v2", "picked": ["B"], "none": false,
+                    "comment": "B, but keep A's spacing.",
+                    "notes": { "B": "Use one shared button, not a split control." }
+                } } },
+                "answeredBy": { "environmentId": "fixtures", "threadId": "long", "title": "Lead" },
+            }),
+        ),
     ]
 }
 

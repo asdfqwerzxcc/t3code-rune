@@ -24,6 +24,20 @@ fn begin(app: &mut App, key: &Key) -> bool {
     first
 }
 
+fn begin_bound(app: &mut App, key: &Key, version: Option<Id>) -> bool {
+    match version {
+        Some(version) => {
+            let state = app.get_mut::<Requests>();
+            let first = state.outbox.begin_bound(key, Some(version));
+            if first {
+                state.errors.remove(key);
+            }
+            first
+        }
+        None => begin(app, key),
+    }
+}
+
 /// Records the reply. Returns whether the server took the answer.
 fn finish(app: &mut App, key: &Key, result: Result<(), String>) -> bool {
     let state = app.get_mut::<Requests>();
@@ -134,7 +148,8 @@ pub fn decline_with_feedback(app: &mut App, tx: &mut Tx, thread: &ThreadRef) {
 }
 
 pub fn submit(app: &mut App, tx: &mut Tx, key: Key, answers: Map<String, Value>) {
-    if !begin(app, &key) {
+    let version = app.get::<Requests>().answered.get(&key).and_then(|it| it.card_version());
+    if !begin_bound(app, &key, version) {
         return;
     }
     let texts = answers.values().filter_map(Value::as_str).map(str::to_owned).collect();
@@ -144,8 +159,9 @@ pub fn submit(app: &mut App, tx: &mut Tx, key: Key, answers: Map<String, Value>)
     let answers = Answers { answers, ..Answers::default() };
     let (thread, request) = key.clone();
     answer_questions(app, tx, &thread, &request, answers, move |app, _, result| {
-        let failed = |_| t(app, "Failed to submit user input.", &[]);
-        let result = result.map_err(failed);
+        let result = result.map_err(|error| {
+            message(&error).unwrap_or_else(|| t(app, "Failed to submit user input.", &[]))
+        });
         if !finish(app, &key, result)
             && let Some(answered) = app.get_mut::<Requests>().answered.get_mut(&key)
         {
