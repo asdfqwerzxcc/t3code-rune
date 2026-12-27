@@ -29,6 +29,19 @@ are read-only), per the brief's dropped write-mutation scope.
   (`gitlab::tests::partial_approval_reports_review_required`); a self-hosted GitLab URL
   with an explicit port resolves to the same project identity in the Code/diff tab
   (`reference::tests::resolves_a_self_hosted_gitlab_url_with_an_explicit_port`).
+  MR detail maps GitLab `reviewers` into actor objects and the shim maps them through
+  detail and activity, so requested-but-not-yet-approved reviewers stay visible
+  (`gitlab::tests::requested_reviewers_are_kept_before_any_approval`, shim
+  `tests::gitlab_detail_and_activity_keep_requested_reviewers`). GitLab `search`
+  is sent only for trimmed queries of at least three characters; shorter MR/issue
+  queries fetch the unsearched page and the host narrows title/description/iid
+  (`short_merge_request_queries_are_narrowed_locally`,
+  `short_issue_queries_are_narrowed_locally`). For GitLab diffs the shim advertises
+  `withheldFilesReadable: true` because the host serves withheld files through
+  `pullRequests.diffFileContents`; GitHub keeps its pre-existing false behaviour
+  (`tests::gitlab_diff_advertises_withheld_file_reads_without_changing_github`).
+  `head_pipeline` remains the only GitLab check ported; stage/job/downstream
+  pipeline checks are a documented scope limitation (carried in the PR body, lead-owned).
 - r3 local Git served — `git_support::tests::local_git_status_diff_and_commit_work_on_a_gitlab_remote_without_any_cli`
   covers local Git status/diff/stage/commit with a GitLab remote and no GitLab CLI.
 - r3 ADE part handed-off: lead (dori) / Helmr ADE owner — **unmet here**: no ADE
@@ -50,8 +63,8 @@ Run from `apps/desktop-rune` with `cargo +1.99.1-x86_64-pc-windows-gnu`:
 - `cargo fmt --all -- --check`
 - `cargo clippy --locked -p helmr-host -p helmr-t3shim --all-targets --no-deps`
 
-Test counts after the sixth gate-review fixes: helmr-host 130 passed, helmr-t3shim
-41 passed, t3-pr-code passed (port-URL resolution test included).
+Test counts after the seventh gate-review fixes: helmr-host 133 passed, helmr-t3shim
+43 passed, t3-pr-code 14 passed (port-URL resolution test included).
 
 ## Unverified / not tested
 

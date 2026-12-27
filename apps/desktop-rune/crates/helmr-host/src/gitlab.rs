@@ -1152,6 +1152,26 @@ fn normalized_labels(mr: &Value) -> Vec<Value> {
         .unwrap_or_default()
 }
 
+const MIN_GITLAB_SEARCH_LEN: usize = 3;
+
+/// GitLab's search index does not answer queries shorter than three characters. For those we
+/// read the unsearched page and narrow it here, matching title, description or iid.
+fn matches_short_query(value: &Value, query: &str) -> bool {
+    let needle = query.to_lowercase();
+    let in_field = |field: &str| {
+        value
+            .get(field)
+            .and_then(Value::as_str)
+            .is_some_and(|text| text.to_lowercase().contains(&needle))
+    };
+    in_field("title")
+        || in_field("description")
+        || value
+            .get("iid")
+            .and_then(Value::as_u64)
+            .is_some_and(|iid| iid.to_string().contains(&needle))
+}
+
 fn normalized_people(value: Option<&Value>) -> Vec<Value> {
     value
         .and_then(Value::as_array)
@@ -1548,8 +1568,13 @@ fn handle_pr_list(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Valu
         author.eq_ignore_ascii_case("me") || author.eq_ignore_ascii_case("@me")
     });
     let review_filter = filters.get("review").and_then(Value::as_str);
-    let has_client_filter =
-        filters.as_object().is_some_and(|object| !object.is_empty()) || involvement == "reviewing";
+    let short_query = query
+        .as_deref()
+        .filter(|text| text.chars().count() < MIN_GITLAB_SEARCH_LEN)
+        .map(str::to_string);
+    let has_client_filter = filters.as_object().is_some_and(|object| !object.is_empty())
+        || involvement == "reviewing"
+        || short_query.is_some();
     let strict_states = review_filter.is_some() || involvement == "reviewing";
     let mut results = Vec::new();
     for project in resolved {
@@ -1597,8 +1622,10 @@ fn handle_pr_list(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Valu
         {
             base_params.push(("reviewer_username".into(), name.clone()));
         }
-        if let Some(text) = &query {
-            base_params.push(("search".into(), text.clone()));
+        if let Some(text) =
+            query.as_deref().filter(|text| text.chars().count() >= MIN_GITLAB_SEARCH_LEN)
+        {
+            base_params.push(("search".into(), text.to_string()));
         }
         let groups: Vec<Vec<String>> = filters
             .get("labels")
@@ -1675,7 +1702,13 @@ fn handle_pr_list(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Valu
                 }
             };
             let raw_count = items.len();
-            let mut page_items: Vec<Value> = items.iter().map(normalize_pr_item).collect();
+            let mut page_items: Vec<Value> = items
+                .iter()
+                .filter(|mr| {
+                    short_query.as_deref().is_none_or(|needle| matches_short_query(mr, needle))
+                })
+                .map(normalize_pr_item)
+                .collect();
             match apply_list_states(
                 ctx,
                 &project.root,
@@ -2255,6 +2288,7 @@ fn handle_pr_view(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Valu
         "commentsTruncated": comments_truncated,
         "reviews": reviews,
         "latestReviews": [],
+        "reviewers": normalized_people(mr.get("reviewers")),
         "commits": commits,
         "commitsTruncated": commits_truncated,
         "reviewComments": review_comments,
@@ -2742,6 +2776,7 @@ fn handle_issue_list(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> V
         .map(str::to_string);
     let query =
         request.get("query").and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty());
+    let short_query = query.filter(|text| text.chars().count() < MIN_GITLAB_SEARCH_LEN);
     let order = match request.get("sort").and_then(Value::as_str).unwrap_or("updated") {
         "created" => "created_at",
         _ => "updated_at",
@@ -2780,7 +2815,7 @@ fn handle_issue_list(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> V
             ("page".into(), page.to_string()),
         ];
         params.extend(involvement);
-        if let Some(text) = query {
+        if let Some(text) = query.filter(|text| text.chars().count() >= MIN_GITLAB_SEARCH_LEN) {
             params.push(("search".into(), text.to_string()));
         }
         if !labels.is_empty() {
@@ -2814,6 +2849,9 @@ fn handle_issue_list(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> V
                                     })
                                 }),
                             None => true,
+                        })
+                        .filter(|issue| {
+                            short_query.is_none_or(|needle| matches_short_query(issue, needle))
                         })
                         .map(normalize_issue_list_item)
                         .collect();
@@ -4858,6 +4896,135 @@ mod tests {
         assert_eq!(identity["canonicalKey"], "git.cold.test/acme/tool");
         clear_auth_refresh_hook();
         *AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn requested_reviewers_are_kept_before_any_approval() {
+        let (dir, project) =
+            gitlab_repo("requested-reviewers", "https://gitlab.example.com/acme/api.git");
+        let mr = r#"{"iid": 3, "web_url": "https://gitlab.example.com/acme/api/-/merge_requests/3", "sha": "head",
+            "reviewers": [{"username": "carol", "name": "Carol"}, {"username": "dave", "name": ""}]}"#;
+        let approvals = r#"{"approved": false, "approved_by": []}"#;
+        let run = view_fixture_runner(mr, "[]", Ok(approvals));
+        let reply = handle_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_pr_view", "projectId": "p1", "number": 3}),
+            &run,
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        let reviewers = reply["data"]["reviewers"].as_array().expect("reviewers array");
+        assert_eq!(reviewers.len(), 2);
+        assert_eq!(reviewers[0]["login"], "carol");
+        assert_eq!(reviewers[0]["name"], "Carol");
+        assert_eq!(reviewers[1]["login"], "dave");
+        assert!(reviewers[1]["name"].is_null());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn short_merge_request_queries_are_narrowed_locally() {
+        let (dir, project) =
+            gitlab_repo("mr-short-search", "https://gitlab.example.com/acme/api.git");
+        let calls = std::sync::Mutex::new(Vec::<String>::new());
+        let mrs = r#"[
+            {"iid": 1, "title": "Add ab feature", "description": "body", "author": {"username": "ada"}, "state": "opened", "web_url": "u1"},
+            {"iid": 2, "title": "Other", "description": "contains ab in description", "author": {"username": "ada"}, "state": "opened", "web_url": "u2"},
+            {"iid": 3, "title": "Unrelated", "description": "nothing", "author": {"username": "ada"}, "state": "opened", "web_url": "u3"}
+        ]"#;
+        let run = |_root: &Path, _host: &str, req: &GlabRequest| -> Result<String, GlabFailure> {
+            if req.path.starts_with("projects/acme%2Fapi/merge_requests?") {
+                calls
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(req.path.to_string());
+                return Ok(mrs.to_string());
+            }
+            Err(GlabFailure::new("not-found", "no fixture"))
+        };
+        let short = handle_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_pr_list", "state": "open", "query": "ab", "limit": 10}),
+            &run,
+        );
+        assert_eq!(short["ok"], true, "{short}");
+        let path = calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner)[0].clone();
+        assert!(!path.contains("search="), "short MR queries must not go to GitLab search: {path}");
+        let numbers: Vec<u64> = short["results"][0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["number"].as_u64())
+            .collect();
+        assert_eq!(numbers, vec![1, 2], "title and description matches survive local narrowing");
+
+        calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        let long = handle_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_pr_list", "state": "open", "query": "abc", "limit": 10}),
+            &run,
+        );
+        assert_eq!(long["ok"], true, "{long}");
+        let path = calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner)[0].clone();
+        assert!(path.contains("search=abc"), "three-character queries use GitLab search: {path}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn short_issue_queries_are_narrowed_locally() {
+        let (dir, project) =
+            gitlab_repo("issue-short-search", "https://gitlab.example.com/acme/api.git");
+        let calls = std::sync::Mutex::new(Vec::<String>::new());
+        let issues = r#"[
+            {"iid": 9, "title": "Unrelated title", "description": "contains ab only here", "web_url": "u9", "state": "opened"},
+            {"iid": 10, "title": "ab in title", "description": "other", "web_url": "u10", "state": "opened"},
+            {"iid": 11, "title": "Other", "description": "nothing", "web_url": "u11", "state": "opened"}
+        ]"#;
+        let run = |_root: &Path, _host: &str, req: &GlabRequest| -> Result<String, GlabFailure> {
+            if req.path.starts_with("projects/acme%2Fapi/issues?") {
+                calls
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(req.path.to_string());
+                return Ok(issues.to_string());
+            }
+            Err(GlabFailure::new("not-found", "no fixture"))
+        };
+        let short = handle_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_issue_list", "state": "open", "query": "ab", "limit": 10}),
+            &run,
+        );
+        assert_eq!(short["ok"], true, "{short}");
+        let path = calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner)[0].clone();
+        assert!(
+            !path.contains("search="),
+            "short issue queries must not go to GitLab search: {path}"
+        );
+        let numbers: Vec<u64> = short["results"][0]["items"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|item| item["number"].as_u64())
+            .collect();
+        assert_eq!(
+            numbers,
+            vec![9, 10],
+            "description-only and title matches survive local narrowing"
+        );
+
+        calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+        let long = handle_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_issue_list", "state": "open", "query": "abc", "limit": 10}),
+            &run,
+        );
+        assert_eq!(long["ok"], true, "{long}");
+        let path = calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner)[0].clone();
+        assert!(
+            path.contains("search=abc"),
+            "three-character issue queries use GitLab search: {path}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

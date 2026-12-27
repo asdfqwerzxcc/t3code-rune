@@ -1348,6 +1348,10 @@ fn gh_author(value: &Value) -> Value {
     json!({ "login": login, "name": name })
 }
 
+fn gh_actors(value: &Value) -> Vec<Value> {
+    value.as_array().map(|items| items.iter().map(gh_author).collect()).unwrap_or_default()
+}
+
 fn gh_labels(value: &Value) -> Vec<Value> {
     value
         .as_array()
@@ -1633,7 +1637,7 @@ fn build_pr_detail(reply: &Value) -> Value {
         "mergedAt": data["mergedAt"],
         "mergedBy": merged_by,
         "closedAt": data["closedAt"],
-        "reviewers": [],
+        "reviewers": gh_actors(&data["reviewers"]),
         "labels": gh_labels(&data["labels"]),
         "checks": checks,
         "mergeCapabilities": {"merge": false, "squash": false, "rebase": false, "fast-forward": false},
@@ -1716,7 +1720,7 @@ fn build_pr_activity(reply: &Value) -> Value {
     json!({
         "currentApprovers": latest_reviews,
         "author": gh_author(&data["author"]),
-        "reviewers": [],
+        "reviewers": gh_actors(&data["reviewers"]),
         "comments": comments,
         "commentCount": comments.len(),
         "commentsTruncated": data["commentsTruncated"].as_bool().unwrap_or(false),
@@ -2120,12 +2124,15 @@ fn build_issues_comments(reply: &Value) -> Value {
 
 fn build_pr_diff_page(reply: &Value) -> Value {
     let next_cursor = reply.get("nextCursor").cloned().unwrap_or(Value::Null);
+    // The GitLab host serves withheld files through pullRequests.diffFileContents; the older
+    // GitHub host path keeps its existing non-expandable behaviour.
+    let withheld_readable = reply.get("provider").and_then(Value::as_str) == Some("gitlab");
     json!({
         "patch": reply["patch"].as_str().unwrap_or(""),
         "truncated": reply["truncated"].as_bool().unwrap_or(false),
         "nextCursor": next_cursor,
         "omittedFileStats": [],
-        "withheldFilesReadable": false,
+        "withheldFilesReadable": withheld_readable,
     })
 }
 
@@ -9336,5 +9343,48 @@ mod tests {
             }
         }));
         assert_eq!(detail["reviewDecision"], "review-required");
+    }
+
+    #[test]
+    fn gitlab_detail_and_activity_keep_requested_reviewers() {
+        let reply = json!({
+            "ok": true, "provider": "gitlab", "projectId": "p1",
+            "repository": "acme/api", "host": "gitlab.example.com",
+            "data": {
+                "number": 3, "title": "Partial", "body": "", "url": "u",
+                "author": {"login": "ada", "name": "Ada"},
+                "state": "OPEN", "labels": [], "reviewDecision": "REVIEW_REQUIRED",
+                "statusCheckRollup": [],
+                "reviewers": [
+                    {"login": "carol", "name": "Carol"},
+                    {"login": "dave", "name": null}
+                ],
+                "comments": [], "reviews": [], "commits": []
+            }
+        });
+        let detail = build_pr_detail(&reply);
+        let reviewers = detail["reviewers"].as_array().expect("detail reviewers");
+        assert_eq!(reviewers.len(), 2);
+        assert_eq!(reviewers[0]["login"], "carol");
+        assert_eq!(reviewers[0]["name"], "Carol");
+        assert_eq!(reviewers[1]["login"], "dave");
+        let activity = build_pr_activity(&reply);
+        assert_eq!(activity["reviewers"], detail["reviewers"]);
+    }
+
+    #[test]
+    fn gitlab_diff_advertises_withheld_file_reads_without_changing_github() {
+        let gitlab = build_pr_diff_page(&json!({
+            "provider": "gitlab",
+            "patch": "diff --git a/big.bin b/big.bin\n",
+            "truncated": false,
+            "withheldPaths": ["big.bin"]
+        }));
+        assert_eq!(gitlab["withheldFilesReadable"], true);
+        let github = build_pr_diff_page(&json!({
+            "patch": "diff --git a/big.bin b/big.bin\n",
+            "truncated": false
+        }));
+        assert_eq!(github["withheldFilesReadable"], false);
     }
 }
