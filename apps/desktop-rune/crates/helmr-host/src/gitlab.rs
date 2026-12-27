@@ -328,14 +328,35 @@ fn auth_status_hosts(bin: &str, deadline: Option<Instant>) -> Result<Vec<String>
             None => AUTH_STATUS_TIMEOUT,
         };
         let args: Vec<String> = args.into_iter().map(str::to_string).collect();
-        let (_, stdout, stderr) =
+        let (success, stdout, stderr) =
             run_glab_command(bin, Path::new("."), &args, &cleared, None, true, timeout)?;
-        let hosts = parse_auth_status_hosts(&format!("{stdout}\n{stderr}"));
-        if !hosts.is_empty() {
+        if let Some(hosts) = auth_hosts_from_output(success, &stdout, &stderr)? {
             return Ok(hosts);
         }
     }
     Ok(Vec::new())
+}
+
+/// Interprets one `glab auth status` result. A failed process with no logged-in host block is a
+/// classified probe failure (offline/denied/etc.) unless it is glab's genuine "not logged in"
+/// answer; only that clears the cached hosts.
+fn auth_hosts_from_output(
+    success: bool,
+    stdout: &str,
+    stderr: &str,
+) -> Result<Option<Vec<String>>, GlabFailure> {
+    let hosts = parse_auth_status_hosts(&format!("{stdout}\n{stderr}"));
+    if !hosts.is_empty() {
+        return Ok(Some(hosts));
+    }
+    if success {
+        return Ok(None);
+    }
+    let combined = format!("{stdout}\n{stderr}").to_lowercase();
+    if combined.contains("not logged in") || combined.contains("not logged into any gitlab") {
+        return Ok(None);
+    }
+    Err(classify_glab_failure(stderr, stdout))
 }
 
 fn cache_fresh(cache: &AuthCache) -> bool {
@@ -1120,12 +1141,34 @@ fn requested_number(request: &Value) -> Option<u64> {
     })
 }
 
+/// Explicit target repository from an issue link (`scope`) or pull-request link (`repository`).
+fn explicit_repository(request: &Value) -> Option<String> {
+    ["repository", "scope"].iter().find_map(|key| {
+        request
+            .get(*key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    })
+}
+
+fn explicit_target_host(request: &Value) -> Option<String> {
+    request
+        .get("host")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|host| !host.is_empty())
+        .map(str::to_ascii_lowercase)
+}
+
 fn find_target(projects: &[Project], request: &Value) -> Result<(ResolvedProject, u64), Value> {
     let number = requested_number(request).ok_or_else(|| {
         target_failure("invalid-request", "Missing merge request or issue number.")
     })?;
     let project_id = request.get("projectId").and_then(Value::as_str).unwrap_or("");
-    let wanted_repo = request.get("repository").and_then(Value::as_str).unwrap_or("");
+    let wanted_repo = explicit_repository(request);
+    let wanted_host = explicit_target_host(request);
     let mut pool: Vec<Project> = if !project_id.is_empty() {
         projects.iter().filter(|p| p.id == project_id).cloned().collect()
     } else {
@@ -1134,31 +1177,49 @@ fn find_target(projects: &[Project], request: &Value) -> Result<(ResolvedProject
     if pool.is_empty() && !project_id.is_empty() {
         return Err(target_failure("not-found", "No project with this id was found."));
     }
-    if !wanted_repo.is_empty() {
-        pool.retain(|project| {
-            gitlab_remote_for(&project.root_path())
+    // Without an explicit project, prefer a project whose own remote is the requested repository.
+    if project_id.is_empty()
+        && let Some(repo) = &wanted_repo
+    {
+        pool.sort_by_key(|project| {
+            !gitlab_remote_for(&project.root_path())
                 .ok()
                 .flatten()
-                .is_some_and(|remote| remote.project.eq_ignore_ascii_case(wanted_repo))
+                .is_some_and(|remote| remote.project.eq_ignore_ascii_case(repo))
         });
     }
     let mut last_error: Option<Value> = None;
     for project in pool {
         let root = project.root_path();
-        match gitlab_remote_named_resolved(&root, None) {
-            Ok(Some((remote_name, remote))) => {
-                return Ok((ResolvedProject { project, remote, remote_name, root }, number));
-            }
+        let (remote_name, mut remote) = match gitlab_remote_named_resolved(&root, None) {
+            Ok(Some(found)) => found,
             Ok(None) => {
                 last_error = Some(target_failure(
                     "no-gitlab-remote",
                     "No GitLab remote is configured for this project.",
                 ));
+                continue;
             }
             Err(failure) => {
                 last_error = Some(target_failure(&failure.reason, &failure.message));
+                continue;
             }
+        };
+        if let Some(host) = &wanted_host
+            && !remote.host.eq_ignore_ascii_case(host)
+        {
+            last_error = Some(target_failure(
+                "host-mismatch",
+                "The requested host does not match this project's GitLab remote.",
+            ));
+            continue;
         }
+        // An explicit link scope/repository names the sibling project while this checkout keeps
+        // supplying the checkout root and glab auth for the same host.
+        if let Some(repo) = &wanted_repo {
+            remote.project = repo.clone();
+        }
+        return Ok((ResolvedProject { project, remote, remote_name, root }, number));
     }
     Err(last_error.unwrap_or_else(|| {
         target_failure("no-gitlab-remote", "No project with a matching GitLab remote was found.")
@@ -1255,9 +1316,28 @@ fn normalized_labels(mr: &Value) -> Vec<Value> {
 
 const MIN_GITLAB_SEARCH_LEN: usize = 3;
 
-/// GitLab's search index does not answer queries shorter than three characters. For those we
-/// read the unsearched page and narrow it here, matching title, description or iid.
+/// Exact issue/MR number from `5`, `#5` or `!5`.
+fn query_iid(query: &str) -> Option<u64> {
+    let trimmed = query.trim();
+    let digits = trimmed.strip_prefix('#').or_else(|| trimmed.strip_prefix('!')).unwrap_or(trimmed);
+    if digits.is_empty() || !digits.chars().all(|ch| ch.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse().ok()
+}
+
+/// GitLab's search index does not answer queries shorter than three characters and never matches
+/// an IID through `search`, so those read the unsearched page and are narrowed here.
+fn needs_local_query(query: &str) -> bool {
+    query.chars().count() < MIN_GITLAB_SEARCH_LEN || query_iid(query).is_some()
+}
+
 fn matches_short_query(value: &Value, query: &str) -> bool {
+    if let Some(iid) = query_iid(query)
+        && value.get("iid").and_then(Value::as_u64) == Some(iid)
+    {
+        return true;
+    }
     let needle = query.to_lowercase();
     let in_field = |field: &str| {
         value
@@ -1265,12 +1345,7 @@ fn matches_short_query(value: &Value, query: &str) -> bool {
             .and_then(Value::as_str)
             .is_some_and(|text| text.to_lowercase().contains(&needle))
     };
-    in_field("title")
-        || in_field("description")
-        || value
-            .get("iid")
-            .and_then(Value::as_u64)
-            .is_some_and(|iid| iid.to_string().contains(&needle))
+    in_field("title") || in_field("description")
 }
 
 fn normalized_people(value: Option<&Value>) -> Vec<Value> {
@@ -1677,10 +1752,7 @@ fn handle_pr_list(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Valu
         author.eq_ignore_ascii_case("me") || author.eq_ignore_ascii_case("@me")
     });
     let review_filter = filters.get("review").and_then(Value::as_str);
-    let short_query = query
-        .as_deref()
-        .filter(|text| text.chars().count() < MIN_GITLAB_SEARCH_LEN)
-        .map(str::to_string);
+    let short_query = query.as_deref().filter(|text| needs_local_query(text)).map(str::to_string);
     let has_client_filter = filters.as_object().is_some_and(|object| !object.is_empty())
         || involvement == "reviewing"
         || short_query.is_some();
@@ -1731,9 +1803,7 @@ fn handle_pr_list(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Valu
         {
             base_params.push(("reviewer_username".into(), name.clone()));
         }
-        if let Some(text) =
-            query.as_deref().filter(|text| text.chars().count() >= MIN_GITLAB_SEARCH_LEN)
-        {
+        if let Some(text) = query.as_deref().filter(|text| !needs_local_query(text)) {
             base_params.push(("search".into(), text.to_string()));
         }
         let groups: Vec<Vec<String>> = filters
@@ -2115,11 +2185,21 @@ fn merge_request_approvals(
                 .collect()
         })
         .unwrap_or_default();
-    // `approved` is authoritative: approvers may be present while more are still required.
+    // `approved` is authoritative: rules may still require approvals when nobody has approved.
+    let count = |key: &str| {
+        value
+            .get(key)
+            .and_then(|field| field.as_u64().or_else(|| field.as_str()?.trim().parse().ok()))
+            .unwrap_or(0)
+    };
+    let required = count("approvals_required");
+    let left = count("approvals_left");
+    let needs_more = required > 0 || left > 0;
     let decision = match value.get("approved").and_then(Value::as_bool) {
         Some(true) => Some("APPROVED"),
-        Some(false) if !approvers.is_empty() => Some("REVIEW_REQUIRED"),
+        Some(false) if !approvers.is_empty() || needs_more => Some("REVIEW_REQUIRED"),
         Some(false) => None,
+        None if approvers.is_empty() && needs_more => Some("REVIEW_REQUIRED"),
         None if approvers.is_empty() => None,
         None => Some("APPROVED"),
     };
@@ -2280,17 +2360,21 @@ fn handle_pr_view(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Valu
         .unwrap_or("")
         .to_string();
     // Independent endpoint reads share the operation deadline and run together.
-    let (discussions_res, approvals_res, commits_res, stats_res) = std::thread::scope(|scope| {
-        let discussions =
-            scope.spawn(|| fetch_discussions(ctx, &target.root, &host, &encoded, number));
-        let approvals =
-            scope.spawn(|| merge_request_approvals(ctx, &target.root, &host, &encoded, number));
-        let commits = scope.spawn(|| fetch_commits(ctx, &target.root, &host, &encoded, number));
-        let stats = scope.spawn(|| {
-            fetch_merge_request_stats(ctx, &target.root, &host, &target.remote.project, number)
+    let (discussions_res, approvals_res, commits_res, stats_res, states_res) =
+        std::thread::scope(|scope| {
+            let discussions =
+                scope.spawn(|| fetch_discussions(ctx, &target.root, &host, &encoded, number));
+            let approvals =
+                scope.spawn(|| merge_request_approvals(ctx, &target.root, &host, &encoded, number));
+            let commits = scope.spawn(|| fetch_commits(ctx, &target.root, &host, &encoded, number));
+            let stats = scope.spawn(|| {
+                fetch_merge_request_stats(ctx, &target.root, &host, &target.remote.project, number)
+            });
+            let states = scope.spawn(|| {
+                fetch_list_states(ctx, &target.root, &host, &target.remote.project, &[number])
+            });
+            (discussions.join(), approvals.join(), commits.join(), stats.join(), states.join())
         });
-        (discussions.join(), approvals.join(), commits.join(), stats.join())
-    });
     let join_failure =
         || GlabFailure::new("operation-failed", "A GitLab read stopped unexpectedly.");
     let (discussions, comments_truncated) = match discussions_res {
@@ -2302,11 +2386,21 @@ fn handle_pr_view(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Valu
         normalize_discussions(&discussions, &url, mr.get("diff_refs"));
     // /approvals is authoritative when it answers (it lists only current approvers). GitLab CE
     // may not serve it (404): then replay approved/unapproved notes, which keep revocations.
-    let (review_decision, approvers) = match approvals_res {
+    let (approval_decision, approvers) = match approvals_res {
         Ok(Ok(answer)) => answer,
         Ok(Err(error)) if error.reason == "not-found" => approvals_from_notes(&approval_notes),
         Ok(Err(error)) => return failure_response(error),
         Err(_) => return failure_response(join_failure()),
+    };
+    // Match the list verdict when GraphQL reviewer interaction state is available; otherwise
+    // keep the approvals-based verdict above.
+    let list_state = match states_res {
+        Ok(Ok(mut states)) => states.remove(&number),
+        _ => None,
+    };
+    let review_decision = match list_state.as_ref().and_then(|state| state.review_decision) {
+        Some("CHANGES_REQUESTED") => Some("CHANGES_REQUESTED"),
+        other => approval_decision.or(other),
     };
     let (commits, commits_truncated) = match commits_res {
         Ok(Ok(answer)) => answer,
@@ -2867,6 +2961,12 @@ fn issue_involvement_params(
             }
             params.push(("assignee_username".into(), viewer));
         }
+        "mentioned" => {
+            return Err(GlabFailure::new(
+                "unsupported-filter",
+                "GitLab issue list cannot filter by mentions; clear the mentioning filter to list issues.",
+            ));
+        }
         _ => {}
     }
     Ok((params, None))
@@ -2894,7 +2994,7 @@ fn handle_issue_list(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> V
         .map(str::to_string);
     let query =
         request.get("query").and_then(Value::as_str).map(str::trim).filter(|text| !text.is_empty());
-    let short_query = query.filter(|text| text.chars().count() < MIN_GITLAB_SEARCH_LEN);
+    let short_query = query.filter(|text| needs_local_query(text));
     let order = match request.get("sort").and_then(Value::as_str).unwrap_or("updated") {
         "created" => "created_at",
         _ => "updated_at",
@@ -2933,7 +3033,7 @@ fn handle_issue_list(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> V
             ("page".into(), page.to_string()),
         ];
         params.extend(involvement);
-        if let Some(text) = query.filter(|text| text.chars().count() >= MIN_GITLAB_SEARCH_LEN) {
+        if let Some(text) = query.filter(|text| !needs_local_query(text)) {
             params.push(("search".into(), text.to_string()));
         }
         if !labels.is_empty() {
@@ -5376,6 +5476,283 @@ mod tests {
             started.elapsed()
         );
         *AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn explicit_scope_and_repository_target_sibling_projects_on_the_same_host() {
+        let (dir, project) =
+            gitlab_repo("sibling-target", "https://gitlab.example.com/acme/lender.git");
+        let run = |_root: &Path, _host: &str, req: &GlabRequest| -> Result<String, GlabFailure> {
+            let path = req.path;
+            if path == "projects/acme%2Ftarget/issues/5" {
+                return Ok(r#"{"iid": 5, "title": "Target issue", "description": "body", "web_url": "https://gitlab.example.com/acme/target/-/issues/5", "state": "opened", "author": {"username": "ada"}, "labels": [], "assignees": [], "user_notes_count": 0}"#.to_string());
+            }
+            if path.starts_with("projects/acme%2Ftarget/issues/5/notes") {
+                return Ok("[]".to_string());
+            }
+            if path == "projects/acme%2Ftarget/merge_requests/3" {
+                return Ok(r#"{"iid": 3, "title": "Target MR", "web_url": "https://gitlab.example.com/acme/target/-/merge_requests/3", "sha": "abc", "state": "opened", "author": {"username": "ada"}}"#.to_string());
+            }
+            if path.contains("projects/acme%2Ftarget/merge_requests/3/discussions") {
+                return Ok("[]".to_string());
+            }
+            if path.contains("projects/acme%2Ftarget/merge_requests/3/approvals") {
+                return Ok(r#"{"approved": false, "approved_by": [], "approvals_required": 1}"#
+                    .to_string());
+            }
+            if path.contains("projects/acme%2Ftarget/merge_requests/3/commits") {
+                return Ok("[]".to_string());
+            }
+            if path == "graphql" {
+                return Ok(r#"{"data": {"metadata": {"enterprise": false}, "project": {"mergeRequests": {"nodes": [{"iid": "3", "approved": false, "approvedBy": {"nodes": []}, "reviewers": {"nodes": []}}]}}}}"#.to_string());
+            }
+            Err(GlabFailure::new("not-found", "no fixture"))
+        };
+        let issue = handle_with(
+            std::slice::from_ref(&project),
+            &json!({
+                "type": "github_issue_detail",
+                "projectId": "p1",
+                "host": "gitlab.example.com",
+                "scope": "acme/target",
+                "key": "5"
+            }),
+            &run,
+        );
+        assert_eq!(issue["ok"], true, "{issue}");
+        assert_eq!(issue["data"]["title"], "Target issue");
+        assert_eq!(issue["repository"], "acme/target");
+        assert_eq!(issue["projectId"], "p1");
+
+        let view = handle_with(
+            std::slice::from_ref(&project),
+            &json!({
+                "type": "github_pr_view",
+                "projectId": "p1",
+                "host": "gitlab.example.com",
+                "repository": "acme/target",
+                "number": 3
+            }),
+            &run,
+        );
+        assert_eq!(view["ok"], true, "{view}");
+        assert_eq!(view["data"]["title"], "Target MR");
+        assert_eq!(view["repository"], "acme/target");
+        assert_eq!(view["projectId"], "p1");
+        assert_eq!(view["host"], "gitlab.example.com");
+        assert_eq!(view["data"]["reviewDecision"], "REVIEW_REQUIRED");
+
+        let mismatch = handle_with(
+            std::slice::from_ref(&project),
+            &json!({
+                "type": "github_pr_view",
+                "projectId": "p1",
+                "host": "other.example.com",
+                "repository": "acme/target",
+                "number": 3
+            }),
+            &run,
+        );
+        assert_eq!(mismatch["ok"], false, "{mismatch}");
+        assert_eq!(mismatch["reason"], "host-mismatch");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mentioned_issue_filter_is_explicitly_unsupported_not_unfiltered() {
+        let (dir, project) = gitlab_repo("mentioned", "https://gitlab.example.com/acme/api.git");
+        let called = std::sync::Arc::new(AtomicBool::new(false));
+        let run = |_root: &Path, _host: &str, _req: &GlabRequest| -> Result<String, GlabFailure> {
+            called.store(true, Ordering::SeqCst);
+            Ok(r#"[{"iid": 1, "title": "Unrelated", "web_url": "u", "state": "opened"}]"#
+                .to_string())
+        };
+        let reply = handle_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_issue_list", "state": "open", "involvement": "mentioned", "limit": 10}),
+            &run,
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["results"], json!([]), "mentioned must not return unrelated issues");
+        let errors = reply["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1, "{reply}");
+        assert_eq!(errors[0]["reason"], "unsupported-filter");
+        assert!(errors[0]["message"].as_str().unwrap_or("").contains("mentions"));
+        assert!(!called.load(Ordering::SeqCst));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn approval_requirements_and_reviewer_changes_match_list_verdicts() {
+        let (dir, project) =
+            gitlab_repo("detail-verdicts", "https://gitlab.example.com/acme/api.git");
+        let mr = r#"{"iid": 3, "web_url": "https://gitlab.example.com/acme/api/-/merge_requests/3", "sha": "abc"}"#;
+        let zero_approvers = view_fixture_runner(
+            mr,
+            "[]",
+            Ok(
+                r#"{"approved": false, "approved_by": [], "approvals_required": 2, "approvals_left": 2}"#,
+            ),
+        );
+        let reply = handle_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_pr_view", "projectId": "p1", "number": 3}),
+            &zero_approvers,
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(
+            reply["data"]["reviewDecision"], "REVIEW_REQUIRED",
+            "required approvals with nobody approved must need review"
+        );
+
+        let changes_requested = |_root: &Path,
+                                 _host: &str,
+                                 req: &GlabRequest|
+         -> Result<String, GlabFailure> {
+            let path = req.path;
+            if path.ends_with("/merge_requests/3") {
+                return Ok(mr.to_string());
+            }
+            if path.contains("/discussions") || path.contains("/commits") {
+                return Ok("[]".to_string());
+            }
+            if path.contains("/approvals") {
+                return Ok(r#"{"approved": false, "approved_by": []}"#.to_string());
+            }
+            if path == "graphql" {
+                return Ok(r#"{"data": {"metadata": {"enterprise": false}, "project": {"mergeRequests": {"nodes": [{"iid": "3", "approved": false, "approvedBy": {"nodes": []}, "reviewers": {"nodes": [{"username": "ada", "mergeRequestInteraction": {"reviewState": "REQUESTED_CHANGES"}}]}}]}}}}"#.to_string());
+            }
+            Err(GlabFailure::new("not-found", "no fixture"))
+        };
+        let reply = handle_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_pr_view", "projectId": "p1", "number": 3}),
+            &changes_requested,
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(
+            reply["data"]["reviewDecision"], "CHANGES_REQUESTED",
+            "detail must match the list's requested-changes verdict"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auth_status_exit_status_distinguishes_no_login_from_failure() {
+        let failed = auth_hosts_from_output(
+            false,
+            "",
+            "error connecting to git.cold.test: connection refused",
+        )
+        .unwrap_err();
+        assert_eq!(failed.reason, "offline");
+        assert_eq!(
+            auth_hosts_from_output(false, "You are not logged into any GitLab hosts.", "").unwrap(),
+            None
+        );
+        assert_eq!(
+            auth_hosts_from_output(true, "You are not logged into any GitLab hosts.", "").unwrap(),
+            None
+        );
+        assert_eq!(
+            auth_hosts_from_output(
+                false,
+                "git.acme.dev\n  ✓ Logged in to git.acme.dev as ada (token)",
+                ""
+            )
+            .unwrap(),
+            Some(vec!["git.acme.dev".to_string()])
+        );
+
+        let _auth_guard = AUTH_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        wait_for_background_auth_refresh();
+        *AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let seeded = authenticated_hosts_impl(&|| Ok(vec!["code.acme.dev".to_string()]), false);
+        assert_eq!(seeded.hosts, vec!["code.acme.dev".to_string()]);
+        let nonzero = authenticated_hosts_impl(
+            &|| match auth_hosts_from_output(
+                false,
+                "",
+                "error connecting to code.acme.dev: connection refused",
+            ) {
+                Ok(Some(hosts)) => Ok(hosts),
+                Ok(None) => Ok(Vec::new()),
+                Err(error) => Err(error),
+            },
+            false,
+        );
+        assert_eq!(nonzero.hosts, vec!["code.acme.dev".to_string()]);
+        assert_eq!(
+            nonzero.failure.as_ref().map(|failure| failure.reason.as_str()),
+            Some("offline")
+        );
+        *AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    #[test]
+    fn hash_and_bang_iid_queries_match_locally_without_server_search() {
+        let (dir, project) = gitlab_repo("iid-queries", "https://gitlab.example.com/acme/api.git");
+        let calls = std::sync::Mutex::new(Vec::<String>::new());
+        let mrs = r#"[
+            {"iid": 5, "title": "Five", "description": "", "author": {"username": "ada"}, "state": "opened", "web_url": "u5"},
+            {"iid": 12, "title": "Twelve", "description": "", "author": {"username": "ada"}, "state": "opened", "web_url": "u12"},
+            {"iid": 15, "title": "Fifteen", "description": "", "author": {"username": "ada"}, "state": "opened", "web_url": "u15"}
+        ]"#;
+        let run = |_root: &Path, _host: &str, req: &GlabRequest| -> Result<String, GlabFailure> {
+            if req.path.starts_with("projects/acme%2Fapi/merge_requests?") {
+                calls
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .push(req.path.to_string());
+                return Ok(mrs.to_string());
+            }
+            Err(GlabFailure::new("not-found", "no fixture"))
+        };
+        for (query, expected) in [("#5", vec![5u64]), ("#12", vec![12]), ("!5", vec![5])] {
+            calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clear();
+            let reply = handle_with(
+                std::slice::from_ref(&project),
+                &json!({"type": "github_pr_list", "state": "open", "query": query, "limit": 10}),
+                &run,
+            );
+            assert_eq!(reply["ok"], true, "{query}: {reply}");
+            let path = calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner)[0].clone();
+            assert!(!path.contains("search="), "{query} must not go to GitLab search: {path}");
+            let numbers: Vec<u64> = reply["results"][0]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|item| item["number"].as_u64())
+                .collect();
+            assert_eq!(numbers, expected, "{query} must match the exact IID");
+        }
+
+        let issue_calls = std::sync::Mutex::new(Vec::<String>::new());
+        let issues = r#"[
+            {"iid": 5, "title": "Five", "description": "", "web_url": "u5", "state": "opened"},
+            {"iid": 12, "title": "Twelve", "description": "", "web_url": "u12", "state": "opened"}
+        ]"#;
+        let issue_run =
+            |_root: &Path, _host: &str, req: &GlabRequest| -> Result<String, GlabFailure> {
+                if req.path.starts_with("projects/acme%2Fapi/issues?") {
+                    issue_calls
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .push(req.path.to_string());
+                    return Ok(issues.to_string());
+                }
+                Err(GlabFailure::new("not-found", "no fixture"))
+            };
+        let reply = handle_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_issue_list", "state": "open", "query": "#12", "limit": 10}),
+            &issue_run,
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        let path = issue_calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner)[0].clone();
+        assert!(!path.contains("search="), "issue IID query must not use search: {path}");
+        assert_eq!(reply["results"][0]["items"][0]["number"], 12);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

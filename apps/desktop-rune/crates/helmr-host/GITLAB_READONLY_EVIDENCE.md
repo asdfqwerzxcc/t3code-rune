@@ -21,10 +21,16 @@ are read-only), per the brief's dropped write-mutation scope.
   classified failure instead of clearing the cache; unresolved candidate remotes surface
   that classified error instead of falling through to GitHub
   (`gitlab::tests::failed_probe_preserves_cached_host_identity_and_classifies_failure`,
-  `forge::tests::unlabelled_probe_failure_surfaces_classified_error_not_github`). One
-  forge deadline starts before provider resolution so auth-probe time is subtracted from
-  the GitLab operation budget
-  (`gitlab::tests::auth_probe_time_is_subtracted_from_the_forge_deadline`).
+  `forge::tests::unlabelled_probe_failure_surfaces_classified_error_not_github`). A
+  non-zero `glab auth status` with no logged-in host block is classified and keeps
+  cached hosts unless glab genuinely reports not-logged-in
+  (`auth_status_exit_status_distinguishes_no_login_from_failure`). One forge deadline
+  starts before provider resolution so auth-probe time is subtracted from the GitLab
+  operation budget
+  (`gitlab::tests::auth_probe_time_is_subtracted_from_the_forge_deadline`). An
+  unrelated unlabelled origin still falls back to a recognised GitHub upstream when
+  there is no GitLab evidence, while a lone unresolved origin keeps its classified
+  error (`forge::tests::non_gitlab_origin_keeps_github_upstream_fallback`).
 - r2 served — read-only `github_pr_list`, `github_pr_view`, `github_pr_diff`,
   `github_pr_file_contents`, `github_issue_list`, `github_issue_detail` dispatch
   between GitHub and GitLab in the host, with shim multi-tracker/multi-provider
@@ -37,6 +43,16 @@ are read-only), per the brief's dropped write-mutation scope.
   (`gitlab::tests::partial_approval_reports_review_required`); a self-hosted GitLab URL
   with an explicit port resolves to the same project identity in the Code/diff tab
   (`reference::tests::resolves_a_self_hosted_gitlab_url_with_an_explicit_port`).
+  Explicit link `scope`/`repository` targets sibling projects on the same host while
+  keeping the selected project checkout/auth, and request hosts are validated
+  (`explicit_scope_and_repository_target_sibling_projects_on_the_same_host`).
+  GitLab `involvement=mentioned` returns an explicit `unsupported-filter` error rather
+  than an unfiltered list (`mentioned_issue_filter_is_explicitly_unsupported_not_unfiltered`).
+  MR detail derives `REVIEW_REQUIRED` from `approvals_required`/`approvals_left` with
+  zero approvers and `CHANGES_REQUESTED` from reviewer interaction state, matching list
+  verdicts (`approval_requirements_and_reviewer_changes_match_list_verdicts`). Exact IID
+  queries (`5`, `#5`, `!5`, `#12`) are narrowed locally instead of sent to GitLab search
+  (`hash_and_bang_iid_queries_match_locally_without_server_search`).
   MR detail gets line stats from an optional GraphQL `diffStatsSummary` read, never the
   raw `/changes?access_raw_diffs=true` payload; stats failure leaves zero counts and
   detail still succeeds (`mr_detail_does_not_fetch_changes_and_tolerates_stats_failure`).
@@ -82,7 +98,7 @@ Run from `apps/desktop-rune` with `cargo +1.99.1-x86_64-pc-windows-gnu`:
 - `cargo fmt --all -- --check`
 - `cargo clippy --locked -p helmr-host -p helmr-t3shim -p t3-composer-menus --all-targets --no-deps`
 
-Test counts after the eighth gate-review fixes: helmr-host 138 passed, helmr-t3shim
+Test counts after the ninth gate-review fixes: helmr-host 143 passed, helmr-t3shim
 43 passed, t3-pr-code 14 passed, t3-composer-menus 23 passed.
 
 ## Unverified / not tested

@@ -65,13 +65,17 @@ fn resolve_remotes(
         }
     }
     if let Some(candidate) = origin_candidate {
-        // A labelled GitLab remote can still answer; otherwise an unresolved origin is a
-        // classified unknown/auth/offline error, never a GitHub fallback.
-        if let Some(remote) = parsed.iter().find_map(|(_, forge, _)| match forge {
-            Some(Forge::GitLab(remote)) => Some(remote.clone()),
+        // Preserve the existing recognised-remote fallback (GitHub first, then a labelled GitLab
+        // remote) when there is no positive GitLab evidence for the unlabelled origin. Only an
+        // origin with no recognised fallback surfaces its classified unknown/auth/offline error.
+        if let Some(github) = parsed.iter().find_map(|(_, forge, _)| match forge {
+            Some(Forge::GitHub(remote)) => Some(Forge::GitHub(remote.clone())),
             _ => None,
         }) {
-            return Resolution::Forge(Forge::GitLab(remote));
+            return Resolution::Forge(github);
+        }
+        if let Some(forge) = parsed.iter().find_map(|(_, forge, _)| forge.clone()) {
+            return Resolution::Forge(forge);
         }
         return Resolution::Unresolved {
             host: candidate.host,
@@ -637,32 +641,38 @@ mod tests {
     }
 
     #[test]
-    fn unresolved_origin_is_an_auth_error_not_a_github_fallback() {
+    fn non_gitlab_origin_keeps_github_upstream_fallback() {
         let remotes = vec![
             ("origin".to_string(), "https://code.acme.dev/acme/tool.git".to_string()),
-            ("mirror".to_string(), "https://github.com/acme/atlas.git".to_string()),
+            ("upstream".to_string(), "https://github.com/acme/atlas.git".to_string()),
         ];
         let failed = || gitlab::AuthLookup {
             hosts: Vec::new(),
             failure: Some(gitlab::GlabFailure::new("timeout", "The GitLab CLI command timed out.")),
         };
         match resolve_remotes(remotes.clone(), &failed) {
+            Resolution::Forge(Forge::GitHub(remote)) => {
+                assert_eq!(remote.name, "upstream");
+                assert_eq!(remote.repository, "acme/atlas");
+            }
+            other => {
+                panic!("a non-GitLab origin must keep the GitHub upstream fallback: {other:?}")
+            }
+        }
+        let zero = || gitlab::AuthLookup { hosts: Vec::new(), failure: None };
+        assert!(matches!(resolve_remotes(remotes, &zero), Resolution::Forge(Forge::GitHub(_))));
+
+        // Without any recognised fallback the unlabelled origin still surfaces its classified
+        // error instead of becoming a GitHub no-remote failure.
+        let only_origin =
+            vec![("origin".to_string(), "https://code.acme.dev/acme/tool.git".to_string())];
+        match resolve_remotes(only_origin, &failed) {
             Resolution::Unresolved { host, project, failure } => {
                 assert_eq!(host, "code.acme.dev");
                 assert_eq!(project, "acme/tool");
                 assert_eq!(failure.map(|failure| failure.reason), Some("timeout".to_string()));
             }
-            other => panic!("probe failure must stay classified, got {other:?}"),
-        }
-        let zero = || gitlab::AuthLookup { hosts: Vec::new(), failure: None };
-        match resolve_remotes(remotes, &zero) {
-            Resolution::Unresolved { host, failure, .. } => {
-                assert_eq!(host, "code.acme.dev");
-                assert!(failure.is_none());
-            }
-            other => {
-                panic!("an unauthenticated unlabelled origin must not route to GitHub: {other:?}")
-            }
+            other => panic!("probe failure without fallback must stay classified, got {other:?}"),
         }
     }
 
