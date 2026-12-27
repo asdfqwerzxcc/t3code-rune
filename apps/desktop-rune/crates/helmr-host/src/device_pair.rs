@@ -1389,7 +1389,14 @@ impl DevicePairing {
                 Err(error)
                     if matches!(
                         error.kind(),
-                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                        std::io::ErrorKind::WouldBlock
+                            | std::io::ErrorKind::TimedOut
+                            | std::io::ErrorKind::Interrupted
+                            // Windows reports ICMP port-unreachable from the self-unicast probe
+                            // (no listening host on this PC's own discovery port) as
+                            // WSAECONNRESET on the next recv_from; keep listening for real replies.
+                            | std::io::ErrorKind::ConnectionReset
+                            | std::io::ErrorKind::ConnectionRefused
                     ) => {}
                 Err(error) => {
                     send_error.get_or_insert(error.to_string());
@@ -3174,5 +3181,61 @@ mod tests {
         changed_transcript.push(b'x');
         let changed = derive_pair_keys(a_shared, &changed_transcript, "123456").unwrap();
         assert_ne!(keys.sas, changed.sas);
+    }
+
+    #[test]
+    fn discovery_ignores_self_port_reset_and_collects_remote_announce() {
+        // Two-PC case: the requester's own bind IP has no discovery listener, so its self-unicast
+        // probe gets ICMP port unreachable (WSAECONNRESET on Windows). A real peer on another
+        // address still answers the broadcast, so discovery must keep listening instead of
+        // treating the reset as fatal.
+        let dir = temp_dir("discover-reset");
+        let requester = DevicePairing::new_with_bind(&dir, Some(Ipv4Addr::new(127, 0, 0, 2)));
+        let port = {
+            let probe = UdpSocket::bind("0.0.0.0:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        let responder = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 3], port))).unwrap();
+        let responder_thread = thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                let Ok((len, source)) = responder.recv_from(&mut buf) else { continue };
+                let Ok(request) = serde_json::from_slice::<Value>(&buf[..len]) else { continue };
+                if request.get("magic").and_then(Value::as_str) != Some("helmr-pair-discover-v1") {
+                    continue;
+                }
+                let Some(nonce) = request.get("nonce").and_then(Value::as_str) else { continue };
+                // Reply after the requester's self-unicast ICMP reset would already have arrived.
+                thread::sleep(Duration::from_millis(250));
+                let announce = json!({
+                    "magic": "helmr-pair-announce-v1",
+                    "v": PROTOCOL_VERSION,
+                    "nonce": nonce,
+                    "deviceId": "dev-remote-peer",
+                    "name": "Remote PC",
+                    "fingerprint": "AAAA BBBB CCCC DDDD",
+                    "address": "192.168.0.14:55555",
+                    "sessionPort": 55556,
+                    "ttlRemainingMs": 10_000,
+                    "version": "test"
+                });
+                let _ = responder.send_to(&serde_json::to_vec(&announce).unwrap(), source);
+                break;
+            }
+        });
+        let result = requester.discover_on(Ipv4Addr::new(127, 0, 0, 2), port, 1500);
+        responder_thread.join().unwrap();
+        let peers = result["peers"].as_array().cloned().unwrap_or_default();
+        assert_eq!(
+            result["error"],
+            Value::Null,
+            "discovery must not abort on self-port reset: {result}"
+        );
+        assert_eq!(peers.len(), 1, "remote announce must be collected: {result}");
+        assert_eq!(peers[0]["id"], "dev-remote-peer");
+        assert_eq!(peers[0]["address"], "192.168.0.14:55555");
+        requester.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
     }
 }
