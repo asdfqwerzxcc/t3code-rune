@@ -8,6 +8,7 @@ mod copy;
 mod data;
 mod details;
 mod dialogs;
+mod dori_status;
 mod events;
 mod files;
 mod header;

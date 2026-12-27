@@ -266,6 +266,7 @@ pub fn panel(app: &App, at: &BotRef, bot: &Bot, inline: bool) -> El {
                 .pb(24.0)
                 .gap(20.0)
                 .child(now::portrait(app, at, bot))
+                .children(crate::dori_status::details(app, bot))
                 .children(now::view(app, at, bot))
                 .children(now::needs_you(app, at, bot))
                 .children(crate::inbound::view(app, at, bot))

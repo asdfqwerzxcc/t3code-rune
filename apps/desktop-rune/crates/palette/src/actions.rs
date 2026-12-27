@@ -431,12 +431,10 @@ fn places(app: &App, items: &mut Vec<Item>) {
         let to = Route::Page("workflows");
         items.push(go("workflows", t("Open workflows"), Icon::Workflow, &terms, to));
     }
-    if !server::is_helmr(app) {
-        let terms = ["usage", "use", "tokens", "cost", "spend", "limits", "stats", "analytics"];
-        let to = Route::Page("usage");
-        let usage = go("usage", t("Open usage"), Icon::ChartNoAxesColumn, &terms, to);
-        items.push(usage.command("usage.open"));
-    }
+    let terms = ["usage", "use", "tokens", "cost", "spend", "limits", "stats", "analytics"];
+    let to = Route::Page("usage");
+    let usage = go("usage", t("Open usage"), Icon::ChartNoAxesColumn, &terms, to);
+    items.push(usage.command("usage.open"));
     if server::any_capability(app, "wrappedHistory") {
         let terms = ["wrapped", "year", "recap", "review", "2026", "stats", "share"];
         items.push(go(

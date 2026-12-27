@@ -2,7 +2,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::add::is_target;
-use crate::health::{Health, Kind, Level, SilenceKind, judge};
+use crate::health::{Health, Kind, Level, Reason, Silence, SilenceKind, judge};
 use crate::live::grants;
 use crate::model::*;
 use crate::state::*;
@@ -180,4 +180,21 @@ fn ssh_targets_and_reasons() {
         Some("Refused the SSH connection")
     );
     assert_eq!(plain_reason("something new"), None);
+}
+
+#[test]
+fn hc_retry_errors_read_as_a_short_card_status_and_keep_the_raw_cause_for_details() {
+    let raw = "cannot reach <target redacted>: doriface-host connect: desktop-4uklfuj is offline (4404 ×155); next try in 226 s";
+    assert_eq!(crate::words::retry_wait(raw), Some(226));
+    assert_eq!(crate::words::retry_words(226), "3m");
+    assert_eq!(crate::words::retry_words(45), "45s");
+    assert_eq!(crate::words::retry_words(7200), "2h");
+    assert_eq!(crate::words::retry_wait("offline without a retry hint"), None);
+    assert_eq!(crate::words::retry_wait("next try in soon"), None);
+    let mut app = t3_core::App::default();
+    t3_prefs::register_in(&mut app, std::path::Path::new("/nonexistent/t3-machines-test"));
+    let silence = Silence { kind: SilenceKind::Offline, reason: Some(Reason::Error(raw.into())) };
+    assert_eq!(crate::words::silence(&app, &silence), "Offline · retry in 3m");
+    assert_eq!(crate::words::silence_detail(&silence).as_deref(), Some(raw));
+    assert!(!crate::words::silence(&app, &silence).contains("target redacted"));
 }

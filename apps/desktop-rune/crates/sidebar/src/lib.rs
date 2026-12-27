@@ -26,6 +26,8 @@ use t3_thread_find::search::ThreadMenu;
 
 use state::Sidebar;
 
+pub use frame::glass_surface;
+
 pub fn register(app: &mut App) {
     let sidebar = Sidebar::load(app);
     app.insert(sidebar);

@@ -877,6 +877,69 @@ fn refresh_catalog(state: &Mutex<ShimState>, host: &Arc<Host>) {
     }
 }
 
+/// Sends every queued frame (detail snapshots, Dori bot updates) to its subscribers.
+fn flush_frames(state: &Mutex<ShimState>) {
+    let frames = {
+        let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.take_frames()
+    };
+    deliver(frames);
+}
+
+/// Resolves the optimistic sending bubble of a deduped Dori re-send without adding a visible
+/// item: the host sends one message and one inbound row, so the chat keeps one bubble.
+fn alias_deduped_user(
+    thread: &mut ThreadState,
+    duplicate_id: &str,
+    origin: Option<&str>,
+    text: &str,
+) -> bool {
+    if thread.messages.iter().any(|message| message.id == duplicate_id)
+        || thread.aliases.iter().any(|message| message.id == duplicate_id)
+    {
+        return false;
+    }
+    let canonical = origin
+        .and_then(|origin| thread.messages.iter().find(|message| message.id == origin))
+        .or_else(|| {
+            thread
+                .messages
+                .iter()
+                .rev()
+                .find(|message| message.role == "user" && message.text == text)
+        })
+        .cloned();
+    let (text, run_id) = match canonical {
+        Some(canonical) => (canonical.text, canonical.run_id),
+        None => (text.to_string(), thread.runs.last().map(|run| run.id.clone())),
+    };
+    thread.aliases.push(HistMsg {
+        id: duplicate_id.to_string(),
+        role: "user".into(),
+        text,
+        run_id,
+        at: now_ms(),
+        attachments: Vec::new(),
+    });
+    if thread.aliases.len() > 50 {
+        let overflow = thread.aliases.len() - 50;
+        thread.aliases.drain(0..overflow);
+    }
+    true
+}
+
+/// Re-reads the Dori bot record from the host and pushes it to `bots.subscribe` streams. Keeps
+/// the sidebar row and details status section current after a send or a reply.
+fn push_dori_bot(state: &Mutex<ShimState>, host: &Host) {
+    let Ok(reply) = host.call(json!({ "type": "dori_status" })) else { return };
+    let bot = {
+        let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+        guard.dori_status = Some(reply.clone());
+        build_dori_bot(&reply, &guard)
+    };
+    push_sub_event(state, |kind| matches!(kind, SubKind::BotsList), json!({ "bots": [bot] }));
+}
+
 fn helmr_machines_summary(reply: &Value) -> Value {
     let machines = reply.get("machines").and_then(Value::as_array);
     let online = machines
@@ -1060,16 +1123,98 @@ fn chunk(id: &str, values: Vec<Value>) -> Value {
 const DORI_BOT_ID: &str = "dori";
 const DORI_THREAD_ID: &str = "bot-dori";
 
+fn dori_role_state(assigned: bool, supervisor_up: bool) -> &'static str {
+    match (assigned, supervisor_up) {
+        (false, _) => "not_set",
+        (true, true) => "active",
+        (true, false) => "configured",
+    }
+}
+
+/// The compact human status the T3 Dori surfaces render: role/supervisor state and counts only,
+/// never transport refs, pids or unit lists.
+fn build_dori_status(reply: &Value) -> Value {
+    let dori = reply.get("dori").cloned().unwrap_or_else(|| json!({}));
+    let supervisor = dori.get("supervisor").cloned().unwrap_or_else(|| json!({}));
+    let supervisor_up = supervisor.get("up").and_then(Value::as_bool).unwrap_or(false);
+    let supervisor_state = if supervisor_up {
+        "up"
+    } else if supervisor.get("pid").and_then(Value::as_u64).is_some() {
+        "stale"
+    } else {
+        "down"
+    };
+    let assigned = |key: &str| {
+        dori.get(key).and_then(Value::as_str).is_some_and(|value| !value.trim().is_empty())
+    };
+    let count = |value: &Value, keys: &[&str]| -> u64 {
+        let mut current = value;
+        for key in keys {
+            match current.get(*key) {
+                Some(next) => current = next,
+                None => return 0,
+            }
+        }
+        current.as_u64().unwrap_or(0)
+    };
+    let inbound_rows = reply.pointer("/inbound/inbound").and_then(Value::as_array);
+    let newest_helmr = inbound_rows
+        .into_iter()
+        .flatten()
+        .filter(|row| row.get("source").and_then(Value::as_str) == Some("helmr"))
+        .max_by_key(|row| row.get("receivedAt").and_then(Value::as_u64).unwrap_or(0));
+    let (bridge, bridge_error) = match newest_helmr {
+        Some(row)
+            if !matches!(
+                row.get("status").and_then(Value::as_str),
+                Some("answered" | "ignored")
+            ) =>
+        {
+            if row.get("doriPushStatus").and_then(Value::as_str) == Some("failed") {
+                ("failed", row.get("doriPushError").and_then(Value::as_str).map(str::to_string))
+            } else {
+                ("waiting", None)
+            }
+        }
+        _ => ("idle", None),
+    };
+    let backlog_items: Vec<Value> = dori
+        .pointer("/backlog/items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .take(4)
+        .filter_map(|item| {
+            let id = item.get("id").and_then(Value::as_str)?;
+            Some(json!({
+                "id": id,
+                "title": item.get("title").and_then(Value::as_str).unwrap_or(id),
+                "decision": item.get("decision").and_then(Value::as_str).unwrap_or(""),
+            }))
+        })
+        .collect();
+    json!({
+        "available": dori.get("available").and_then(Value::as_bool).unwrap_or(false),
+        "lead": dori_role_state(assigned("lead"), supervisor_up),
+        "duty": dori_role_state(assigned("duty"), supervisor_up),
+        "supervisor": supervisor_state,
+        "lanesOpen": count(&dori, &["lanes", "open"]),
+        "lanesTotal": count(&dori, &["lanes", "total"]),
+        "backlogOpen": count(&dori, &["backlog", "open"]),
+        "backlogDecide": count(&dori, &["backlog", "decide"]),
+        "approvalsPending": count(&dori, &["approvals", "pending"]),
+        "inboundFiles": dori.get("inboundFiles").and_then(Value::as_u64).unwrap_or(0),
+        "bridge": bridge,
+        "bridgeError": bridge_error,
+        "backlogItems": backlog_items,
+    })
+}
+
 /// Builds the real T3 bot record for the Dori adapter from host-reported Dori state.
 fn build_dori_bot(reply: &Value, state: &ShimState) -> Value {
-    let dori = reply.get("dori").cloned().unwrap_or_else(|| json!({}));
-    let lanes = dori.get("lanes").and_then(|v| v.get("open")).and_then(Value::as_u64).unwrap_or(0);
-    let backlog =
-        dori.get("backlog").and_then(|v| v.get("open")).and_then(Value::as_u64).unwrap_or(0);
-    let approvals =
-        dori.get("approvals").and_then(|v| v.get("pending")).and_then(Value::as_u64).unwrap_or(0);
     let at = reply.get("updatedAt").and_then(Value::as_u64).unwrap_or_else(now_ms);
-    let status_line = format!("{lanes} lanes open · {backlog} backlog · {approvals} approvals");
+    let last_reply = reply.get("lastReply").and_then(Value::as_str).map(str::trim).unwrap_or("");
+    let dori_status = build_dori_status(reply);
     json!({
         "id": DORI_BOT_ID,
         "name": "Dori",
@@ -1101,9 +1246,10 @@ fn build_dori_bot(reply: &Value, state: &ShimState) -> Value {
         "pendingOks": 0,
         "runsToday": Value::Null,
         "replyChoices": Value::Null,
-        "lastReply": { "text": status_line, "at": iso(at) },
+        "lastReply": { "text": last_reply, "at": iso(at) },
         "notice": Value::Null,
         "asking": Value::Null,
+        "doriStatus": dori_status,
     })
 }
 
@@ -2528,7 +2674,8 @@ fn handle_request(
         "bots.subscribe" => match host.call(json!({ "type": "dori_status" })) {
             Ok(reply) => {
                 let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
-                guard.add_sub(client_id, &id, SubKind::Bots);
+                guard.add_sub(client_id, &id, SubKind::BotsList);
+                guard.dori_status = Some(reply.clone());
                 let bot = build_dori_bot(&reply, &guard);
                 vec![chunk(&id, vec![json!({ "bots": [bot] })])]
             }
@@ -3192,6 +3339,21 @@ fn handle_request(
                 .collect();
             vec![exit_success(&id, json!({ "threads": threads }))]
         }
+        "server.getUsageSummary" => {
+            let mut request = payload.clone();
+            request["type"] = json!("usage_summary");
+            match host.call(request) {
+                Ok(mut reply) => {
+                    if let Some(object) = reply.as_object_mut() {
+                        object.remove("type");
+                        object.remove("id");
+                    }
+                    vec![exit_success(&id, reply)]
+                }
+                Err(error) => vec![exit_failure(&id, &error)],
+            }
+        }
+        "server.refreshUsageRates" => vec![exit_success(&id, json!({}))],
         "server.refreshProviders" => {
             refresh_catalog(state, host);
             vec![exit_success(&id, json!({}))]
@@ -3537,12 +3699,37 @@ fn dispatch_command(
                     return vec![exit_failure(id, "The Dori bot chat accepts text only in HelmR.")];
                 }
                 let mut request = json!({ "type": "dori_chat_send", "text": text });
-                if let Some(message_id) = message_id {
+                if let Some(message_id) = message_id.as_deref() {
                     request["messageId"] = json!(message_id);
                 }
                 return match host.call(request) {
                     Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {
                         let seq = state.lock().unwrap_or_else(PoisonError::into_inner).seq;
+                        let duplicate =
+                            reply.get("duplicate").and_then(Value::as_bool) == Some(true);
+                        if duplicate && let Some(duplicate_id) = message_id.as_deref() {
+                            let origin = reply.get("originMessageId").and_then(Value::as_str);
+                            let changed = {
+                                let mut guard =
+                                    state.lock().unwrap_or_else(PoisonError::into_inner);
+                                let changed = match guard.threads.get_mut(DORI_THREAD_ID) {
+                                    Some(thread) => {
+                                        alias_deduped_user(thread, duplicate_id, origin, &text)
+                                    }
+                                    None => false,
+                                };
+                                if changed {
+                                    guard.dirty_threads.insert(DORI_THREAD_ID.to_string());
+                                }
+                                changed
+                            };
+                            if changed {
+                                flush_frames(state);
+                            }
+                        }
+                        // The inbound row changed (queued/delivered/failed) or the replay was
+                        // answered, so refresh the Dori bot record for the sidebar and details.
+                        push_dori_bot(state, host);
                         vec![exit_success(id, json!({ "sequence": seq }))]
                     }
                     Ok(reply) => {
@@ -4204,6 +4391,7 @@ enum SubKind {
     Config,
     Lifecycle,
     Bots,
+    BotsList,
     BotsInbound,
     Thread(String),
     Machines,
@@ -4280,6 +4468,9 @@ struct ThreadState {
     hydrated: bool,
     pending_user_message: Option<String>,
     messages: Vec<HistMsg>,
+    /// Message ids of UI re-sends the host deduped onto an existing message: they resolve the
+    /// optimistic sending bubble without adding another visible item.
+    aliases: Vec<HistMsg>,
     items: Vec<ItemInfo>,
     runs: Vec<RunInfo>,
     requests: Vec<ReqInfo>,
@@ -4333,6 +4524,7 @@ impl ThreadState {
             hydrated: false,
             pending_user_message: None,
             messages: Vec::new(),
+            aliases: Vec::new(),
             items: Vec::new(),
             runs: Vec::new(),
             requests: Vec::new(),
@@ -5346,6 +5538,11 @@ struct ShimState {
     catalog_error: Option<String>,
     /// Real paired-machine summary from helmr-host (config.helmrMachines for the sidebar badge).
     helmr_machines: Option<Value>,
+    /// The latest host `dori_status` reply, refreshed after sends and inbound changes so the T3
+    /// Dori bot record (sidebar row and details status section) stays current.
+    dori_status: Option<Value>,
+    /// An updated Dori bot record waiting to be sent to `bots.subscribe` streams.
+    pending_bots: Option<Value>,
     manager_id: String,
     /// Events for a terminal whose attach snapshot has not been delivered yet.
     pending_terminal: HashMap<String, Vec<Value>>,
@@ -5442,6 +5639,8 @@ impl ShimState {
             provider_catalog: Vec::new(),
             catalog_error: None,
             helmr_machines: None,
+            dori_status: None,
+            pending_bots: None,
             manager_id: format!(
                 "helmr-host-{}",
                 hello.get("pid").and_then(Value::as_u64).unwrap_or(0)
@@ -5541,6 +5740,16 @@ impl ShimState {
                     "unread": value.get("unread").cloned().unwrap_or(json!(0)),
                 });
                 self.push_to_sub(|kind| matches!(kind, SubKind::BotsInbound), event);
+                if let Some(status) = self.dori_status.as_mut() {
+                    status["inbound"] = json!({
+                        "inbound": value.get("inbound").cloned().unwrap_or_else(|| json!([])),
+                        "unread": value.get("unread").cloned().unwrap_or(json!(0)),
+                    });
+                }
+                if let Some(status) = self.dori_status.clone() {
+                    let bot = build_dori_bot(&status, self);
+                    self.pending_bots = Some(bot);
+                }
             }
             Some("threads_changed") => {
                 let now = now_ms();
@@ -5988,6 +6197,17 @@ impl ShimState {
                 }
             }
         }
+        if let Some(bot) = self.pending_bots.take() {
+            let event = json!({ "bots": [bot] });
+            for client in &self.clients {
+                let Some(tx) = &client.tx else { continue };
+                for sub in &client.subs {
+                    if matches!(sub.kind, SubKind::BotsList) {
+                        frames.push((tx.clone(), chunk(&sub.request_id, vec![event.clone()])));
+                    }
+                }
+            }
+        }
         frames
     }
 
@@ -6267,6 +6487,7 @@ impl ShimState {
             .messages
             .iter()
             .filter(|message| ids.contains(&message.id))
+            .chain(thread.aliases.iter())
             .map(|message| self.message_json(thread, message))
             .collect()
     }
@@ -7093,6 +7314,76 @@ mod tests {
         assert_eq!(build_pr_checks(&view_reply)["checks"][0]["name"], "ci");
         let page = build_pr_diff_page(&json!({"patch": "diff --git a/a b/a", "truncated": false}));
         assert_eq!(page["patch"], "diff --git a/a b/a");
+    }
+
+    #[test]
+    fn dori_bot_record_carries_human_status_without_transport_ids_or_pids() {
+        let hello = json!({
+            "project": {"name": "workspace", "root": "."},
+            "model": "m",
+            "engine": "omo",
+            "threads": []
+        });
+        let state = ShimState::new(&hello, "t");
+        let reply = json!({
+            "type": "dori_status",
+            "threadId": "bot-dori",
+            "updatedAt": 1_798_365_743_962u64,
+            "lastReply": "Dori stand-in: got it",
+            "dori": {
+                "available": true,
+                "runtime": "herdr",
+                "lead": "herdr:w9:p9",
+                "duty": "herdr:w9:p8",
+                "supervisor": {"pid": 31864, "up": true, "units": ["duty", "loop"], "heartbeat": "x"},
+                "lanes": {"open": 1, "total": 167},
+                "backlog": {"open": 2, "decide": 2, "items": [
+                    {"id": "helmr-design-review", "title": "Design", "decision": "hold"},
+                    {"id": "helmr-glab", "title": "GitLab", "decision": ""}
+                ]},
+                "approvals": {"pending": 0, "items": []},
+                "inboundFiles": 3469
+            },
+            "inbound": {"unread": 1, "inbound": [
+                {"id": "inb-1", "source": "helmr", "status": "seen", "doriPushStatus": "queued", "receivedAt": 10u64}
+            ]}
+        });
+        let bot = build_dori_bot(&reply, &state);
+        let text = bot.to_string();
+        for hidden in ["herdr:w9:p9", "herdr:w9:p8", "31864", "units", "inb-1", "lanes open"] {
+            assert!(!text.contains(hidden), "bot record leaked {hidden}: {text}");
+        }
+        assert_eq!(bot["lastReply"]["text"], "Dori stand-in: got it");
+        let status = &bot["doriStatus"];
+        assert_eq!(status["available"], true);
+        assert_eq!(status["lead"], "active");
+        assert_eq!(status["duty"], "active");
+        assert_eq!(status["supervisor"], "up");
+        assert_eq!(status["lanesOpen"], 1);
+        assert_eq!(status["lanesTotal"], 167);
+        assert_eq!(status["backlogOpen"], 2);
+        assert_eq!(status["backlogDecide"], 2);
+        assert_eq!(status["approvalsPending"], 0);
+        assert_eq!(status["inboundFiles"], 3469);
+        assert_eq!(status["bridge"], "waiting");
+        assert_eq!(status["backlogItems"].as_array().map(Vec::len), Some(2));
+
+        let mut failed = reply.clone();
+        failed["dori"]["supervisor"]["up"] = json!(false);
+        failed["dori"]["lead"] = Value::Null;
+        failed["inbound"]["inbound"][0]["doriPushStatus"] = json!("failed");
+        failed["inbound"]["inbound"][0]["doriPushError"] = json!("dori send failed");
+        let bot = build_dori_bot(&failed, &state);
+        assert_eq!(bot["doriStatus"]["lead"], "not_set");
+        assert_eq!(bot["doriStatus"]["duty"], "configured");
+        assert_eq!(bot["doriStatus"]["supervisor"], "stale");
+        assert_eq!(bot["doriStatus"]["bridge"], "failed");
+        assert_eq!(bot["doriStatus"]["bridgeError"], "dori send failed");
+
+        let mut answered = reply.clone();
+        answered["inbound"]["inbound"][0]["status"] = json!("answered");
+        let bot = build_dori_bot(&answered, &state);
+        assert_eq!(bot["doriStatus"]["bridge"], "idle");
     }
 
     #[test]

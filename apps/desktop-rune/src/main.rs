@@ -19,12 +19,19 @@ fn main() {
         on_key: Some(t3_desktop::keep_from_menu),
         ..AppSpec::new("Helmr", (1100.0, 780.0), App::default, view)
     };
-    let app = t3_desktop::configure(rune::App::new(spec)).on_key_capture(
-        |app: &mut App, key: &KeyEvent, tx: &mut Tx| {
+    let app = rune::App::new(spec);
+    // Headless snapshots and scripted captures keep the solid fill; only the real window asks
+    // Windows for the Mica backdrop behind the translucent HelmR sidebar.
+    let app = if rune::is_headless() {
+        app
+    } else {
+        app.transparent(true).window_backdrop(rune::WindowBackdrop::Mica)
+    };
+    let app =
+        t3_desktop::configure(app).on_key_capture(|app: &mut App, key: &KeyEvent, tx: &mut Tx| {
             (!t3_palette::is_open(app) && t3_wrapped::on_key(app, key, tx))
                 || app.on_key.is_some_and(|f| f(app, key, tx))
-        },
-    );
+        });
     let app = app.on_quit_request(t3_file_preview::before_quit);
     let app = t3_popout::configure(app.on_ime(t3_terminal::on_ime));
     let app = t3_native::configure(t3_notify::configure(app));
@@ -144,11 +151,31 @@ fn window(app: &App, cx: &mut Cx<App>) -> El {
         Route::Settings(_) => el(),
     }
     .transition(change);
-    let mut window = row().w_full().h_full().fill(app.colors.canvas);
+    let glass = t3_sidebar::glass_surface(app, cx);
+    if std::env::var_os("HELMR_GLASS_DEBUG").is_some() {
+        use std::sync::Mutex;
+        static LAST: Mutex<Option<String>> = Mutex::new(None);
+        let state = format!(
+            "helmr={} backdrop={:?} focused={} reduced={} glass={glass}",
+            t3_prefs::server::is_helmr(app),
+            cx.window_backdrop(),
+            cx.window_focused(),
+            cx.system_reduced_transparency()
+        );
+        let mut last = LAST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if last.as_deref() != Some(state.as_str()) {
+            eprintln!("helmr-glass: {state}");
+            *last = Some(state);
+        }
+    }
+    let root_fill = if glass { rune::Color::TRANSPARENT } else { app.colors.canvas };
+    let main_fill = if glass { app.colors.canvas } else { rune::Color::TRANSPARENT };
+    let mut window = row().w_full().h_full().fill(root_fill);
     if app.window().is_none() && !matches!(app.route, Route::Page("welcome" | "pair")) {
         window = window.child(slot(Slot::Sidebar, cx));
     }
-    let window = window.child(col().key("main").grow(1.0).min_w(0.0).h_full().child(main));
+    let window =
+        window.child(col().key("main").grow(1.0).min_w(0.0).h_full().fill(main_fill).child(main));
     app.compose(el().w_full().h_full().child(window), cx)
 }
 

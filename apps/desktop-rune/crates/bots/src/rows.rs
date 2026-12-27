@@ -12,6 +12,13 @@ use crate::data::{Chat, bot, bots};
 use crate::model::{Bot, HiddenRuns, OkCard, RunFailure};
 use crate::rules::{self, SessionStatus, Step, session_status};
 
+/// The HelmR bridge state of the latest message sent from the Dori chat.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BridgeState {
+    Waiting,
+    Failed(Option<String>),
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Row {
     /// Loads what came before the first row.
@@ -37,6 +44,10 @@ pub enum Row {
         step: Option<Step>,
         failed: Option<Id>,
     },
+    /// The HelmR Dori status seed, drawn as a compact card instead of a markdown bubble.
+    DoriStatus,
+    /// The HelmR bridge send state: a typing placeholder, or why the message was not sent.
+    Bridge(BridgeState),
     Choices(Id, Vec<String>),
 }
 
@@ -153,10 +164,18 @@ fn derive(app: &App, chat: &Chat, bot: &Bot) -> Vec<(String, Row)> {
 
     let mut placed: Vec<(i64, Row)> = Vec::new();
     let mut cards = chat.cards.iter().peekable();
+    let mut status_seed = bot.dori_status.is_some();
     for (item, mine) in &said {
         let at = said_at(item);
         while let Some(card) = cards.next_if(|card| card.created_at.0 <= at) {
             placed.push((card.created_at.0, Row::Card(card.clone())));
+        }
+        if !mine && status_seed {
+            status_seed = false;
+            if words(item).is_some_and(|it| crate::dori_status::is_summary(it.text)) {
+                placed.push((at, Row::DoriStatus));
+                continue;
+            }
         }
         let message = words(item).map(|it| it.message.clone()).unwrap_or_default();
         let bubble = Bubble { item: item.id.clone(), message, mine: *mine, ..Bubble::default() };
@@ -203,12 +222,18 @@ fn derive(app: &App, chat: &Chat, bot: &Bot) -> Vec<(String, Row)> {
     let step = rules::step(detail);
     let last = said.last();
     let is_working = step.is_some();
+    let helmr_dori = t3_prefs::server::is_helmr(app) && bot.dori_status.is_some();
+    let bridge = if sending.is_empty() && helmr_dori { dori_bridge(&chat.inbound) } else { None };
     if sending.is_empty()
+        && bridge.is_none()
         && let Some(status) = status_row(&rows, last.copied(), latest, step)
     {
         rows.push(status);
     }
     rows.extend(sending.into_iter().map(Row::Sending));
+    if let Some(state) = bridge {
+        rows.push(Row::Bridge(state));
+    }
 
     if let (Some(offered), Some(latest)) = (&bot.reply_choices, latest)
         && offered.run_id == latest.id
@@ -241,6 +266,23 @@ fn shown_items<'a, I: Iterator<Item = &'a std::sync::Arc<Item>>>(
         .filter(|item| rules::is_shown(item, hidden, &typed))
         .filter_map(|item| Some((&**item, words(item)?.mine)))
         .collect()
+}
+
+/// The HelmR bridge state of the newest HelmR-sourced inbound row: waiting while Dori has not
+/// answered, failed with the real reason when the push failed, and nothing once it was answered.
+fn dori_bridge(inbound: &[crate::model::InboundItem]) -> Option<BridgeState> {
+    let latest = inbound
+        .iter()
+        .filter(|item| &*item.source == "helmr")
+        .max_by_key(|item| item.received_at.0)?;
+    if matches!(&*latest.status, "answered" | "ignored") {
+        return None;
+    }
+    if latest.dori_push_status.as_deref() == Some("failed") {
+        let error = latest.dori_push_error.clone().filter(|error| !error.trim().is_empty());
+        return Some(BridgeState::Failed(error));
+    }
+    Some(BridgeState::Waiting)
 }
 
 /// The line for what the bot does now. The reply takes its place in the same frame, and a line
@@ -301,6 +343,8 @@ fn key(row: &Row) -> String {
         Row::Stopped(at) => format!("stopped-{at}"),
         Row::Sessions(threads) => format!("sessions-{}", threads[0]),
         Row::Status { .. } => "status".into(),
+        Row::DoriStatus => "dori-status".into(),
+        Row::Bridge(_) => "dori-bridge".into(),
         Row::Choices(run, _) => format!("choices-{run}"),
     }
 }
@@ -471,6 +515,31 @@ mod tests {
             })
             .collect();
         assert_eq!(joins, [(false, true), (true, false), (false, false)]);
+    }
+
+    #[test]
+    fn dori_bridge_states_follow_the_newest_helmr_inbound_row() {
+        use crate::model::InboundItem;
+        let item = |source: &str, status: &str, push: Option<&str>, error: Option<&str>| {
+            let mut item = InboundItem::default();
+            item.source = source.into();
+            item.status = status.into();
+            item.dori_push_status = push.map(Into::into);
+            item.dori_push_error = error.map(str::to_string);
+            item.received_at = t3_store::Timestamp(1);
+            item
+        };
+        assert_eq!(dori_bridge(&[]), None);
+        assert_eq!(dori_bridge(&[item("dori", "new", None, None)]), None);
+        assert_eq!(
+            dori_bridge(&[item("helmr", "seen", Some("queued"), None)]),
+            Some(BridgeState::Waiting)
+        );
+        assert_eq!(
+            dori_bridge(&[item("helmr", "seen", Some("failed"), Some("dori send failed"))]),
+            Some(BridgeState::Failed(Some("dori send failed".into())))
+        );
+        assert_eq!(dori_bridge(&[item("helmr", "answered", Some("queued"), None)]), None);
     }
 
     #[test]

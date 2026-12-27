@@ -44,9 +44,31 @@ pub fn is_shown(app: &App) -> bool {
     !matches!(app.route, Route::Page("welcome" | "pair"))
 }
 
+/// Whether the HelmR left sidebar uses the Windows 11 system backdrop behind a translucent
+/// surface. Falls back to the solid theme fill when HelmR is off, the backdrop is not active
+/// (Windows 10, software rendering, policies) or the window is unfocused.
+pub fn glass_surface(app: &App, cx: &Cx<App>) -> bool {
+    glass_enabled(
+        t3_prefs::server::is_helmr(app),
+        cx.window_backdrop(),
+        cx.window_focused(),
+        cx.system_reduced_transparency(),
+    )
+}
+
+fn glass_enabled(
+    helmr: bool,
+    backdrop: rune::WindowBackdrop,
+    focused: bool,
+    reduced_transparency: bool,
+) -> bool {
+    helmr && backdrop.is_active() && focused && !reduced_transparency
+}
+
 /// Puts `content` in the pane. `over` floats above everything, placed from the window's corner.
 pub fn view(app: &App, cx: &Cx<App>, content: El, over: Option<El>) -> El {
     let c = &app.colors;
+    let surface = if glass_surface(app, cx) { c.canvas.alpha(0.74) } else { c.canvas };
     let frame = &app.get::<Sidebar>().frame;
     let max = (cx.window_width() - CONTENT).max(MIN);
     let width = frame.width.clamp(MIN, max);
@@ -65,7 +87,7 @@ pub fn view(app: &App, cx: &Cx<App>, content: El, over: Option<El>) -> El {
         .w(width)
         .offset(if open || peeking { 0.0 } else { -width }, 0.0)
         .offset_motion(motion::LAYOUT)
-        .fill(c.canvas)
+        .fill(surface)
         .on_hover_change(hover)
         .child(content)
         .child(edge.pin(None, Some(0.0), Some(0.0), Some(0.0)));
@@ -149,5 +171,19 @@ fn resize(app: &mut App, width: f32, done: bool, tx: &mut Tx) {
     }
     if done {
         ui_state::set(app, WIDTH, &saved);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::WindowBackdrop;
+
+    #[test]
+    fn glass_falls_back_to_the_solid_fill_without_an_active_backdrop_or_focus() {
+        assert!(!super::glass_enabled(true, WindowBackdrop::None, true, false));
+        assert!(!super::glass_enabled(true, WindowBackdrop::Mica, false, false));
+        assert!(!super::glass_enabled(false, WindowBackdrop::Mica, true, false));
+        assert!(!super::glass_enabled(true, WindowBackdrop::Mica, true, true));
+        assert!(super::glass_enabled(true, WindowBackdrop::Mica, true, false));
     }
 }

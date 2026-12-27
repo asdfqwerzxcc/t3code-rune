@@ -39,7 +39,11 @@ fn notifications(app: &App) -> Vec<El> {
         (NotificationMode::NotificationsAndSound, say("Notifications with sound")),
     ];
     let off = client::settings(app).notification_mode == NotificationMode::Off;
-    let about = "System alerts when a thread finishes, fails, or needs input or approval. Applies to this device while T3 Code Rune is open.";
+    let about = if t3_prefs::server::is_helmr(app) {
+        "System alerts when a thread finishes, fails, or needs input or approval. Applies to this device while HelmR is open."
+    } else {
+        "System alerts when a thread finishes, fails, or needs input or approval. Applies to this device while T3 Code Rune is open."
+    };
     let mut rows = vec![
         device_choice(app, "thread-notifications", field!(notification_mode), modes)
             .description(say(about))

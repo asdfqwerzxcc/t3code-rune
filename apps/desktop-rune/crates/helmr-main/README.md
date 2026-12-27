@@ -18,7 +18,45 @@ to the HelmR shim (or saved remote environments), and packaging stages `t3code`,
 `HELMR_FIXTURE`, `HELMR_PERMISSION_PRESET`, and pre-set `T3_URL`/`T3_TOKEN` to attach to an
 existing `helmr-t3shim`.
 
-## Current milestone (milestone 18)
+## Current milestone (milestone 19)
+
+T3-style cleanup of the HelmR surfaces and the M18 duplicate-send fix:
+
+- **Dori bot surfaces**: the `bot-dori` status seed is a compact human status (Lead/Duty/Supervisor
+  state words + open lanes, backlog/decide, approvals, inbound files; no transport refs, pids or
+  unit lists). The chat draws it as a compact status card instead of a bullet markdown dump; user
+  messages and Dori replies are the only bubbles. While a HelmR inbound row waits for Dori the chat
+  shows a typing placeholder (`Waiting for Dori…`); a failed push shows `Not sent to Dori` with the
+  real reason; an answered row shows the reply bubble and the placeholder disappears. The sidebar
+  Dori row shows the real last reply + time and a small bridge label (`Waiting for Dori` /
+  `Not sent`), with no aggregate summary and no unread badge. The details panel has a compact Dori
+  status section plus Inbound; Inbound rows show sender, source chip, time and preview without
+  duplicate channel/sender labels. `dori_status` includes the inbound snapshot, and the shim pushes
+  refreshed bot records on sends and inbound changes.
+- **Idempotent duplicate sends**: a deduped `dori_chat_send` (same message id or same text within
+  3 s) returns the existing row state without appending another user/status bubble, without a
+  second push, and the shim resolves the optimistic UI bubble through a message alias keyed by the
+  duplicated message id. One inbound row, one push, one chat bubble.
+- **Machines**: hc remote cards show a short `Offline · retry in 3m` status parsed from the
+  `next try in N s` hint; the full raw cause (target still redacted) is shown in Details. `Unpair`
+  leaves the card header and lives in the card overflow menu and Details, both behind a confirm.
+  The compact `Low disk:` warning and real telemetry bars stay.
+- **Settings**: General says `HelmR` (not `T3 Code Rune`) in HelmR mode; HelmR-hidden General
+  rows are also removed from settings search. Providers render as rows (`Authenticated · 52
+  models`) with a `Models` toggle that expands a chip list of the real catalog; no `driver:` term and
+  no setup/auth actions.
+- **Usage (real data)**: the Usage page stays in HelmR and opens from Ctrl+U, the sidebar link,
+  the command palette and `/usage`. `helmr-host` answers `usage_summary` by aggregating the real
+  OmO session transcripts in `<state-dir>/sessions/**/*.jsonl` (assistant `usage` records: input,
+  output, cache read/write, reasoning, cost) into the T3 `server.getUsageSummary` contract (day /
+  hour buckets, provider/model breakdown, real token and USD totals). Provider rate limits and
+  quotas are not fabricated: no limit source is reported, so the Limits view stays honest.
+- **Glass sidebar experiment**: in HelmR the window requests Win11 Mica over a transparent surface;
+  the left sidebar surface becomes translucent (`canvas` at 0.74 alpha) while the main content stays
+  opaque. Any inactive backdrop (Windows 10, software rendering, policies), unfocused window, or
+  reduced-transparency setting falls back to the solid theme fill.
+
+## Earlier milestone (milestone 18)
 
 Minimal inbound-only Dori conversation:
 

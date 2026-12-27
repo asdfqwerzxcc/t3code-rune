@@ -992,6 +992,7 @@ impl BotStore {
             "dori": environment,
             "summary": summary,
             "threadId": DORI_BOT_THREAD,
+            "inbound": self.snapshot(),
         })
     }
 
@@ -1098,80 +1099,97 @@ impl BotStore {
     }
 }
 
+/// How a Dori role reads in the status summary and bot record: a role is only called active
+/// while the supervisor heartbeat is fresh; otherwise it is merely configured or not set.
+pub fn role_state(assigned: bool, supervisor_up: bool) -> &'static str {
+    match (assigned, supervisor_up) {
+        (false, _) => "not_set",
+        (true, true) => "active",
+        (true, false) => "configured",
+    }
+}
+
+/// The supervisor state without exposing its pid or unit list.
+pub fn supervisor_state(up: bool, has_pid: bool) -> &'static str {
+    if up {
+        "up"
+    } else if has_pid {
+        "stale"
+    } else {
+        "down"
+    }
+}
+
 fn dori_summary(dori: &Value) -> String {
-    let text = |value: &Value, key: &str| {
-        value.get(key).and_then(Value::as_str).unwrap_or("-").to_string()
-    };
-    let len = |value: &Value, key: &str| value.get(key).and_then(Value::as_u64).unwrap_or(0);
+    let text =
+        |value: &Value, key: &str| value.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+    let num = |value: &Value, key: &str| value.get(key).and_then(Value::as_u64).unwrap_or(0);
     let supervisor = dori.get("supervisor").cloned().unwrap_or(Value::Null);
     let lanes = dori.get("lanes").cloned().unwrap_or(Value::Null);
     let backlog = dori.get("backlog").cloned().unwrap_or(Value::Null);
     let approvals = dori.get("approvals").cloned().unwrap_or(Value::Null);
-    let sup = if supervisor.get("up").and_then(Value::as_bool) == Some(true) {
-        format!(
-            "up · pid {} · {} units",
-            len(&supervisor, "pid"),
-            supervisor.get("units").and_then(Value::as_array).map_or(0, Vec::len)
-        )
-    } else if supervisor.get("pid").and_then(Value::as_u64).is_some() {
-        format!(
-            "stale · pid {} · {} units",
-            len(&supervisor, "pid"),
-            supervisor.get("units").and_then(Value::as_array).map_or(0, Vec::len)
-        )
-    } else {
-        "down".to_string()
+    let up = supervisor.get("up").and_then(Value::as_bool).unwrap_or(false);
+    let has_pid = supervisor.get("pid").and_then(Value::as_u64).is_some();
+    let role = |key: &str| role_state(!text(dori, key).is_empty(), up);
+    let role_words = |role: &str, state: &str| match state {
+        "active" => format!("{role} active"),
+        "configured" => format!("{role} configured"),
+        _ => format!("{role} not set"),
     };
-    let head = format!("Dori status · {}", text(dori, "runtime"));
+    let supervisor_word = match supervisor_state(up, has_pid) {
+        "up" => "Supervisor up",
+        "stale" => "Supervisor stale",
+        _ => "Supervisor down",
+    };
+    let mut backlog_line = format!("Backlog {} open", num(&backlog, "open"));
+    let decide = num(&backlog, "decide");
+    if decide > 0 {
+        backlog_line.push_str(&format!(" · {decide} to decide"));
+    }
+    let pending = num(&approvals, "pending");
+    let mut approvals_line = format!("Approvals {pending} pending");
+    let approval_names: Vec<String> = approvals
+        .get("items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| item.get("runId").and_then(Value::as_str))
+        .take(3)
+        .map(str::to_string)
+        .collect();
+    if !approval_names.is_empty() {
+        approvals_line.push_str(&format!(" ({})", approval_names.join(", ")));
+    }
     let mut lines = vec![
-        format!("Lead {} · Duty {}", text(dori, "lead"), text(dori, "duty")),
-        format!("Supervisor {sup}"),
         format!(
-            "Lanes {} open / {} · Backlog {} open ({} decide)",
-            len(&lanes, "open"),
-            len(&lanes, "total"),
-            len(&backlog, "open"),
-            len(&backlog, "decide")
+            "{} · {} · {supervisor_word}",
+            role_words("Lead", role("lead")),
+            role_words("Duty", role("duty"))
         ),
+        format!("Lanes {} open of {} · {backlog_line}", num(&lanes, "open"), num(&lanes, "total")),
+        format!("{approvals_line} · Inbound files {}", num(dori, "inboundFiles")),
     ];
-    let pending = len(&approvals, "pending");
-    let mut tail =
-        format!("Approvals {pending} pending · Inbound files {}", len(dori, "inboundFiles"));
-    if let Some(items) = approvals.get("items").and_then(Value::as_array)
-        && !items.is_empty()
-    {
-        let names: Vec<String> = items
-            .iter()
-            .take(3)
-            .filter_map(|item| item.get("runId").and_then(Value::as_str))
-            .map(str::to_string)
-            .collect();
-        tail.push_str(&format!(" · {}", names.join(", ")));
+    let backlog_names: Vec<String> = backlog
+        .get("items")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(|item| {
+            let id = item.get("id").and_then(Value::as_str)?;
+            let decide = item
+                .get("decision")
+                .and_then(Value::as_str)
+                .is_some_and(|decision| !decision.trim().is_empty());
+            Some(if decide { format!("{id} (to decide)") } else { id.to_string() })
+        })
+        .take(4)
+        .collect();
+    if !backlog_names.is_empty() {
+        lines.push(format!("Open backlog · {}", backlog_names.join(", ")));
     }
-    lines.push(tail);
-    if let Some(items) = backlog.get("items").and_then(Value::as_array)
-        && !items.is_empty()
-    {
-        let names: Vec<String> = items
-            .iter()
-            .take(4)
-            .filter_map(|item| item.get("id").and_then(Value::as_str))
-            .map(|id| {
-                let has_decision = items.iter().any(|item| {
-                    item.get("id").and_then(Value::as_str) == Some(id)
-                        && item
-                            .get("decision")
-                            .and_then(Value::as_str)
-                            .is_some_and(|d| !d.trim().is_empty())
-                });
-                if has_decision { format!("{id} (decide)") } else { id.to_string() }
-            })
-            .collect();
-        lines.push(format!("Open backlog · {}", names.join(", ")));
-    }
-    let mut summary = head;
+    let mut summary = String::from("Dori status");
     for line in lines {
-        summary.push_str("\n- ");
+        summary.push('\n');
         summary.push_str(&line);
     }
     summary
@@ -1354,7 +1372,15 @@ mod tests {
         assert_eq!(status["dori"]["approvals"]["pending"], 1);
         assert_eq!(status["dori"]["inboundFiles"], 1);
         let summary = status["summary"].as_str().unwrap();
-        assert!(summary.contains("hc:t1") && summary.contains("Approvals 1 pending"));
+        assert!(summary.starts_with("Dori status\n"), "heading without runtime: {summary}");
+        assert!(summary.contains("Lead active") && summary.contains("Duty active"));
+        assert!(summary.contains("Supervisor up"));
+        assert!(summary.contains("Approvals 1 pending"));
+        assert!(summary.contains("Open backlog · b (to decide)"));
+        assert!(!summary.contains("hc:t1") && !summary.contains("hc:t2"), "transport ids hidden");
+        assert!(!summary.contains("pid") && !summary.contains("units"), "diagnostics hidden");
+        assert!(!summary.contains("\n- "), "no bullet diagnostic dump");
+        assert_eq!(status["inbound"]["inbound"].as_array().map(Vec::len), Some(0));
 
         let synced = store.sync_dori_inbound(None).unwrap();
         assert_eq!(synced["added"], 1);
