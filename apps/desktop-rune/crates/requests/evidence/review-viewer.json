@@ -1,0 +1,18 @@
+[
+  {
+    "t": 0.5,
+    "type": "tap",
+    "key": "media-design-A-a-desktop",
+    "wait_s": 2
+  },
+  {
+    "t": 1.4,
+    "type": "key",
+    "name": "+"
+  },
+  {
+    "t": 2,
+    "type": "key",
+    "name": "+"
+  }
+]

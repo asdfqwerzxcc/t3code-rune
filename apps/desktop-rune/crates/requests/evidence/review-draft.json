@@ -1,0 +1,27 @@
+[
+  {
+    "t": 0.4,
+    "type": "tap",
+    "key": "option-1"
+  },
+  {
+    "t": 1,
+    "type": "tap",
+    "key": "note-design-1"
+  },
+  {
+    "t": 1.2,
+    "type": "type",
+    "text": "Keep one shared button"
+  },
+  {
+    "t": 2.2,
+    "type": "tap",
+    "key": "answer-design"
+  },
+  {
+    "t": 2.4,
+    "type": "type",
+    "text": "B, with A's spacing"
+  }
+]

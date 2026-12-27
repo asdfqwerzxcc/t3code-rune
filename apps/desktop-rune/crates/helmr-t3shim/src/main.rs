@@ -2240,11 +2240,10 @@ fn handle_request(
             if !hydrated {
                 match host.call(json!({ "type": "open_thread", "threadId": thread_id })) {
                     Ok(reply) => {
-                        let messages =
-                            reply["thread"]["messages"].as_array().cloned().unwrap_or_default();
+                        let detail = reply["thread"].clone();
                         let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
                         if let Some(thread) = state.threads.get_mut(&thread_id) {
-                            thread.hydrate_from(&messages);
+                            thread.hydrate_from_detail(&detail);
                         }
                     }
                     Err(error) => eprintln!("helmr-t3shim: open_thread failed: {error}"),
@@ -3425,7 +3424,6 @@ fn sync_thread_from_reply(state: &Mutex<ShimState>, reply: &Value) {
     if id.is_empty() {
         return;
     }
-    let messages = detail.get("messages").and_then(Value::as_array).cloned().unwrap_or_default();
     let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(existing) = state.threads.get_mut(id) {
         if let Some(title) = detail.get("title").and_then(Value::as_str) {
@@ -3454,7 +3452,7 @@ fn sync_thread_from_reply(state: &Mutex<ShimState>, reply: &Value) {
         existing.last_visited_ms = detail.get("lastVisitedAt").and_then(Value::as_u64);
         // A freshly created thread may already have been listed by threads_changed. Hydrate it
         // now from the create reply so an early subscribeThread does not overwrite event ids.
-        existing.hydrate_from(&messages);
+        existing.hydrate_from_detail(detail);
     } else {
         let now = now_ms();
         let mut thread = ThreadState::from_summary(detail, now);
@@ -3472,7 +3470,7 @@ fn sync_thread_from_reply(state: &Mutex<ShimState>, reply: &Value) {
         if thread.runtime_mode.is_empty() {
             thread.runtime_mode = default_runtime;
         }
-        thread.hydrate_from(&messages);
+        thread.hydrate_from_detail(detail);
         state.threads.insert(id.to_string(), thread);
     }
     state.shell_updates.push(ShellUpdate::Thread(id.to_string()));
@@ -4223,8 +4221,11 @@ fn dispatch_command(
             let Some(dialog) = dialog else {
                 return vec![exit_failure(id, "no pending permission request with that id")];
             };
-            let mut request = json!({ "type": "decide", "dialogId": request_id });
+            let mut request =
+                json!({ "type": "decide", "dialogId": request_id, "threadId": thread_id });
             let mut used_feedback = false;
+            let mut review_version: Option<String> = None;
+            let mut review_answers = Value::Null;
             if dialog.method == "confirm" {
                 let confirmed = matches!(decision, "accept" | "acceptAlways" | "acceptForSession");
                 request["confirmed"] = json!(confirmed);
@@ -4259,8 +4260,31 @@ fn dispatch_command(
                     .cloned()
                     .or_else(|| feedback.clone().map(|text| json!({ "answer": text })))
                     .unwrap_or(Value::Null);
+                let review = match check_review_answer(&dialog, &answers) {
+                    Ok(version) => version,
+                    Err(message) => return vec![exit_failure(id, &message)],
+                };
+                if review.is_some() {
+                    let already = state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .threads
+                        .get(&thread_id)
+                        .is_some_and(|thread| thread.has_submitted_review(&request_id));
+                    if already {
+                        return vec![exit_failure(id, "this review card was already submitted")];
+                    }
+                }
                 match omo_question_answers(&dialog, &answers) {
-                    Ok(converted) => request["answers"] = converted,
+                    Ok(converted) => {
+                        request["answers"] = converted;
+                        if let Some(version) = review {
+                            request["cardVersion"] = json!(version);
+                            request["reviewAnswers"] = answers.clone();
+                            review_version = Some(version);
+                            review_answers = answers.clone();
+                        }
+                    }
                     Err(message) => return vec![exit_failure(id, &message)],
                 }
             } else if matches!(dialog.method.as_str(), "select_question" | "input" | "editor") {
@@ -4296,7 +4320,36 @@ fn dispatch_command(
             }
             match host.call(request) {
                 Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {
-                    let seq = state.lock().unwrap_or_else(PoisonError::into_inner).seq;
+                    let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+                    if let Some(version) = review_version.as_deref() {
+                        let at = now_ms();
+                        let changed = guard.threads.get_mut(&thread_id).and_then(|thread| {
+                            thread.record_review_submission(
+                                &request_id,
+                                &review_answers,
+                                version,
+                                at,
+                            )
+                        });
+                        let payload = changed.as_deref().and_then(|item_id| {
+                            let thread = guard.threads.get(&thread_id)?;
+                            let item = thread.items.iter().find(|item| item.id == item_id)?;
+                            Some(guard.item_json(thread, item))
+                        });
+                        if let Some(payload) = payload {
+                            guard.detail_changes.push(DetailChange {
+                                thread_id: thread_id.clone(),
+                                kind: "turn-item.updated".into(),
+                                payload,
+                                at_ms: at,
+                            });
+                        }
+                    }
+                    let seq = guard.seq;
+                    drop(guard);
+                    if review_version.is_some() {
+                        flush_frames(state);
+                    }
                     vec![exit_success(id, json!({ "sequence": seq }))]
                 }
                 Ok(reply) => {
@@ -4318,10 +4371,313 @@ fn dispatch_command(
     }
 }
 
+/// One shot of a review choice, as the T3 review card reads it.
+fn review_shot_json(shot: &Value) -> Option<Value> {
+    let id = shot.get("id").and_then(Value::as_str).unwrap_or("").trim();
+    if id.is_empty() {
+        return None;
+    }
+    let pick = |keys: &[&str]| -> Option<String> {
+        keys.iter()
+            .find_map(|key| shot.get(*key).and_then(Value::as_str).map(str::to_owned))
+            .filter(|text| !text.trim().is_empty())
+    };
+    let mut out = json!({
+        "id": id,
+        "group": pick(&["group"]).unwrap_or_else(|| "shots".into()),
+        "label": pick(&["label", "name"]).unwrap_or_else(|| id.to_string()),
+    });
+    if let Some(caption) = pick(&["caption"]) {
+        out["caption"] = json!(caption);
+    }
+    if let Some(attachment) = pick(&["attachmentId", "attachment_id"]) {
+        out["attachmentId"] = json!(attachment);
+    }
+    if let Some(url) = pick(&["url"]) {
+        out["url"] = json!(url);
+    }
+    if let Some(alt) = pick(&["alt"]) {
+        out["alt"] = json!(alt);
+    }
+    Some(out)
+}
+
+/// Normalizes OmO-shaped questions into the camelCase Question model the T3 UI reads. Used both
+/// for live dialogs and when a restarted shim rebuilds review items from persisted history.
+fn normalize_t3_questions(raw: &[Value], fallback_title: &str) -> Vec<Value> {
+    let mut questions = Vec::new();
+    for (index, question) in raw.iter().enumerate() {
+        let qid = question
+            .get("id")
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| format!("q{}", index + 1));
+        let header =
+            question.get("header").and_then(Value::as_str).unwrap_or("Question").to_string();
+        let text = question
+            .get("question")
+            .and_then(Value::as_str)
+            .or_else(|| question.get("message").and_then(Value::as_str))
+            .unwrap_or("")
+            .to_string();
+        let source_options =
+            question.get("options").and_then(Value::as_array).cloned().unwrap_or_default();
+        let t3_options: Vec<Value> = source_options
+            .iter()
+            .map(|option| {
+                if let Some(label) = option.as_str() {
+                    json!({ "label": label, "description": "", "value": label.trim() })
+                } else {
+                    let label = option.get("label").and_then(Value::as_str).unwrap_or("Option");
+                    let mut t3 = json!({
+                        "label": label,
+                        "description": option.get("description").and_then(Value::as_str).unwrap_or("")
+                    });
+                    for key in ["value", "recommended", "reference"] {
+                        if let Some(value) = option.get(key).filter(|value| !value.is_null()) {
+                            t3[key] = value.clone();
+                        }
+                    }
+                    if t3.get("value").is_none() && !label.trim().is_empty() {
+                        t3["value"] = json!(label.trim());
+                    }
+                    if let Some(shots) = option.get("shots").and_then(Value::as_array) {
+                        let shots: Vec<Value> =
+                            shots.iter().filter_map(review_shot_json).collect();
+                        if !shots.is_empty() {
+                            t3["shots"] = json!(shots);
+                        }
+                    }
+                    t3
+                }
+            })
+            .collect();
+        let multi = question
+            .get("multiSelect")
+            .or_else(|| question.get("multi_select"))
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let allow_custom = question
+            .get("allowCustomAnswer")
+            .or_else(|| question.get("allow_custom_answer"))
+            .and_then(Value::as_bool)
+            .unwrap_or(true);
+        let mut built = json!({
+            "id": qid,
+            "header": header,
+            "question": text,
+            "options": t3_options,
+            "multiSelect": multi,
+            "allowCustomAnswer": allow_custom
+        });
+        if let Some(version) = question
+            .get("version")
+            .and_then(Value::as_str)
+            .filter(|version| !version.trim().is_empty())
+        {
+            built["version"] = json!(version);
+        }
+        if let Some(required) = question.get("required").and_then(Value::as_bool) {
+            built["required"] = json!(required);
+        }
+        questions.push(built);
+    }
+    if questions.is_empty() {
+        questions.push(json!({
+            "id": "answer",
+            "header": "Question",
+            "question": fallback_title,
+            "options": [],
+            "allowCustomAnswer": true
+        }));
+    }
+    questions
+}
+
+/// The version a review question's dialog carries, or none when it is a plain question.
+fn review_card_version(dialog: &DialogInfo) -> Option<String> {
+    if dialog.method != "question" {
+        return None;
+    }
+    dialog
+        .questions
+        .iter()
+        .find_map(|question| question.get("version").and_then(Value::as_str).map(str::to_owned))
+}
+
+/// One selectable option of a review question, by its answer value.
+struct ReviewOption {
+    value: String,
+    reference: bool,
+}
+
+fn review_options(question: &Value) -> Vec<ReviewOption> {
+    let Some(options) = question.get("options").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    options
+        .iter()
+        .filter_map(|option| {
+            if let Some(label) = option.as_str() {
+                let value = label.trim();
+                if value.is_empty() {
+                    return None;
+                }
+                return Some(ReviewOption { value: value.to_string(), reference: false });
+            }
+            let label = option.get("label").and_then(Value::as_str).unwrap_or("");
+            let value = option
+                .get("value")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| label.trim().to_string());
+            if value.is_empty() {
+                return None;
+            }
+            let reference = option.get("reference").and_then(Value::as_bool) == Some(true);
+            Some(ReviewOption { value, reference })
+        })
+        .collect()
+}
+
+/// Checks one review answer against the question it answers: version, offered non-reference
+/// picks, none/comment/notes consistency, and that something was actually said.
+fn validate_review_answer(question: &Value, given: &Value) -> Result<(), String> {
+    let qid = question.get("id").and_then(Value::as_str).unwrap_or("question");
+    let Some(card) = question.get("version").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let Some(map) = given.as_object() else {
+        return Err(format!("stale review card: an answer object is required for question {qid}"));
+    };
+    let written = map.get("version").and_then(Value::as_str).unwrap_or("");
+    if written != card {
+        return Err(format!(
+            "stale review card: this card is at version {card}, but the answer was written for {}",
+            if written.is_empty() { "an older version" } else { written }
+        ));
+    }
+    let picked: Vec<String> = match map.get("picked") {
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| format!("malformed picked for question {qid}: expected strings"))
+            })
+            .collect::<Result<_, _>>()?,
+        Some(_) => {
+            return Err(format!("malformed picked for question {qid}: expected a list of values"));
+        }
+        None => return Err(format!("an explicit answer is required for question {qid}")),
+    };
+    let multi = question.get("multiSelect").and_then(Value::as_bool).unwrap_or(false);
+    if !multi && picked.len() > 1 {
+        return Err(format!("question {qid} accepts a single choice"));
+    }
+    let offered = review_options(question);
+    for pick in &picked {
+        if offered.iter().any(|option| option.reference && &option.value == pick) {
+            return Err(format!("reference option cannot be picked: {pick}"));
+        }
+        if !offered.iter().any(|option| !option.reference && &option.value == pick) {
+            return Err(format!("option not offered for question {qid}: {pick}"));
+        }
+    }
+    let none = match map.get("none") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(format!("malformed none for question {qid}")),
+    };
+    if none && !picked.is_empty() {
+        return Err(format!("question {qid} cannot combine none with picked options"));
+    }
+    let comment = match map.get("comment") {
+        None | Some(Value::Null) => "",
+        Some(Value::String(text)) => text.trim(),
+        Some(_) => return Err(format!("malformed comment for question {qid}")),
+    };
+    let mut has_notes = false;
+    match map.get("notes") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(notes)) => {
+            for (key, note) in notes {
+                let Some(text) = note.as_str() else {
+                    return Err(format!("malformed notes for question {qid}: expected strings"));
+                };
+                if text.trim().is_empty() {
+                    continue;
+                }
+                has_notes = true;
+                if none || !picked.iter().any(|pick| pick == key) {
+                    return Err(format!("note for an unpicked option: {key}"));
+                }
+            }
+        }
+        Some(_) => return Err(format!("malformed notes for question {qid}: expected an object")),
+    }
+    let allow_text = question
+        .get("allowCustomAnswer")
+        .or_else(|| question.get("allow_custom_answer"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    if !allow_text && (!comment.is_empty() || has_notes) {
+        return Err(format!("comments are not allowed for question {qid}"));
+    }
+    if picked.is_empty() && !none && comment.is_empty() {
+        return Err(format!("an explicit answer is required for question {qid}"));
+    }
+    Ok(())
+}
+
+/// Refuses an answer written for another version than the card the dialog holds now, and any
+/// answer that is missing, malformed, unpickable, or otherwise not a real answer.
+fn check_review_answer(dialog: &DialogInfo, answers: &Value) -> Result<Option<String>, String> {
+    let Some(version) = review_card_version(dialog) else { return Ok(None) };
+    let Some(map) = answers.as_object() else {
+        return Err("stale review card: an answer for this version is required".into());
+    };
+    for key in map.keys() {
+        let known = dialog
+            .questions
+            .iter()
+            .any(|question| question.get("id").and_then(Value::as_str) == Some(key.as_str()));
+        if !known {
+            return Err(format!("unknown question id: {key}"));
+        }
+    }
+    for question in &dialog.questions {
+        let Some(card) = question.get("version").and_then(Value::as_str) else { continue };
+        let Some(qid) = question.get("id").and_then(Value::as_str) else { continue };
+        let Some(given) = map.get(qid) else {
+            let optional = question.get("required").and_then(Value::as_bool) == Some(false);
+            if optional {
+                continue;
+            }
+            return Err(format!(
+                "stale review card: an answer for this version is required for question {qid} (card version {card})"
+            ));
+        };
+        validate_review_answer(question, given)?;
+    }
+    Ok(Some(version))
+}
+
 fn omo_question_answers(dialog: &DialogInfo, answers: &Value) -> Result<Value, String> {
     let Some(map) = answers.as_object() else {
         return Err("an answer is required".into());
     };
+    if review_card_version(dialog).is_some() {
+        for key in map.keys() {
+            let known = dialog
+                .questions
+                .iter()
+                .any(|question| question.get("id").and_then(Value::as_str) == Some(key.as_str()));
+            if !known {
+                return Err(format!("unknown question id: {key}"));
+            }
+        }
+    }
     let mut converted = serde_json::Map::new();
     for (question_id, value) in map {
         let question = dialog.questions.iter().find(|question| {
@@ -4334,18 +4690,22 @@ fn omo_question_answers(dialog: &DialogInfo, answers: &Value) -> Result<Value, S
                 items
                     .iter()
                     .filter_map(|option| {
-                        option.as_str().map(str::to_string).or_else(|| {
-                            option
-                                .get("value")
-                                .and_then(Value::as_str)
-                                .or_else(|| option.get("label").and_then(Value::as_str))
-                                .map(str::to_string)
-                        })
+                        if let Some(label) = option.as_str() {
+                            let value = label.trim();
+                            return (!value.is_empty()).then(|| value.to_string());
+                        }
+                        let label = option
+                            .get("label")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("");
+                        let value = option.get("value").and_then(Value::as_str).unwrap_or(label);
+                        (!value.is_empty()).then(|| value.to_string())
                     })
                     .collect()
             })
             .unwrap_or_default();
-        let (selected, text): (Vec<String>, Option<String>) = match value {
+        let (selected, text, review): (Vec<String>, Option<String>, Option<&Value>) = match value {
             Value::Array(items) => {
                 let mut selected = Vec::new();
                 let mut text = None;
@@ -4358,20 +4718,57 @@ fn omo_question_answers(dialog: &DialogInfo, answers: &Value) -> Result<Value, S
                         }
                     }
                 }
-                (selected, text)
+                (selected, text, None)
             }
             Value::String(value) => {
                 if option_values.iter().any(|option| option == value) {
-                    (vec![value.clone()], None)
+                    (vec![value.clone()], None, None)
                 } else {
-                    (Vec::new(), Some(value.clone()))
+                    (Vec::new(), Some(value.clone()), None)
                 }
             }
-            _ => (Vec::new(), None),
+            // A review card's answer: { version, picked, none, comment, notes }.
+            Value::Object(map) if map.contains_key("picked") => {
+                if let Some(question) = question {
+                    validate_review_answer(question, value)?;
+                }
+                let selected = map
+                    .get("picked")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items.iter().filter_map(Value::as_str).map(str::to_string).collect()
+                    })
+                    .unwrap_or_default();
+                let text = map.get("comment").and_then(Value::as_str).map(str::to_string);
+                (selected, text, Some(value))
+            }
+            _ => (Vec::new(), None, None),
         };
         let mut answer = json!({ "selected": selected });
         if let Some(text) = text.filter(|text| !text.trim().is_empty()) {
             answer["text"] = json!(text);
+        }
+        if let Some(review) = review {
+            let notes: serde_json::Map<String, Value> = review
+                .get("notes")
+                .and_then(Value::as_object)
+                .map(|notes| {
+                    notes
+                        .iter()
+                        .filter(|(key, _)| selected.iter().any(|pick| pick == *key))
+                        .filter_map(|(key, value)| {
+                            let text = value.as_str()?.trim();
+                            (!text.is_empty()).then(|| (key.clone(), json!(text)))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !notes.is_empty() {
+                answer["notes"] = Value::Object(notes);
+            }
+            if review.get("none").and_then(Value::as_bool) == Some(true) {
+                answer["none"] = json!(true);
+            }
         }
         converted.insert(question_id.clone(), answer);
     }
@@ -4513,6 +4910,8 @@ struct ThreadState {
     runs: Vec<RunInfo>,
     requests: Vec<ReqInfo>,
     dialogs: HashMap<String, DialogInfo>,
+    /// Answers accepted for a review card, by dialog id. Once here, a card is immutable history.
+    submitted_reviews: HashMap<String, Value>,
     pending_request: Option<String>,
     active_run: Option<String>,
     active_assistant: Option<String>,
@@ -4570,6 +4969,7 @@ impl ThreadState {
             runs: Vec::new(),
             requests: Vec::new(),
             dialogs: HashMap::new(),
+            submitted_reviews: HashMap::new(),
             pending_request: None,
             active_run: None,
             active_assistant: None,
@@ -4596,6 +4996,122 @@ impl ThreadState {
     /// Moves the read marker forward, never backward.
     fn note_visited(&mut self, at: u64) {
         self.last_visited_ms = Some(self.last_visited_ms.map_or(at, |old| old.max(at)));
+    }
+
+    /// Hydrates from a host thread detail: its messages, then the accepted review history that
+    /// survives a full host+shim restart.
+    fn hydrate_from_detail(&mut self, detail: &Value) {
+        let messages =
+            detail.get("messages").and_then(Value::as_array).cloned().unwrap_or_default();
+        self.hydrate_from(&messages);
+        self.hydrate_reviews(detail);
+    }
+
+    /// Rebuilds submitted review items and the once-only markers from the host's persisted
+    /// review history. Safe to call again on reconnect: entries already present are left alone.
+    fn hydrate_reviews(&mut self, detail: &Value) {
+        let Some(reviews) = detail.get("reviewHistory").and_then(Value::as_object) else { return };
+        let entries: Vec<(String, Value)> =
+            reviews.iter().map(|(id, entry)| (id.clone(), entry.clone())).collect();
+        let mut changed = false;
+        for (dialog_id, entry) in entries {
+            let Some(version) = entry.get("version").and_then(Value::as_str) else { continue };
+            let answers = entry.get("answers").cloned().unwrap_or(Value::Null);
+            let at = entry.get("submittedAt").and_then(Value::as_u64).unwrap_or_else(now_ms);
+            let raw = entry.get("questions").and_then(Value::as_array).cloned().unwrap_or_default();
+            let questions = normalize_t3_questions(&raw, "Question");
+            if !self.submitted_reviews.contains_key(&dialog_id) {
+                self.submitted_reviews.insert(
+                    dialog_id.clone(),
+                    json!({ "version": version, "answers": answers, "submittedAt": iso(at) }),
+                );
+                changed = true;
+            }
+            let item_id = format!("item-question-{dialog_id}");
+            if let Some(item) = self.items.iter_mut().find(|item| item.id == item_id) {
+                let was_pending =
+                    item.status != "completed" || item.body.get("questionAnswer").is_none();
+                item.status = "completed".into();
+                item.end_ms = Some(at);
+                item.update_ms = at;
+                item.body["requestId"] = json!(dialog_id);
+                item.body["questions"] = json!(questions);
+                item.body["questionAnswer"] = json!({ "answers": answers });
+                item.body["reviewVersion"] = json!(version);
+                item.body["reviewSubmittedAt"] = json!(iso(at));
+                if was_pending {
+                    changed = true;
+                }
+                self.dialogs.remove(&dialog_id);
+                if let Some(request) =
+                    self.requests.iter_mut().find(|request| request.id == dialog_id)
+                {
+                    request.status = "resolved".into();
+                    request.resolved_ms = Some(at);
+                    request.decision = Some("accept".into());
+                } else {
+                    self.requests.push(ReqInfo {
+                        id: dialog_id.clone(),
+                        kind: "user_input".into(),
+                        status: "resolved".into(),
+                        created_ms: at,
+                        resolved_ms: Some(at),
+                        decision: Some("accept".into()),
+                        feedback: None,
+                        supports_feedback: false,
+                        node_id: format!("node-{dialog_id}"),
+                    });
+                }
+                if self.pending_request.as_deref() == Some(dialog_id.as_str()) {
+                    self.pending_request = None;
+                }
+                continue;
+            }
+            let item = ItemInfo {
+                id: item_id,
+                kind: "user_input_request".into(),
+                status: "completed".into(),
+                run_id: None,
+                ordinal: 0,
+                start_ms: at,
+                end_ms: Some(at),
+                update_ms: at,
+                body: json!({
+                    "requestId": dialog_id,
+                    "questions": questions,
+                    "questionAnswer": { "answers": answers },
+                    "reviewVersion": version,
+                    "reviewSubmittedAt": iso(at),
+                }),
+                streaming: false,
+            };
+            let position = self
+                .items
+                .iter()
+                .position(|existing| existing.start_ms > at)
+                .unwrap_or(self.items.len());
+            self.items.insert(position, item);
+            if !self.requests.iter().any(|request| request.id == dialog_id) {
+                self.requests.push(ReqInfo {
+                    id: dialog_id.clone(),
+                    kind: "user_input".into(),
+                    status: "resolved".into(),
+                    created_ms: at,
+                    resolved_ms: Some(at),
+                    decision: Some("accept".into()),
+                    feedback: None,
+                    supports_feedback: false,
+                    node_id: format!("node-{dialog_id}"),
+                });
+            }
+            changed = true;
+        }
+        if changed {
+            for (index, item) in self.items.iter_mut().enumerate() {
+                item.ordinal = index as i64;
+            }
+            self.next_ordinal = self.items.len() as i64;
+        }
     }
 
     fn hydrate_from(&mut self, messages: &[Value]) {
@@ -5211,6 +5727,11 @@ impl ThreadState {
         if id.is_empty() {
             return (None, None);
         }
+        // A review card that was already submitted stays read-only history even if the host
+        // replays the dialog after a reconnect.
+        if self.submitted_reviews.contains_key(&id) {
+            return (None, None);
+        }
         let method = event.get("method").and_then(Value::as_str).unwrap_or("select").to_string();
         let options: Vec<String> = event
             .get("options")
@@ -5234,67 +5755,7 @@ impl ThreadState {
         }
         if method == "question" {
             let raw = event.get("questions").and_then(Value::as_array).cloned().unwrap_or_default();
-            let mut questions = Vec::new();
-            for (index, question) in raw.iter().enumerate() {
-                let qid = question
-                    .get("id")
-                    .and_then(Value::as_str)
-                    .map(str::to_string)
-                    .unwrap_or_else(|| format!("q{}", index + 1));
-                let header = question
-                    .get("header")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Question")
-                    .to_string();
-                let text = question
-                    .get("question")
-                    .and_then(Value::as_str)
-                    .or_else(|| question.get("message").and_then(Value::as_str))
-                    .unwrap_or("")
-                    .to_string();
-                let source_options =
-                    question.get("options").and_then(Value::as_array).cloned().unwrap_or_default();
-                let t3_options: Vec<Value> = source_options
-                    .iter()
-                    .map(|option| {
-                        if let Some(label) = option.as_str() {
-                            json!({ "label": label, "description": "" })
-                        } else {
-                            json!({
-                                "label": option.get("label").and_then(Value::as_str).unwrap_or("Option"),
-                                "description": option.get("description").and_then(Value::as_str).unwrap_or("")
-                            })
-                        }
-                    })
-                    .collect();
-                let multi = question
-                    .get("multiSelect")
-                    .or_else(|| question.get("multi_select"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let allow_custom = question
-                    .get("allowCustomAnswer")
-                    .or_else(|| question.get("allow_custom_answer"))
-                    .and_then(Value::as_bool)
-                    .unwrap_or(true);
-                questions.push(json!({
-                    "id": qid,
-                    "header": header,
-                    "question": text,
-                    "options": t3_options,
-                    "multiSelect": multi,
-                    "allowCustomAnswer": allow_custom
-                }));
-            }
-            if questions.is_empty() {
-                questions.push(json!({
-                    "id": "answer",
-                    "header": "Question",
-                    "question": title,
-                    "options": [],
-                    "allowCustomAnswer": true
-                }));
-            }
+            let questions = normalize_t3_questions(&raw, &title);
             let item_id = self.on_user_input_dialog(&id, "question", Vec::new(), questions, at);
             return (Some(item_id), Some(id));
         }
@@ -5397,32 +5858,81 @@ impl ThreadState {
             DialogInfo { method: method.to_string(), options, questions: questions.clone() },
         );
         let item_id = format!("item-question-{id}");
-        self.push_item(ItemInfo {
-            id: item_id.clone(),
-            kind: "user_input_request".into(),
-            status: "pending".into(),
-            run_id: self.active_run.clone(),
-            ordinal: 0,
-            start_ms: at,
-            end_ms: None,
-            update_ms: at,
-            body: json!({ "requestId": id, "questions": questions }),
-            streaming: false,
-        });
-        self.requests.push(ReqInfo {
-            id: id.to_string(),
-            kind: "user_input".into(),
-            status: "pending".into(),
-            created_ms: at,
-            resolved_ms: None,
-            decision: None,
-            feedback: None,
-            supports_feedback: false,
-            node_id: format!("node-{id}"),
-        });
+        // A reissued card (same dialog id at a new version) updates its existing item instead of
+        // appending a duplicate timeline item.
+        if let Some(item) = self.items.iter_mut().find(|item| item.id == item_id) {
+            item.kind = "user_input_request".into();
+            item.status = "pending".into();
+            item.end_ms = None;
+            item.update_ms = at;
+            item.body = json!({ "requestId": id, "questions": questions });
+        } else {
+            self.push_item(ItemInfo {
+                id: item_id.clone(),
+                kind: "user_input_request".into(),
+                status: "pending".into(),
+                run_id: self.active_run.clone(),
+                ordinal: 0,
+                start_ms: at,
+                end_ms: None,
+                update_ms: at,
+                body: json!({ "requestId": id, "questions": questions }),
+                streaming: false,
+            });
+        }
+        if let Some(request) = self.requests.iter_mut().find(|request| request.id == id) {
+            request.kind = "user_input".into();
+            request.status = "pending".into();
+            request.resolved_ms = None;
+            request.decision = None;
+            request.feedback = None;
+        } else {
+            self.requests.push(ReqInfo {
+                id: id.to_string(),
+                kind: "user_input".into(),
+                status: "pending".into(),
+                created_ms: at,
+                resolved_ms: None,
+                decision: None,
+                feedback: None,
+                supports_feedback: false,
+                node_id: format!("node-{id}"),
+            });
+        }
         self.pending_request = Some(id.to_string());
         self.updated_ms = at;
         item_id
+    }
+
+    fn has_submitted_review(&self, dialog_id: &str) -> bool {
+        self.submitted_reviews.contains_key(dialog_id)
+    }
+
+    /// Keeps an accepted review answer: one per dialog, kept on the item for the read-only
+    /// history. Returns the item that changed.
+    fn record_review_submission(
+        &mut self,
+        dialog_id: &str,
+        answers: &Value,
+        version: &str,
+        at: u64,
+    ) -> Option<String> {
+        if self.submitted_reviews.contains_key(dialog_id) {
+            return None;
+        }
+        self.submitted_reviews.insert(
+            dialog_id.to_string(),
+            json!({ "version": version, "answers": answers, "submittedAt": iso(at) }),
+        );
+        let item = self.items.iter_mut().rev().find(|item| {
+            item.kind == "user_input_request"
+                && item.body.get("requestId").and_then(Value::as_str) == Some(dialog_id)
+        })?;
+        item.body["questionAnswer"] = json!({ "answers": answers });
+        item.body["reviewVersion"] = json!(version);
+        item.body["reviewSubmittedAt"] = json!(iso(at));
+        item.update_ms = at;
+        Some(item.id.clone())
     }
 
     fn on_dialog_closed(&mut self, dialog_id: &str) -> (Option<String>, Option<String>) {
@@ -7747,5 +8257,588 @@ mod tests {
         assert_eq!(bot["lastReply"]["text"], "hello there");
         assert_eq!(bot["lastReply"]["at"], iso(400));
         assert_eq!(bot["doriStatus"]["unread"], 2);
+    }
+
+    #[test]
+    fn review_card_dialog_maps_version_shots_and_flags() {
+        let mut thread = ThreadState::from_summary(
+            &json!({"id":"t-1","title":"T","status":"running","updatedAt":1}),
+            1,
+        );
+        let (item_id, request_id) = thread.on_dialog(&json!({
+            "dialogId": "review-1",
+            "method": "question",
+            "questions": [{
+                "id": "design",
+                "header": "Design review",
+                "question": "Pick a design",
+                "version": "v2",
+                "multiSelect": true,
+                "options": [
+                    { "label": "A. Auto account", "description": "One suggested account", "value": "A",
+                      "recommended": true,
+                      "shots": [
+                        { "id": "a-dark", "group": "Dark", "label": "Desktop dark",
+                          "caption": "1440x900", "attachmentId": "att-a-dark" },
+                        { "id": "a-light", "group": "Light", "label": "Desktop light",
+                          "attachment_id": "att-a-light" }
+                      ] },
+                    { "label": "D. Reference", "description": "For context", "value": "D",
+                      "reference": true }
+                ]
+            }]
+        }));
+        assert_eq!(request_id.as_deref(), Some("review-1"));
+        let item =
+            thread.items.iter().find(|item| Some(item.id.as_str()) == item_id.as_deref()).unwrap();
+        assert_eq!(item.kind, "user_input_request");
+        let question = &item.body["questions"][0];
+        assert_eq!(question["version"], "v2");
+        assert_eq!(question["multiSelect"], true);
+        assert_eq!(question["options"][0]["value"], "A");
+        assert_eq!(question["options"][0]["recommended"], true);
+        assert_eq!(question["options"][0]["shots"][0]["id"], "a-dark");
+        assert_eq!(question["options"][0]["shots"][0]["group"], "Dark");
+        assert_eq!(question["options"][0]["shots"][0]["caption"], "1440x900");
+        assert_eq!(question["options"][0]["shots"][0]["attachmentId"], "att-a-dark");
+        assert_eq!(question["options"][0]["shots"][1]["attachmentId"], "att-a-light");
+        assert_eq!(question["options"][1]["reference"], true);
+        assert_eq!(thread.dialogs["review-1"].questions[0]["version"], "v2");
+    }
+
+    #[test]
+    fn a_review_answer_is_checked_against_the_cards_version() {
+        let mut thread = ThreadState::from_summary(
+            &json!({"id":"t-1","title":"T","status":"running","updatedAt":1}),
+            1,
+        );
+        thread.on_dialog(&json!({
+            "dialogId": "review-1", "method": "question",
+            "questions": [{ "id": "design", "header": "Design", "question": "Pick",
+                "version": "v2", "multiSelect": true,
+                "options": [
+                    { "label": "A", "value": "A" },
+                    { "label": "D. Reference", "value": "D", "reference": true }
+                ] }]
+        }));
+        let dialog = &thread.dialogs["review-1"];
+        assert_eq!(review_card_version(dialog).as_deref(), Some("v2"));
+        let answer = |version: &str| {
+            json!({ "design": {
+                "version": version, "picked": ["A"], "none": false,
+                "comment": "Calmer", "notes": { "A": "Keep spacing" }
+            } })
+        };
+        let stale = check_review_answer(dialog, &answer("v1")).unwrap_err();
+        assert!(stale.contains("stale review card"), "stale: {stale}");
+        assert!(stale.contains("v1") && stale.contains("v2"), "names both versions: {stale}");
+        let missing = check_review_answer(dialog, &json!({ "design": "A" })).unwrap_err();
+        assert!(missing.contains("stale review card"));
+        assert_eq!(check_review_answer(dialog, &answer("v2")).unwrap().as_deref(), Some("v2"));
+
+        // Missing answers and unknown ids cannot pass the version check by omission.
+        for (label, bad, expected) in [
+            ("empty map", json!({}), "required for question design"),
+            ("other-only", json!({ "other": [] }), "unknown question id: other"),
+            (
+                "empty answer object",
+                json!({ "design": { "version": "v2", "picked": [], "none": false } }),
+                "explicit answer is required",
+            ),
+            (
+                "reference pick",
+                json!({ "design": { "version": "v2", "picked": ["D"], "none": false } }),
+                "reference option cannot be picked",
+            ),
+            (
+                "unoffered pick",
+                json!({ "design": { "version": "v2", "picked": ["Z"], "none": false } }),
+                "option not offered",
+            ),
+            (
+                "malformed picked",
+                json!({ "design": { "version": "v2", "picked": "A", "none": false } }),
+                "malformed picked",
+            ),
+            (
+                "none with pick",
+                json!({ "design": { "version": "v2", "picked": ["A"], "none": true } }),
+                "cannot combine none",
+            ),
+            (
+                "note for unpicked option",
+                json!({ "design": {
+                    "version": "v2", "picked": ["A"], "none": false,
+                    "notes": { "B": "not picked" }
+                } }),
+                "note for an unpicked option",
+            ),
+            (
+                "note after none",
+                json!({ "design": {
+                    "version": "v2", "picked": [], "none": true,
+                    "notes": { "A": "gone" }
+                } }),
+                "note for an unpicked option",
+            ),
+        ] {
+            let error = check_review_answer(dialog, &bad)
+                .err()
+                .unwrap_or_else(|| panic!("{label} must be refused"));
+            assert!(error.contains(expected), "{label}: {error}");
+        }
+
+        let converted = omo_question_answers(dialog, &answer("v2")).unwrap();
+        assert_eq!(
+            converted["design"],
+            json!({ "selected": ["A"], "text": "Calmer", "notes": { "A": "Keep spacing" } })
+        );
+        let none = omo_question_answers(
+            dialog,
+            &json!({ "design": { "version": "v2", "picked": [], "none": true, "notes": {} } }),
+        )
+        .unwrap();
+        assert_eq!(none["design"], json!({ "selected": [], "none": true }));
+
+        // A plain question dialog carries no version and keeps taking plain answers.
+        let mut plain = ThreadState::from_summary(
+            &json!({"id":"t-2","title":"T","status":"running","updatedAt":1}),
+            1,
+        );
+        plain.on_dialog(&json!({
+            "dialogId": "plain-1", "method": "question",
+            "questions": [{ "id": "color", "header": "Color", "question": "Which?", "options": ["Red"] }]
+        }));
+        let dialog = &plain.dialogs["plain-1"];
+        assert_eq!(check_review_answer(dialog, &json!({ "color": "Red" })).unwrap(), None);
+    }
+
+    #[test]
+    fn a_submitted_review_is_recorded_once_and_survives_the_dialog_closing() {
+        let mut thread = ThreadState::from_summary(
+            &json!({"id":"t-1","title":"T","status":"running","updatedAt":1}),
+            1,
+        );
+        let (item_id, _) = thread.on_dialog(&json!({
+            "dialogId": "review-1", "method": "question",
+            "questions": [{ "id": "design", "header": "Design", "question": "Pick",
+                "version": "v2", "multiSelect": true,
+                "options": [{ "label": "A", "value": "A" }] }]
+        }));
+        let answers =
+            json!({ "design": { "version": "v2", "picked": ["A"], "none": false, "notes": {} } });
+        let recorded = thread.record_review_submission("review-1", &answers, "v2", 1_000);
+        assert_eq!(recorded.as_deref(), item_id.as_deref());
+        assert!(thread.has_submitted_review("review-1"));
+        assert!(!thread.has_submitted_review("review-other"));
+        assert_eq!(
+            thread.record_review_submission(
+                "review-1",
+                &json!({ "design": { "picked": ["B"] } }),
+                "v2",
+                2_000
+            ),
+            None,
+            "once only"
+        );
+        assert_eq!(thread.submitted_reviews.len(), 1);
+
+        let (request_id, closed_item) = thread.on_dialog_closed("review-1");
+        assert_eq!(request_id.as_deref(), Some("review-1"));
+        assert_eq!(closed_item.as_deref(), item_id.as_deref());
+        let item =
+            thread.items.iter().find(|item| Some(item.id.as_str()) == item_id.as_deref()).unwrap();
+        assert_eq!(item.status, "completed");
+        assert_eq!(
+            item.body["questionAnswer"],
+            json!({ "answers": answers }),
+            "the answer stays read-only"
+        );
+        assert_eq!(item.body["reviewVersion"], "v2");
+        assert_eq!(thread.submitted_reviews["review-1"]["version"], "v2");
+        assert_eq!(thread.submitted_reviews["review-1"]["answers"], answers);
+    }
+
+    #[test]
+    fn a_cancelled_review_closes_read_only_without_an_answer() {
+        let mut thread = ThreadState::from_summary(
+            &json!({"id":"t-1","title":"T","status":"running","updatedAt":1}),
+            1,
+        );
+        let (item_id, _) = thread.on_dialog(&json!({
+            "dialogId": "review-cancel", "method": "question",
+            "questions": [{ "id": "design", "header": "Design", "question": "Pick",
+                "version": "v2", "multiSelect": true,
+                "options": [{ "label": "A", "value": "A" }] }]
+        }));
+        let (request_id, closed_item) = thread.on_dialog_closed("review-cancel");
+        assert_eq!(request_id.as_deref(), Some("review-cancel"));
+        assert_eq!(closed_item.as_deref(), item_id.as_deref());
+        let item =
+            thread.items.iter().find(|item| Some(item.id.as_str()) == item_id.as_deref()).unwrap();
+        assert_eq!(item.status, "completed");
+        assert!(item.body.get("questionAnswer").is_none(), "no answer was recorded");
+        assert!(thread.submitted_reviews.is_empty());
+        assert!(!thread.dialogs.contains_key("review-cancel"));
+    }
+
+    #[test]
+    fn review_custom_answer_and_label_value_rules_are_consistent() {
+        let mut thread = ThreadState::from_summary(
+            &json!({"id":"t-rules","title":"T","status":"idle","updatedAt":1}),
+            1,
+        );
+        thread.on_dialog(&json!({
+            "dialogId": "review-rules", "method": "question",
+            "questions": [{
+                "id": "design", "header": "Design", "question": "Pick",
+                "version": "v2", "multi_select": true, "allow_custom_answer": false,
+                "options": [
+                    { "label": " A " },
+                    " B ",
+                    { "label": "C", "value": " c " }
+                ]
+            }]
+        }));
+        let dialog = &thread.dialogs["review-rules"];
+        let question = &dialog.questions[0];
+        assert_eq!(question["allowCustomAnswer"], false);
+        assert_eq!(question["options"][0]["value"], "A", "label-only value is trimmed");
+        assert_eq!(question["options"][1]["value"], "B", "string option value is trimmed");
+        assert_eq!(question["options"][2]["value"], " c ", "explicit value stays exact");
+        let answer = |picked: Value| {
+            json!({ "design": {
+                "version": "v2", "picked": picked, "none": false
+            } })
+        };
+        assert!(check_review_answer(dialog, &answer(json!(["A"]))).is_ok());
+        assert!(check_review_answer(dialog, &answer(json!(["B"]))).is_ok());
+        assert!(check_review_answer(dialog, &answer(json!([" c "]))).is_ok());
+        assert!(
+            check_review_answer(dialog, &answer(json!([" A "]))).is_err(),
+            "a raw padded label-only pick is not canonical"
+        );
+        let comment = json!({ "design": {
+            "version": "v2", "picked": ["A"], "none": false, "comment": "no"
+        } });
+        let error = check_review_answer(dialog, &comment).unwrap_err();
+        assert!(error.contains("comments are not allowed"), "{error}");
+        let notes = json!({ "design": {
+            "version": "v2", "picked": ["A"], "none": false, "notes": { "A": "no" }
+        } });
+        let error = check_review_answer(dialog, &notes).unwrap_err();
+        assert!(error.contains("comments are not allowed"), "{error}");
+        let converted = omo_question_answers(dialog, &answer(json!(["A"]))).unwrap();
+        assert_eq!(converted["design"]["selected"], json!(["A"]));
+    }
+
+    #[test]
+    fn a_review_submit_through_the_shim_survives_reconnect_and_refuses_a_resubmit() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a fake host port");
+        let addr = listener.local_addr().expect("address");
+        let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen = Arc::clone(&captured);
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("the shim connects");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let request: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+                seen.lock().unwrap().push(request.clone());
+                let reply = json!({
+                    "type": "extension_ui_response",
+                    "ok": true,
+                    "id": request["id"].clone(),
+                });
+                if stream.write_all(format!("{reply}\n").as_bytes()).is_err()
+                    || stream.flush().is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let client = TcpStream::connect(addr).expect("connect to the fake host");
+        let host = Arc::new(Host::new(&client).expect("a host client"));
+        let hello = json!({
+            "project": { "name": "workspace", "root": "." },
+            "model": "test-model", "engine": "omo", "threads": []
+        });
+        // Raw OmO-shaped questions: snake_case flags, a string option, and attachment_id shots.
+        let raw = |version: &str| {
+            json!({
+                "id": "design", "header": "Design review", "question": "Pick a design",
+                "version": version, "multi_select": true, "allow_custom_answer": true,
+                "options": [
+                    { "label": "A. Auto", "value": "A", "recommended": true,
+                      "shots": [{ "id": "a-shot", "group": "Desktop", "label": "A desktop",
+                                  "attachment_id": "att-a" }] },
+                    "B. One picker",
+                    { "label": "D. Reference", "value": "D", "reference": true }
+                ]
+            })
+        };
+        let state = Arc::new(Mutex::new({
+            let mut state = ShimState::new(&hello, "token");
+            let mut thread = ThreadState::from_summary(
+                &json!({"id":"t-1","title":"T","status":"idle","updatedAt":1}),
+                1,
+            );
+            thread.on_dialog(&json!({
+                "dialogId": "review-1", "method": "question",
+                "title": "Design review", "questions": [raw("v2")]
+            }));
+            state.threads.insert(thread.id.clone(), thread);
+            state
+        }));
+        let reader_state = Arc::clone(&state);
+        let reader_host = Arc::clone(&host);
+        std::thread::spawn(move || {
+            host_reader(
+                BufReader::new(client.try_clone().expect("clone")),
+                reader_host,
+                reader_state,
+            )
+        });
+
+        // The same dialog id reissued at v3 updates the shim dialog, item, and request in place.
+        {
+            let mut guard = state.lock().unwrap();
+            let thread = guard.threads.get_mut("t-1").unwrap();
+            thread.on_dialog(&json!({
+                "dialogId": "review-1", "method": "question",
+                "title": "Design review", "questions": [raw("v3")]
+            }));
+            assert_eq!(thread.dialogs["review-1"].questions[0]["version"], "v3");
+            let items: Vec<_> =
+                thread.items.iter().filter(|item| item.kind == "user_input_request").collect();
+            assert_eq!(
+                items.len(),
+                1,
+                "a reissued card updates its item instead of duplicating it"
+            );
+            let question = &items[0].body["questions"][0];
+            assert_eq!(question["version"], "v3");
+            assert_eq!(question["multiSelect"], true);
+            assert_eq!(question["allowCustomAnswer"], true);
+            assert_eq!(question["options"][1]["label"], "B. One picker");
+            assert_eq!(question["options"][0]["shots"][0]["attachmentId"], "att-a");
+            assert!(question["options"][0]["shots"][0].get("attachment_id").is_none());
+            assert_eq!(
+                thread.requests.iter().filter(|request| request.id == "review-1").count(),
+                1
+            );
+        }
+
+        // An answer written for v2 is stale now; it is refused and never reaches the host.
+        let stale_payload = json!({
+            "type": "runtime-request.respond", "threadId": "t-1", "requestId": "review-1",
+            "decision": "accept",
+            "answers": { "design": { "version": "v2", "picked": ["A"], "none": false } }
+        });
+        let stale = handle_request(
+            "req-0".into(),
+            "orchestration.dispatchCommand".into(),
+            stale_payload,
+            1,
+            &state,
+            &host,
+        );
+        assert_eq!(stale[0]["exit"]["_tag"], "Failure", "frames: {stale:?}");
+        let stale_message = stale[0]["exit"]["cause"][0]["error"]["message"].as_str().unwrap();
+        assert!(
+            stale_message.contains("stale review card") && stale_message.contains("v3"),
+            "{stale_message}"
+        );
+        assert_eq!(
+            captured.lock().unwrap().iter().filter(|request| request["type"] == "decide").count(),
+            0,
+            "no stale answer reached the host"
+        );
+
+        let answers = json!({ "design": {
+            "version": "v3", "picked": ["B. One picker"], "none": false,
+            "comment": "Calmer", "notes": { "B. One picker": "Keep spacing" }
+        } });
+        let payload = json!({
+            "type": "runtime-request.respond", "threadId": "t-1", "requestId": "review-1",
+            "decision": "accept", "answers": answers
+        });
+        let frames = handle_request(
+            "req-1".into(),
+            "orchestration.dispatchCommand".into(),
+            payload.clone(),
+            1,
+            &state,
+            &host,
+        );
+        assert_eq!(frames[0]["exit"]["_tag"], "Success", "frames: {frames:?}");
+
+        // The host got the converted answer, the raw review answer, and the card version.
+        let sent = captured
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|request| request["type"] == "decide")
+            .cloned()
+            .expect("a decide call");
+        assert_eq!(sent["cardVersion"], "v3");
+        assert_eq!(sent["reviewAnswers"], answers);
+        assert_eq!(sent["answers"]["design"]["selected"], json!(["B. One picker"]));
+
+        // The shim recorded it once as read-only history.
+        {
+            let guard = state.lock().unwrap();
+            let thread = &guard.threads["t-1"];
+            assert!(thread.has_submitted_review("review-1"));
+            let item = thread
+                .items
+                .iter()
+                .find(|item| item.id == "item-question-review-1")
+                .expect("the review item");
+            assert_eq!(item.body["questionAnswer"]["answers"], answers);
+            assert_eq!(item.body["reviewVersion"], "v3");
+        }
+
+        // A reconnect that resubmits the same card is refused by the once-only marker.
+        let again = handle_request(
+            "req-2".into(),
+            "orchestration.dispatchCommand".into(),
+            payload.clone(),
+            1,
+            &state,
+            &host,
+        );
+        assert_eq!(again[0]["exit"]["_tag"], "Failure");
+        assert_eq!(
+            again[0]["exit"]["cause"][0]["error"]["message"],
+            "this review card was already submitted"
+        );
+
+        // Full shim restart: a cold ShimState hydrates the item and the once-only marker from the
+        // host's persisted thread detail, without any in-process state.
+        let detail = json!({
+            "id": "t-1", "title": "T", "status": "idle", "updatedAt": 10,
+            "messages": [],
+            "reviewHistory": {
+                "review-1": {
+                    "version": "v3", "answers": answers,
+                    "submittedAt": 1_700_000_000_000u64, "threadId": "t-1",
+                    "questions": [raw("v3")]
+                }
+            }
+        });
+        let mut restarted = ThreadState::from_summary(&detail, 1);
+        restarted.hydrate_from_detail(&detail);
+        assert!(restarted.has_submitted_review("review-1"));
+        let restored = restarted
+            .items
+            .iter()
+            .find(|item| item.id == "item-question-review-1")
+            .expect("the read-only review item is rebuilt after restart");
+        assert_eq!(
+            restarted.items.iter().filter(|item| item.kind == "user_input_request").count(),
+            1
+        );
+        assert_eq!(restored.status, "completed");
+        assert_eq!(restored.body["questionAnswer"]["answers"], answers);
+        assert_eq!(restored.body["reviewVersion"], "v3");
+        let hydrated_question = &restored.body["questions"][0];
+        assert_eq!(hydrated_question["id"], "design");
+        assert_eq!(hydrated_question["multiSelect"], true);
+        assert_eq!(hydrated_question["options"][1]["label"], "B. One picker");
+        assert_eq!(hydrated_question["options"][0]["shots"][0]["attachmentId"], "att-a");
+        assert!(
+            hydrated_question["options"][0]["shots"][0].get("attachment_id").is_none(),
+            "raw OmO question shapes are normalized during hydration"
+        );
+
+        // A replayed dialog for an already-submitted review stays read-only; it is not reopened.
+        let (item_id, request_id) = restarted.on_dialog(&json!({
+            "dialogId": "review-1", "method": "question",
+            "title": "Design review", "questions": [raw("v3")]
+        }));
+        assert!(item_id.is_none() && request_id.is_none());
+        assert!(!restarted.dialogs.contains_key("review-1"));
+        assert_eq!(
+            restarted.items.iter().filter(|item| item.kind == "user_input_request").count(),
+            1,
+            "the read-only review item is not replaced by a pending card"
+        );
+
+        // And the restarted shim refuses a submit for that dialog rather than forwarding it.
+        let state2 = Arc::new(Mutex::new({
+            let mut state = ShimState::new(&hello, "token");
+            state.threads.insert("t-1".into(), restarted);
+            state
+        }));
+        let after_restart = handle_request(
+            "req-3".into(),
+            "orchestration.dispatchCommand".into(),
+            payload,
+            1,
+            &state2,
+            &host,
+        );
+        assert_eq!(after_restart[0]["exit"]["_tag"], "Failure");
+        assert_eq!(
+            captured.lock().unwrap().iter().filter(|request| request["type"] == "decide").count(),
+            1,
+            "no second decide reached the host"
+        );
+    }
+
+    #[test]
+    fn hydrating_review_history_completes_an_existing_pending_item() {
+        let mut thread = ThreadState::from_summary(
+            &json!({"id":"t-hydrate","title":"T","status":"idle","updatedAt":1}),
+            1,
+        );
+        let (item_id, _) = thread.on_dialog(&json!({
+            "dialogId": "review-late", "method": "question",
+            "title": "Design review",
+            "questions": [{
+                "id": "design", "header": "Design review", "question": "Pick a design",
+                "version": "v2", "multiSelect": true,
+                "options": [{ "label": "A", "value": "A" }]
+            }]
+        }));
+        assert_eq!(thread.items.len(), 1);
+        assert!(thread.dialogs.contains_key("review-late"));
+        assert_eq!(thread.pending_request.as_deref(), Some("review-late"));
+        // The thread was already hydrated, so the pending item is present when history arrives.
+        thread.hydrated = true;
+        let answers = json!({ "design": {
+            "version": "v2", "picked": ["A"], "none": false, "notes": {}
+        } });
+        let detail = json!({
+            "id": "t-hydrate", "messages": [],
+            "reviewHistory": {
+                "review-late": {
+                    "version": "v2", "answers": answers,
+                    "submittedAt": 1_700_000_000_000u64,
+                    "questions": [{
+                        "id": "design", "header": "Design review", "question": "Pick a design",
+                        "version": "v2", "multi_select": true,
+                        "options": ["A"]
+                    }]
+                }
+            }
+        });
+        thread.hydrate_reviews(&detail);
+        assert!(thread.has_submitted_review("review-late"));
+        assert_eq!(thread.items.len(), 1, "the existing pending item is updated, not duplicated");
+        let item =
+            thread.items.iter().find(|item| Some(item.id.as_str()) == item_id.as_deref()).unwrap();
+        assert_eq!(item.status, "completed");
+        assert_eq!(item.body["questionAnswer"]["answers"], answers);
+        assert_eq!(item.body["reviewVersion"], "v2");
+        assert_eq!(item.body["questions"][0]["options"][0]["label"], "A");
+        assert!(!thread.dialogs.contains_key("review-late"), "the pending dialog is cleared");
+        let request = thread.requests.iter().find(|request| request.id == "review-late").unwrap();
+        assert_eq!(request.status, "resolved");
+        assert_eq!(thread.pending_request, None);
     }
 }

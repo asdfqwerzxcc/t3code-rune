@@ -1,0 +1,4 @@
+rune: GPU "Intel(R) Iris(R) Xe Graphics" (wgpu; Dx12, IntegratedGpu): the GPU a window would get (it drives the primary display)
+rune: 181 frames at 60 fps, gpu init 290.4 ms, first frame 394.79 ms, frame cpu mean 2.284 ms p50 2.097 p95 3.932 max 394.793, 467 instances
+rune: frame cpu p99 20.771 ms, over budget 2 of 180 frames after the first (16.67 ms a frame at 60 fps)
+rune: animating frames 110 (cpu p50 2.244 p95 3.932 ms), at-rest frames 70 (the window draws none; forced cpu p50 0.452 p95 2.128 ms), layout nodes 152, glyphs 375

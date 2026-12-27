@@ -23,6 +23,8 @@ pub struct Media {
     pub(crate) key: String,
     pub(crate) source: Source,
     pub(crate) name: String,
+    /// The accessible name of the media when the source has descriptive alt text.
+    pub(crate) alt: Option<String>,
     pub(crate) video: bool,
     pub(crate) path: Option<String>,
     /// Whether a [`thumbnail`] of it is on the page for the viewer to open from.
@@ -35,6 +37,7 @@ impl Media {
             key: key.into(),
             source,
             name: name.into(),
+            alt: None,
             video: false,
             path: None,
             has_thumbnail: true,
@@ -43,6 +46,13 @@ impl Media {
 
     pub fn video(key: impl Into<String>, source: Source, name: impl Into<String>) -> Self {
         Self { video: true, ..Self::image(key, source, name) }
+    }
+
+    /// Descriptive alt text for assistive technology; falls back to the media's own name.
+    pub fn alt(mut self, alt: impl Into<String>) -> Self {
+        let alt = alt.into();
+        self.alt = (!alt.trim().is_empty()).then_some(alt);
+        self
     }
 
     /// Where the file is on the thread's machine, which its menu can copy and open.
@@ -172,10 +182,17 @@ pub(crate) fn framed(app: &App, item: &Media, [w, h]: [f32; 2], corners: [f32; 4
             Picture::Failed(_) => (None, true),
         }
     };
+    let accessible = item
+        .alt
+        .as_deref()
+        .map(str::trim)
+        .filter(|alt| !alt.is_empty())
+        .map(str::to_owned)
+        .unwrap_or_else(|| t!(app, "Preview {name}", name = &item.name));
     let frame = el()
         .key(item.element())
         .role("button")
-        .label(t!(app, "Preview {name}", name = &item.name))
+        .label(accessible)
         .size(w, h)
         .corners(corners)
         .cursor(Cursor::Pointer)

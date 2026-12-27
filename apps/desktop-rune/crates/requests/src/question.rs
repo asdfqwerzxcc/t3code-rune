@@ -4,13 +4,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use rune::{
-    Color, Cursor, El, Key, KeyEvent, ScrollSpec, Spring, SpringPair, Transition, Tx, col, el, row,
-    text,
+    Color, Cursor, El, Key, KeyEvent, ScrollSpec, Spring, SpringPair, TextEdit, Transition, Tx,
+    col, el, row, text,
 };
 use rune_kit::Markdown;
 use t3_core::{App, ThreadRef};
 use t3_prefs::{t, t_in};
-use t3_store::{Item, PendingQuestion, Question, QuestionOption, Store};
+use t3_store::{Attachment, Item, PendingQuestion, Question, QuestionOption, QuestionShot, Store};
+use t3_timeline_user::{Media, Source, open_media, thumbnail};
 use t3_ui::{Button, ButtonKind, ButtonSize, Toast, after, font, motion, toast};
 use t3_ui::{Icon, icon};
 
@@ -37,7 +38,10 @@ impl Ask {
 
     fn state<'a>(&self, app: &'a mut App) -> &'a mut Answered {
         let answered = &mut app.get_mut::<Requests>().answered;
-        answered.entry(self.key.clone()).or_insert_with(|| Answered::new(&self.item))
+        let entry = answered.entry(self.key.clone()).or_insert_with(|| Answered::new(&self.item));
+        // A card sent again with a new version keeps its draft and says it changed elsewhere.
+        entry.sync(&self.item);
+        entry
     }
 
     fn is_sent(&self, app: &App) -> bool {
@@ -176,7 +180,10 @@ pub fn view(app: &App, thread: &ThreadRef, pending: &PendingQuestion, room: f32)
     let ask = Ask::new(thread, pending);
     let fresh = Answered::new(&pending.item);
     let answered = app.get::<Requests>().answered.get(&ask.key).unwrap_or(&fresh);
-    let (questions, asking) = (answered.questions(), &answered.asking);
+    let questions = crate::state::questions(&pending.item);
+    let asking = &answered.asking;
+    let stale =
+        answered.is_stale() || answered.card_version() != crate::state::card_version(&pending.item);
     let c = &app.colors;
     let came = ask.clone();
     let section = col()
@@ -200,7 +207,8 @@ pub fn view(app: &App, thread: &ThreadRef, pending: &PendingQuestion, room: f32)
         .pb(10.0)
         .gap(8.0)
         .child(row().w_full().px(8.0).child(prose(app, &question.question, "question").shrink()))
-        .children((!question.options.is_empty()).then(|| options(app, &ask, question, off)));
+        .children((!question.options.is_empty()).then(|| options(app, thread, &ask, question, off)))
+        .children(none_row(app, &ask, question, off));
     // Keyed by page, so each question starts at its top.
     let scroller = col()
         .key(format!("scroll-{}", pending.id))
@@ -211,17 +219,18 @@ pub fn view(app: &App, thread: &ThreadRef, pending: &PendingQuestion, room: f32)
         .child(pages("pages", asking.backwards, page));
     let open = col()
         .w_full()
+        .children(stale.then(|| review_stale(app)))
         .child(scroller)
         .children(
             takes_text(question)
                 .then(|| pages("fields", asking.backwards, field(app, &ask, question, off))),
         )
         .children(problem(app, &ask.key).map(|line| row().w_full().px(16.0).pb(8.0).child(line)))
-        .child(footer(app, &ask, answered, off));
+        .child(footer(app, &ask, answered, off, questions));
     let line = question.question.split_whitespace().collect::<Vec<_>>().join(" ");
     let closed = text(line).font(font::ROW).color(c.text).truncate();
     section
-        .child(header(app, &ask, answered, question, pending.dismissible))
+        .child(header(app, &ask, answered, question, pending.dismissible, questions))
         .child(motion::expand(
             "closed",
             asking.collapsed,
@@ -250,9 +259,16 @@ fn prose(app: &App, words: &str, key: &str) -> El {
         .w_full()
 }
 
-fn header(app: &App, ask: &Ask, answered: &Answered, question: &Question, dismissible: bool) -> El {
+fn header(
+    app: &App,
+    ask: &Ask,
+    answered: &Answered,
+    question: &Question,
+    dismissible: bool,
+    questions: &[Question],
+) -> El {
     let c = &app.colors;
-    let (questions, asking) = (answered.questions(), &answered.asking);
+    let asking = &answered.asking;
     let count = (questions.len() > 1)
         .then(|| format!("{}/{}", asking.page(questions) + 1, questions.len()));
     let label = if asking.collapsed {
@@ -292,12 +308,15 @@ fn header(app: &App, ask: &Ask, answered: &Answered, question: &Question, dismis
                 .min_w(0.0),
         )
         .children(count.map(|count| motion::label(count, font::SMALL, c.text_faint).key("count")))
+        .children(question.version.as_ref().map(|version| {
+            motion::label(version.to_string(), font::SMALL, c.text_faint).key("version")
+        }))
         .child(el().grow(1.0))
         .child(chevron.build(app))
         .children(dismiss)
 }
 
-fn options(app: &App, ask: &Ask, question: &Question, off: bool) -> El {
+fn options(app: &App, thread: &ThreadRef, ask: &Ask, question: &Question, off: bool) -> El {
     let role = if question.multi_select { "group" } else { "radiogroup" };
     let rows = question.options.iter().enumerate();
     col()
@@ -305,11 +324,12 @@ fn options(app: &App, ask: &Ask, question: &Question, off: bool) -> El {
         .w_full()
         .gap(2.0)
         .role(role)
-        .children(rows.map(|(index, it)| option(app, ask, question, it, index, off)))
+        .children(rows.map(|(index, it)| option(app, thread, ask, question, it, index, off)))
 }
 
 fn option(
     app: &App,
+    thread: &ThreadRef,
     ask: &Ask,
     question: &Question,
     option: &QuestionOption,
@@ -319,17 +339,30 @@ fn option(
     let c = &app.colors;
     let answered = app.get::<Requests>().answered.get(&ask.key);
     let on = answered.is_some_and(|it| it.asking.is_selected(question, option));
+    let reference = !option.pickable();
     let same = option.description.trim() == option.label.trim();
     let detail = Some(option.description.trim()).filter(|words| !words.is_empty() && !same);
+    let mut title = row().key("title").w_full().gap(6.0).items_center().child(
+        text(&option.label)
+            .font(font::BODY_MEDIUM)
+            .color(if reference { c.text_muted } else { c.text })
+            .wrap(),
+    );
+    if option.recommended == Some(true) {
+        title = title.child(chip(app, t(app, "Recommended", &[]), c.attention));
+    }
+    if reference {
+        title = title.child(chip(app, t(app, "Reference", &[]), c.text_muted));
+    }
     let words = col()
         .key("words")
         .grow(1.0)
         .shrink()
         .min_w(0.0)
-        .child(text(&option.label).font(font::BODY_MEDIUM).color(c.text).wrap())
+        .child(title)
         .children(detail.map(|it| text(it).font(font::ROW).color(c.text_muted).wrap()));
     let mark = mark(app, on, question.multi_select);
-    let ask = ask.clone();
+    let press = ask.clone();
     // The one choice slides. Several stay where they are.
     let slides = on && !question.multi_select;
     let group = format!("answer-{}", question.id);
@@ -351,18 +384,230 @@ fn option(
         .checked(on)
         .focusable(true)
         .press_on_return()
-        .cursor(Cursor::Pointer)
-        .disabled(off)
+        .cursor(if reference { Cursor::Default } else { Cursor::Pointer })
+        .disabled(off || reference)
         .children(selection)
         // Named, so the fill arriving before them does not shift the mark into the words.
         .child(row().key("mark").h(20.0).center_y().child(mark))
         .child(words)
-        .on_press(move |app: &mut App, tx: &mut Tx| pick(app, tx, &ask, index));
+        .on_press(move |app: &mut App, tx: &mut Tx| pick(app, tx, &press, index));
     let preview = option.preview.as_deref().filter(|it| !it.trim().is_empty()).map(|preview| {
         let key = format!("preview-{}", value(option));
         row().w_full().pl(34.0).pr(8.0).pb(6.0).child(prose(app, preview, &key).shrink())
     });
-    col().key(format!("choice-{index}")).w_full().child(choice).children(preview)
+    let shots = shots(app, thread, question, option);
+    let note = (question.is_review() && takes_text(question) && on && !reference)
+        .then(|| note_field(app, ask, question, option, index, off));
+    col()
+        .key(format!("choice-{index}"))
+        .w_full()
+        .child(choice)
+        .children(preview)
+        .children(shots)
+        .children(note)
+}
+
+fn chip(app: &App, label: String, ink: Color) -> El {
+    let _ = app;
+    row()
+        .key(format!("chip-{label}"))
+        .px(6.0)
+        .py(1.0)
+        .radius(6.0)
+        .fill(ink.alpha(0.14))
+        .child(text(label).font(font::SMALL).color(ink))
+}
+
+/// The screens of a review choice, grouped, each opening the shared image viewer (zoom, pan and
+/// arrow/±/0 keys). A picture that cannot be loaded shows the viewer's own unavailable state.
+fn shots(
+    app: &App,
+    thread: &ThreadRef,
+    question: &Question,
+    option: &QuestionOption,
+) -> Option<El> {
+    if option.shots.is_empty() {
+        return None;
+    }
+    let prefix = format!("{}-{}", question.id, value(option));
+    let mut media: Vec<Media> = Vec::new();
+    let mut groups: Vec<(String, Vec<(usize, QuestionShot, Media)>)> = Vec::new();
+    for shot in &option.shots {
+        let Some(item) = shot_media(thread, &prefix, shot) else { continue };
+        let index = media.len();
+        media.push(item.clone());
+        let group = shot.group.to_string();
+        match groups.iter_mut().find(|(name, _)| *name == group) {
+            Some((_, list)) => list.push((index, shot.clone(), item)),
+            None => groups.push((group, vec![(index, shot.clone(), item)])),
+        }
+    }
+    if media.is_empty() {
+        return None;
+    }
+    let colors = &app.colors;
+    let groups: Vec<El> = groups
+        .into_iter()
+        .map(|(group, items)| {
+            let thumbs: Vec<El> = items
+                .into_iter()
+                .map(|(index, shot, item)| {
+                    let all = media.clone();
+                    let thread = thread.clone();
+                    let thumb = thumbnail(app, &item, [128.0, 80.0], 6.0).on_press(
+                        move |app: &mut App, tx: &mut Tx| {
+                            open_media(app, tx, all.clone(), index, Some(thread.clone()));
+                        },
+                    );
+                    let caption =
+                        shot.caption.as_deref().map(str::trim).filter(|it| !it.is_empty());
+                    col()
+                        .key(format!("shot-{}", shot.id))
+                        .gap(3.0)
+                        .items_center()
+                        .child(thumb)
+                        .children(caption.map(|line| {
+                            text(line).font(font::SMALL).color(colors.text_faint).wrap()
+                        }))
+                })
+                .collect();
+            col()
+                .key(format!("shot-group-{group}"))
+                .gap(4.0)
+                .child(text(group).font(font::SMALL).color(colors.text_muted))
+                .child(row().gap(8.0).items_start().children(thumbs))
+        })
+        .collect();
+    Some(col().key("shots").w_full().pl(34.0).pr(8.0).pb(4.0).gap(6.0).children(groups))
+}
+
+fn shot_media(thread: &ThreadRef, prefix: &str, shot: &QuestionShot) -> Option<Media> {
+    let name = if shot.label.trim().is_empty() { shot.id.to_string() } else { shot.label.clone() };
+    let accessible = shot
+        .alt
+        .as_deref()
+        .map(str::trim)
+        .filter(|alt| !alt.is_empty())
+        .or_else(|| (!shot.label.trim().is_empty()).then_some(shot.label.trim()))
+        .or_else(|| shot.caption.as_deref().map(str::trim).filter(|caption| !caption.is_empty()))
+        .unwrap_or(name.as_str())
+        .to_string();
+    let source = if let Some(id) = shot.attachment_id.clone() {
+        let file = Attachment {
+            kind: "image".into(),
+            id,
+            name: format!("{name}.png"),
+            mime_type: "image/png".into(),
+            size_bytes: 0,
+            full_size_bytes: None,
+            source: None,
+        };
+        Source::attachment(&thread.environment, &file)
+    } else if let Some(url) = shot.url.as_deref() {
+        Source::url(url)
+    } else {
+        return None;
+    };
+    Some(Media::image(format!("{prefix}-{}", shot.id), source, name).alt(accessible))
+}
+
+fn note_field(
+    app: &App,
+    ask: &Ask,
+    question: &Question,
+    option: &QuestionOption,
+    index: usize,
+    off: bool,
+) -> El {
+    let note = match app.get::<Requests>().answered.get(&ask.key) {
+        Some(answered) => answered.asking.note(question, option).into_owned(),
+        None => TextEdit::default(),
+    };
+    let placeholder = t(app, "Add a comment on this choice", &[]);
+    let edited = ask.clone();
+    let q = Arc::new(question.clone());
+    let area = t3_ui::text_area(&note, placeholder.clone(), 1, 3)
+        .placeholder(placeholder)
+        .disabled(off)
+        .on_edit(move |app: &mut App| edited.state(app).asking.note_mut(&q, &q.options[index]))
+        .build(&app.kit)
+        .key(format!("note-{}-{index}", question.id))
+        .grow(1.0);
+    row().key(format!("note-row-{index}")).w_full().pl(34.0).pr(8.0).pb(4.0).child(area)
+}
+
+fn toggle_none(app: &mut App, tx: &mut Tx, ask: &Ask, on: bool) {
+    if ask.is_sent(app) || !is_answerable(app, ask) {
+        return;
+    }
+    let answered = ask.state(app);
+    let questions = answered.questions().to_vec();
+    let Some(question) = answered.asking.current(&questions) else { return };
+    if answered.asking.set_none(question, on) {
+        tx.animated();
+    }
+}
+
+/// "None of these" for a review card: the answer carries no pick, explicitly.
+fn none_row(app: &App, ask: &Ask, question: &Question, off: bool) -> Option<El> {
+    if !question.is_review() {
+        return None;
+    }
+    let c = &app.colors;
+    let on =
+        app.get::<Requests>().answered.get(&ask.key).is_some_and(|it| it.asking.is_none(question));
+    let still = if on { c.accent_soft() } else { Color::TRANSPARENT };
+    let mark = mark(app, on, true);
+    let press = ask.clone();
+    Some(
+        row()
+            .key("none-of-these")
+            .w_full()
+            .gap(10.0)
+            .px(8.0)
+            .py(7.0)
+            .items_center()
+            .radius(8.0)
+            .fill(still)
+            .hover_fill(if on { still } else { c.hover() })
+            .focus_ring(1.5, -1.5, c.focus)
+            .role("checkbox")
+            .label(t(app, "None of these", &[]))
+            .checked(on)
+            .focusable(true)
+            .press_on_return()
+            .cursor(Cursor::Pointer)
+            .disabled(off)
+            .child(row().key("mark").h(20.0).center_y().child(mark))
+            .child(text(t(app, "None of these", &[])).font(font::BODY_MEDIUM).color(c.text))
+            .on_press(move |app: &mut App, tx: &mut Tx| toggle_none(app, tx, &press, !on)),
+    )
+}
+
+fn review_stale(app: &App) -> El {
+    let c = &app.colors;
+    row().key("review-stale").w_full().px(16.0).pb(8.0).child(
+        row()
+            .key("note")
+            .w_full()
+            .px(10.0)
+            .py(6.0)
+            .gap(8.0)
+            .items_center()
+            .radius(8.0)
+            .fill(c.attention.alpha(0.12))
+            .child(icon(Icon::TriangleAlert, 14.0).color(c.attention))
+            .child(
+                text(t(
+                    app,
+                    "This review changed elsewhere. Your draft is kept; send it for the version on show.",
+                    &[],
+                ))
+                .font(font::SMALL)
+                .color(c.attention)
+                .wrap(),
+            ),
+    )
 }
 
 /// A checkbox where several can be picked, and a radio button where one can.
@@ -421,6 +666,8 @@ fn field(app: &App, ask: &Ask, question: &Question, off: bool) -> El {
     let draft = answered.asking.draft(question);
     let placeholder = if question.options.is_empty() {
         t(app, "Type your answer", &[])
+    } else if question.is_review() {
+        t(app, "Add a shared comment for the whole card (optional)", &[])
     } else {
         t(app, "Type your own answer, or leave this blank to use the selected option", &[])
     };
@@ -469,8 +716,8 @@ fn field(app: &App, ask: &Ask, question: &Question, off: bool) -> El {
     col().key(key).w_full().child(area).child(keys)
 }
 
-fn footer(app: &App, ask: &Ask, answered: &Answered, off: bool) -> El {
-    let (questions, asking) = (answered.questions(), &answered.asking);
+fn footer(app: &App, ask: &Ask, answered: &Answered, off: bool, questions: &[Question]) -> El {
+    let asking = &answered.asking;
     let page = asking.page(questions);
     let sending = ask.is_sent(app);
     let label = match (sending, asking.is_last(questions), page) {

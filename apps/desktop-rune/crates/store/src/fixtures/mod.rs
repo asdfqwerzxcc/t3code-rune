@@ -29,6 +29,8 @@ pub struct Fixtures {
     pub long: ThreadRef,
     /// Stopped at an approval and a set of questions.
     pub asking: ThreadRef,
+    /// Waiting on a versioned design-review card with shot groups.
+    pub review: ThreadRef,
 }
 
 /// Fills the store with four projects and some twenty threads in every state a row can have.
@@ -46,11 +48,17 @@ pub fn fill(app: &mut App) -> Fixtures {
     }
     let reference =
         |thread: &str| ThreadRef { environment: ENVIRONMENT.into(), thread: thread.into() };
-    let shown =
-        Fixtures { project: "atlas".into(), long: reference("long"), asking: reference("asking") };
-    for (thread, projection) in
-        [(&shown.long, conversation::long(now)), (&shown.asking, conversation::asking(now))]
-    {
+    let shown = Fixtures {
+        project: "atlas".into(),
+        long: reference("long"),
+        asking: reference("asking"),
+        review: reference("review"),
+    };
+    for (thread, projection) in [
+        (&shown.long, conversation::long(now)),
+        (&shown.asking, conversation::asking(now)),
+        (&shown.review, conversation::review(now)),
+    ] {
         let open = store.details.entry(thread.clone()).or_default();
         open.keep_open();
         let snapshot =
@@ -60,6 +68,41 @@ pub fn fill(app: &mut App) -> Fixtures {
         }
     }
     shown
+}
+
+/// Sends the waiting review card again at another version, as the server would when the design
+/// changed while a draft was open.
+pub fn review_version(app: &mut App, tx: &mut Tx, thread: &ThreadRef, version: &str) {
+    apply_review(app, tx, thread, conversation::review_at(Timestamp::now(), version));
+}
+
+/// Sends the same review card as a single-select question.
+pub fn review_single_select(app: &mut App, tx: &mut Tx, thread: &ThreadRef) {
+    apply_review(app, tx, thread, conversation::review_single_at(Timestamp::now(), "v2"));
+}
+
+/// Sends a review card that disallows custom answers.
+pub fn review_no_custom(app: &mut App, tx: &mut Tx, thread: &ThreadRef) {
+    apply_review(app, tx, thread, conversation::review_no_custom_at(Timestamp::now(), "v2"));
+}
+
+/// Sends the review card with two questions at the given version.
+pub fn review_two_questions(app: &mut App, tx: &mut Tx, thread: &ThreadRef, version: &str) {
+    apply_review(app, tx, thread, conversation::review_two_at(Timestamp::now(), version));
+}
+
+fn apply_review(app: &mut App, tx: &mut Tx, thread: &ThreadRef, projection: Value) {
+    let Some(open) = app.get_mut::<Store>().details.get_mut(thread) else { return };
+    let snapshot = json!({
+        "kind": "snapshot",
+        "snapshotSequence": 2,
+        "projection": projection,
+    });
+    if let Some(event) = DetailEvent::read(snapshot) {
+        open.detail.apply(event);
+        open.detail.revision = crate::next_revision();
+        app.emit(tx, DetailChanged(thread.clone()));
+    }
 }
 
 /// Closes a request of the asking thread, as its answer would.
