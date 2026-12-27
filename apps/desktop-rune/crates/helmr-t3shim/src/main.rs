@@ -2240,11 +2240,10 @@ fn handle_request(
             if !hydrated {
                 match host.call(json!({ "type": "open_thread", "threadId": thread_id })) {
                     Ok(reply) => {
-                        let messages =
-                            reply["thread"]["messages"].as_array().cloned().unwrap_or_default();
+                        let detail = reply["thread"].clone();
                         let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
                         if let Some(thread) = state.threads.get_mut(&thread_id) {
-                            thread.hydrate_from(&messages);
+                            thread.hydrate_from_detail(&detail);
                         }
                     }
                     Err(error) => eprintln!("helmr-t3shim: open_thread failed: {error}"),
@@ -3425,7 +3424,6 @@ fn sync_thread_from_reply(state: &Mutex<ShimState>, reply: &Value) {
     if id.is_empty() {
         return;
     }
-    let messages = detail.get("messages").and_then(Value::as_array).cloned().unwrap_or_default();
     let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some(existing) = state.threads.get_mut(id) {
         if let Some(title) = detail.get("title").and_then(Value::as_str) {
@@ -3454,7 +3452,7 @@ fn sync_thread_from_reply(state: &Mutex<ShimState>, reply: &Value) {
         existing.last_visited_ms = detail.get("lastVisitedAt").and_then(Value::as_u64);
         // A freshly created thread may already have been listed by threads_changed. Hydrate it
         // now from the create reply so an early subscribeThread does not overwrite event ids.
-        existing.hydrate_from(&messages);
+        existing.hydrate_from_detail(detail);
     } else {
         let now = now_ms();
         let mut thread = ThreadState::from_summary(detail, now);
@@ -3472,7 +3470,7 @@ fn sync_thread_from_reply(state: &Mutex<ShimState>, reply: &Value) {
         if thread.runtime_mode.is_empty() {
             thread.runtime_mode = default_runtime;
         }
-        thread.hydrate_from(&messages);
+        thread.hydrate_from_detail(detail);
         state.threads.insert(id.to_string(), thread);
     }
     state.shell_updates.push(ShellUpdate::Thread(id.to_string()));
@@ -4281,6 +4279,7 @@ fn dispatch_command(
                         request["answers"] = converted;
                         if let Some(version) = review {
                             request["cardVersion"] = json!(version);
+                            request["reviewAnswers"] = answers.clone();
                             review_version = Some(version);
                             review_answers = answers.clone();
                         }
@@ -4413,23 +4412,142 @@ fn review_card_version(dialog: &DialogInfo) -> Option<String> {
         .find_map(|question| question.get("version").and_then(Value::as_str).map(str::to_owned))
 }
 
-/// Refuses an answer written for another version than the card the dialog holds now.
+/// One selectable option of a review question, by its answer value.
+struct ReviewOption {
+    value: String,
+    reference: bool,
+}
+
+fn review_options(question: &Value) -> Vec<ReviewOption> {
+    let Some(options) = question.get("options").and_then(Value::as_array) else {
+        return Vec::new();
+    };
+    options
+        .iter()
+        .filter_map(|option| {
+            if let Some(label) = option.as_str() {
+                return Some(ReviewOption { value: label.to_string(), reference: false });
+            }
+            let label = option.get("label").and_then(Value::as_str).unwrap_or("");
+            let value = option.get("value").and_then(Value::as_str).unwrap_or(label).to_string();
+            if value.is_empty() {
+                return None;
+            }
+            let reference = option.get("reference").and_then(Value::as_bool) == Some(true);
+            Some(ReviewOption { value, reference })
+        })
+        .collect()
+}
+
+/// Checks one review answer against the question it answers: version, offered non-reference
+/// picks, none/comment/notes consistency, and that something was actually said.
+fn validate_review_answer(question: &Value, given: &Value) -> Result<(), String> {
+    let qid = question.get("id").and_then(Value::as_str).unwrap_or("question");
+    let Some(card) = question.get("version").and_then(Value::as_str) else {
+        return Ok(());
+    };
+    let Some(map) = given.as_object() else {
+        return Err(format!("stale review card: an answer object is required for question {qid}"));
+    };
+    let written = map.get("version").and_then(Value::as_str).unwrap_or("");
+    if written != card {
+        return Err(format!(
+            "stale review card: this card is at version {card}, but the answer was written for {}",
+            if written.is_empty() { "an older version" } else { written }
+        ));
+    }
+    let picked: Vec<String> = match map.get("picked") {
+        Some(Value::Array(items)) => items
+            .iter()
+            .map(|item| {
+                item.as_str()
+                    .map(str::to_string)
+                    .ok_or_else(|| format!("malformed picked for question {qid}: expected strings"))
+            })
+            .collect::<Result<_, _>>()?,
+        Some(_) => {
+            return Err(format!("malformed picked for question {qid}: expected a list of values"));
+        }
+        None => return Err(format!("an explicit answer is required for question {qid}")),
+    };
+    let multi = question.get("multiSelect").and_then(Value::as_bool).unwrap_or(false);
+    if !multi && picked.len() > 1 {
+        return Err(format!("question {qid} accepts a single choice"));
+    }
+    let offered = review_options(question);
+    for pick in &picked {
+        if offered.iter().any(|option| option.reference && &option.value == pick) {
+            return Err(format!("reference option cannot be picked: {pick}"));
+        }
+        if !offered.iter().any(|option| !option.reference && &option.value == pick) {
+            return Err(format!("option not offered for question {qid}: {pick}"));
+        }
+    }
+    let none = match map.get("none") {
+        None | Some(Value::Null) => false,
+        Some(Value::Bool(value)) => *value,
+        Some(_) => return Err(format!("malformed none for question {qid}")),
+    };
+    if none && !picked.is_empty() {
+        return Err(format!("question {qid} cannot combine none with picked options"));
+    }
+    let comment = match map.get("comment") {
+        None | Some(Value::Null) => "",
+        Some(Value::String(text)) => text.trim(),
+        Some(_) => return Err(format!("malformed comment for question {qid}")),
+    };
+    match map.get("notes") {
+        None | Some(Value::Null) => {}
+        Some(Value::Object(notes)) => {
+            for (key, note) in notes {
+                let Some(text) = note.as_str() else {
+                    return Err(format!("malformed notes for question {qid}: expected strings"));
+                };
+                if text.trim().is_empty() {
+                    continue;
+                }
+                if none || !picked.iter().any(|pick| pick == key) {
+                    return Err(format!("note for an unpicked option: {key}"));
+                }
+            }
+        }
+        Some(_) => return Err(format!("malformed notes for question {qid}: expected an object")),
+    }
+    if picked.is_empty() && !none && comment.is_empty() {
+        return Err(format!("an explicit answer is required for question {qid}"));
+    }
+    Ok(())
+}
+
+/// Refuses an answer written for another version than the card the dialog holds now, and any
+/// answer that is missing, malformed, unpickable, or otherwise not a real answer.
 fn check_review_answer(dialog: &DialogInfo, answers: &Value) -> Result<Option<String>, String> {
     let Some(version) = review_card_version(dialog) else { return Ok(None) };
     let Some(map) = answers.as_object() else {
         return Err("stale review card: an answer for this version is required".into());
     };
+    for key in map.keys() {
+        let known = dialog
+            .questions
+            .iter()
+            .any(|question| question.get("id").and_then(Value::as_str) == Some(key.as_str()));
+        if !known {
+            return Err(format!("unknown question id: {key}"));
+        }
+    }
     for question in &dialog.questions {
         let Some(card) = question.get("version").and_then(Value::as_str) else { continue };
         let Some(qid) = question.get("id").and_then(Value::as_str) else { continue };
-        let Some(given) = map.get(qid) else { continue };
-        let written = given.get("version").and_then(Value::as_str).unwrap_or("");
-        if written != card {
+        let Some(given) = map.get(qid) else {
+            let optional = question.get("required").and_then(Value::as_bool) == Some(false);
+            if optional {
+                continue;
+            }
             return Err(format!(
-                "stale review card: this card is at version {card}, but the answer was written for {}",
-                if written.is_empty() { "an older version" } else { written }
+                "stale review card: an answer for this version is required for question {qid} (card version {card})"
             ));
-        }
+        };
+        validate_review_answer(question, given)?;
     }
     Ok(Some(version))
 }
@@ -4438,6 +4556,17 @@ fn omo_question_answers(dialog: &DialogInfo, answers: &Value) -> Result<Value, S
     let Some(map) = answers.as_object() else {
         return Err("an answer is required".into());
     };
+    if review_card_version(dialog).is_some() {
+        for key in map.keys() {
+            let known = dialog
+                .questions
+                .iter()
+                .any(|question| question.get("id").and_then(Value::as_str) == Some(key.as_str()));
+            if !known {
+                return Err(format!("unknown question id: {key}"));
+            }
+        }
+    }
     let mut converted = serde_json::Map::new();
     for (question_id, value) in map {
         let question = dialog.questions.iter().find(|question| {
@@ -4485,6 +4614,9 @@ fn omo_question_answers(dialog: &DialogInfo, answers: &Value) -> Result<Value, S
             }
             // A review card's answer: { version, picked, none, comment, notes }.
             Value::Object(map) if map.contains_key("picked") => {
+                if let Some(question) = question {
+                    validate_review_answer(question, value)?;
+                }
                 let selected = map
                     .get("picked")
                     .and_then(Value::as_array)
@@ -4502,9 +4634,22 @@ fn omo_question_answers(dialog: &DialogInfo, answers: &Value) -> Result<Value, S
             answer["text"] = json!(text);
         }
         if let Some(review) = review {
-            if review.get("notes").and_then(Value::as_object).is_some_and(|notes| !notes.is_empty())
-            {
-                answer["notes"] = review["notes"].clone();
+            let notes: serde_json::Map<String, Value> = review
+                .get("notes")
+                .and_then(Value::as_object)
+                .map(|notes| {
+                    notes
+                        .iter()
+                        .filter(|(key, _)| selected.iter().any(|pick| pick == *key))
+                        .filter_map(|(key, value)| {
+                            let text = value.as_str()?.trim();
+                            (!text.is_empty()).then(|| (key.clone(), json!(text)))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            if !notes.is_empty() {
+                answer["notes"] = Value::Object(notes);
             }
             if review.get("none").and_then(Value::as_bool) == Some(true) {
                 answer["none"] = json!(true);
@@ -4736,6 +4881,89 @@ impl ThreadState {
     /// Moves the read marker forward, never backward.
     fn note_visited(&mut self, at: u64) {
         self.last_visited_ms = Some(self.last_visited_ms.map_or(at, |old| old.max(at)));
+    }
+
+    /// Hydrates from a host thread detail: its messages, then the accepted review history that
+    /// survives a full host+shim restart.
+    fn hydrate_from_detail(&mut self, detail: &Value) {
+        let messages =
+            detail.get("messages").and_then(Value::as_array).cloned().unwrap_or_default();
+        self.hydrate_from(&messages);
+        self.hydrate_reviews(detail);
+    }
+
+    /// Rebuilds submitted review items and the once-only markers from the host's persisted
+    /// review history. Safe to call again on reconnect: entries already present are left alone.
+    fn hydrate_reviews(&mut self, detail: &Value) {
+        let Some(reviews) = detail.get("reviewHistory").and_then(Value::as_object) else { return };
+        let entries: Vec<(String, Value)> =
+            reviews.iter().map(|(id, entry)| (id.clone(), entry.clone())).collect();
+        let mut changed = false;
+        for (dialog_id, entry) in entries {
+            let Some(version) = entry.get("version").and_then(Value::as_str) else { continue };
+            let answers = entry.get("answers").cloned().unwrap_or(Value::Null);
+            let at = entry.get("submittedAt").and_then(Value::as_u64).unwrap_or_else(now_ms);
+            if !self.submitted_reviews.contains_key(&dialog_id) {
+                self.submitted_reviews.insert(
+                    dialog_id.clone(),
+                    json!({ "version": version, "answers": answers, "submittedAt": iso(at) }),
+                );
+                changed = true;
+            }
+            let item_id = format!("item-question-{dialog_id}");
+            if self.items.iter().any(|item| item.id == item_id) {
+                continue;
+            }
+            let questions = entry
+                .get("questions")
+                .cloned()
+                .filter(Value::is_array)
+                .unwrap_or_else(|| json!([]));
+            let item = ItemInfo {
+                id: item_id,
+                kind: "user_input_request".into(),
+                status: "completed".into(),
+                run_id: None,
+                ordinal: 0,
+                start_ms: at,
+                end_ms: Some(at),
+                update_ms: at,
+                body: json!({
+                    "requestId": dialog_id,
+                    "questions": questions,
+                    "questionAnswer": { "answers": answers },
+                    "reviewVersion": version,
+                    "reviewSubmittedAt": iso(at),
+                }),
+                streaming: false,
+            };
+            let position = self
+                .items
+                .iter()
+                .position(|existing| existing.start_ms > at)
+                .unwrap_or(self.items.len());
+            self.items.insert(position, item);
+            if !self.requests.iter().any(|request| request.id == dialog_id) {
+                self.requests.push(ReqInfo {
+                    id: dialog_id.clone(),
+                    kind: "user_input".into(),
+                    status: "resolved".into(),
+                    created_ms: at,
+                    resolved_ms: Some(at),
+                    decision: Some("accept".into()),
+                    feedback: None,
+                    supports_feedback: false,
+                    node_id: format!("node-{dialog_id}"),
+                });
+            }
+            changed = true;
+        }
+        if changed {
+            for (index, item) in self.items.iter_mut().enumerate() {
+                item.ordinal = index as i64;
+            }
+            self.next_ordinal = self.items.len() as i64;
+        }
     }
 
     fn hydrate_from(&mut self, messages: &[Value]) {
@@ -5351,6 +5579,11 @@ impl ThreadState {
         if id.is_empty() {
             return (None, None);
         }
+        // A review card that was already submitted stays read-only history even if the host
+        // replays the dialog after a reconnect.
+        if self.submitted_reviews.contains_key(&id) {
+            return (None, None);
+        }
         let method = event.get("method").and_then(Value::as_str).unwrap_or("select").to_string();
         let options: Vec<String> = event
             .get("options")
@@ -5444,6 +5677,9 @@ impl ThreadState {
                     .filter(|version| !version.trim().is_empty())
                 {
                     built["version"] = json!(version);
+                }
+                if let Some(required) = question.get("required").and_then(Value::as_bool) {
+                    built["required"] = json!(required);
                 }
                 questions.push(built);
             }
@@ -7998,7 +8234,10 @@ mod tests {
             "dialogId": "review-1", "method": "question",
             "questions": [{ "id": "design", "header": "Design", "question": "Pick",
                 "version": "v2", "multiSelect": true,
-                "options": [{ "label": "A", "value": "A" }] }]
+                "options": [
+                    { "label": "A", "value": "A" },
+                    { "label": "D. Reference", "value": "D", "reference": true }
+                ] }]
         }));
         let dialog = &thread.dialogs["review-1"];
         assert_eq!(review_card_version(dialog).as_deref(), Some("v2"));
@@ -8014,6 +8253,58 @@ mod tests {
         let missing = check_review_answer(dialog, &json!({ "design": "A" })).unwrap_err();
         assert!(missing.contains("stale review card"));
         assert_eq!(check_review_answer(dialog, &answer("v2")).unwrap().as_deref(), Some("v2"));
+
+        // Missing answers and unknown ids cannot pass the version check by omission.
+        for (label, bad, expected) in [
+            ("empty map", json!({}), "required for question design"),
+            ("other-only", json!({ "other": [] }), "unknown question id: other"),
+            (
+                "empty answer object",
+                json!({ "design": { "version": "v2", "picked": [], "none": false } }),
+                "explicit answer is required",
+            ),
+            (
+                "reference pick",
+                json!({ "design": { "version": "v2", "picked": ["D"], "none": false } }),
+                "reference option cannot be picked",
+            ),
+            (
+                "unoffered pick",
+                json!({ "design": { "version": "v2", "picked": ["Z"], "none": false } }),
+                "option not offered",
+            ),
+            (
+                "malformed picked",
+                json!({ "design": { "version": "v2", "picked": "A", "none": false } }),
+                "malformed picked",
+            ),
+            (
+                "none with pick",
+                json!({ "design": { "version": "v2", "picked": ["A"], "none": true } }),
+                "cannot combine none",
+            ),
+            (
+                "note for unpicked option",
+                json!({ "design": {
+                    "version": "v2", "picked": ["A"], "none": false,
+                    "notes": { "B": "not picked" }
+                } }),
+                "note for an unpicked option",
+            ),
+            (
+                "note after none",
+                json!({ "design": {
+                    "version": "v2", "picked": [], "none": true,
+                    "notes": { "A": "gone" }
+                } }),
+                "note for an unpicked option",
+            ),
+        ] {
+            let error = check_review_answer(dialog, &bad)
+                .err()
+                .unwrap_or_else(|| panic!("{label} must be refused"));
+            assert!(error.contains(expected), "{label}: {error}");
+        }
 
         let converted = omo_question_answers(dialog, &answer("v2")).unwrap();
         assert_eq!(
@@ -8107,5 +8398,190 @@ mod tests {
         assert!(item.body.get("questionAnswer").is_none(), "no answer was recorded");
         assert!(thread.submitted_reviews.is_empty());
         assert!(!thread.dialogs.contains_key("review-cancel"));
+    }
+
+    #[test]
+    fn a_review_submit_through_the_shim_survives_reconnect_and_refuses_a_resubmit() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a fake host port");
+        let addr = listener.local_addr().expect("address");
+        let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen = Arc::clone(&captured);
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("the shim connects");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let request: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+                seen.lock().unwrap().push(request.clone());
+                let reply = json!({
+                    "type": "extension_ui_response",
+                    "ok": true,
+                    "id": request["id"].clone(),
+                });
+                if stream.write_all(format!("{reply}\n").as_bytes()).is_err()
+                    || stream.flush().is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let client = TcpStream::connect(addr).expect("connect to the fake host");
+        let host = Arc::new(Host::new(&client).expect("a host client"));
+        let hello = json!({
+            "project": { "name": "workspace", "root": "." },
+            "model": "test-model", "engine": "omo", "threads": []
+        });
+        let question = json!({
+            "id": "design", "header": "Design review", "question": "Pick a design",
+            "version": "v2", "multiSelect": true,
+            "options": [
+                { "label": "A. Auto", "value": "A", "recommended": true },
+                { "label": "D. Reference", "value": "D", "reference": true }
+            ]
+        });
+        let state = Arc::new(Mutex::new({
+            let mut state = ShimState::new(&hello, "token");
+            let mut thread = ThreadState::from_summary(
+                &json!({"id":"t-1","title":"T","status":"idle","updatedAt":1}),
+                1,
+            );
+            thread.on_dialog(&json!({
+                "dialogId": "review-1", "method": "question",
+                "title": "Design review", "questions": [question.clone()]
+            }));
+            state.threads.insert(thread.id.clone(), thread);
+            state
+        }));
+        let reader_state = Arc::clone(&state);
+        let reader_host = Arc::clone(&host);
+        std::thread::spawn(move || {
+            host_reader(
+                BufReader::new(client.try_clone().expect("clone")),
+                reader_host,
+                reader_state,
+            )
+        });
+
+        let answers = json!({ "design": {
+            "version": "v2", "picked": ["A"], "none": false,
+            "comment": "Calmer", "notes": { "A": "Keep spacing" }
+        } });
+        let payload = json!({
+            "type": "runtime-request.respond", "threadId": "t-1", "requestId": "review-1",
+            "decision": "accept", "answers": answers
+        });
+        let frames = handle_request(
+            "req-1".into(),
+            "orchestration.dispatchCommand".into(),
+            payload.clone(),
+            1,
+            &state,
+            &host,
+        );
+        assert_eq!(frames[0]["exit"]["_tag"], "Success", "frames: {frames:?}");
+
+        // The host got the converted answer, the raw review answer, and the card version.
+        let sent = captured
+            .lock()
+            .unwrap()
+            .iter()
+            .find(|request| request["type"] == "decide")
+            .cloned()
+            .expect("a decide call");
+        assert_eq!(sent["cardVersion"], "v2");
+        assert_eq!(sent["reviewAnswers"], answers);
+        assert_eq!(sent["answers"]["design"]["selected"], json!(["A"]));
+
+        // The shim recorded it once as read-only history.
+        {
+            let guard = state.lock().unwrap();
+            let thread = &guard.threads["t-1"];
+            assert!(thread.has_submitted_review("review-1"));
+            let item = thread
+                .items
+                .iter()
+                .find(|item| item.id == "item-question-review-1")
+                .expect("the review item");
+            assert_eq!(item.body["questionAnswer"]["answers"], answers);
+            assert_eq!(item.body["reviewVersion"], "v2");
+        }
+
+        // A reconnect that resubmits the same card is refused by the once-only marker.
+        let again = handle_request(
+            "req-2".into(),
+            "orchestration.dispatchCommand".into(),
+            payload.clone(),
+            1,
+            &state,
+            &host,
+        );
+        assert_eq!(again[0]["exit"]["_tag"], "Failure");
+        assert_eq!(
+            again[0]["exit"]["cause"][0]["error"]["message"],
+            "this review card was already submitted"
+        );
+
+        // Full shim restart: a cold ShimState hydrates the item and the once-only marker from the
+        // host's persisted thread detail, without any in-process state.
+        let detail = json!({
+            "id": "t-1", "title": "T", "status": "idle", "updatedAt": 10,
+            "messages": [],
+            "reviewHistory": {
+                "review-1": {
+                    "version": "v2", "answers": answers,
+                    "submittedAt": 1_700_000_000_000u64, "threadId": "t-1",
+                    "questions": [question.clone()]
+                }
+            }
+        });
+        let mut restarted = ThreadState::from_summary(&detail, 1);
+        restarted.hydrate_from_detail(&detail);
+        assert!(restarted.has_submitted_review("review-1"));
+        let restored = restarted
+            .items
+            .iter()
+            .find(|item| item.id == "item-question-review-1")
+            .expect("the read-only review item is rebuilt after restart");
+        assert_eq!(restored.status, "completed");
+        assert_eq!(restored.body["questionAnswer"]["answers"], answers);
+        assert_eq!(restored.body["reviewVersion"], "v2");
+        assert_eq!(restored.body["questions"][0]["id"], "design");
+
+        // A replayed dialog for an already-submitted review stays read-only; it is not reopened.
+        let (item_id, request_id) = restarted.on_dialog(&json!({
+            "dialogId": "review-1", "method": "question",
+            "title": "Design review", "questions": [question]
+        }));
+        assert!(item_id.is_none() && request_id.is_none());
+        assert!(!restarted.dialogs.contains_key("review-1"));
+        assert_eq!(
+            restarted.items.iter().filter(|item| item.kind == "user_input_request").count(),
+            1,
+            "the read-only review item is not replaced by a pending card"
+        );
+
+        // And the restarted shim refuses a submit for that dialog rather than forwarding it.
+        let state2 = Arc::new(Mutex::new({
+            let mut state = ShimState::new(&hello, "token");
+            state.threads.insert("t-1".into(), restarted);
+            state
+        }));
+        let after_restart = handle_request(
+            "req-3".into(),
+            "orchestration.dispatchCommand".into(),
+            payload,
+            1,
+            &state2,
+            &host,
+        );
+        assert_eq!(after_restart[0]["exit"]["_tag"], "Failure");
+        assert_eq!(
+            captured.lock().unwrap().iter().filter(|request| request["type"] == "decide").count(),
+            1,
+            "no second decide reached the host"
+        );
     }
 }

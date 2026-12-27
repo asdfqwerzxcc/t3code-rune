@@ -226,11 +226,11 @@ pub fn view(app: &App, thread: &ThreadRef, pending: &PendingQuestion, room: f32)
                 .then(|| pages("fields", asking.backwards, field(app, &ask, question, off))),
         )
         .children(problem(app, &ask.key).map(|line| row().w_full().px(16.0).pb(8.0).child(line)))
-        .child(footer(app, &ask, answered, off));
+        .child(footer(app, &ask, answered, off, questions));
     let line = question.question.split_whitespace().collect::<Vec<_>>().join(" ");
     let closed = text(line).font(font::ROW).color(c.text).truncate();
     section
-        .child(header(app, &ask, answered, question, pending.dismissible))
+        .child(header(app, &ask, answered, question, pending.dismissible, questions))
         .child(motion::expand(
             "closed",
             asking.collapsed,
@@ -259,9 +259,16 @@ fn prose(app: &App, words: &str, key: &str) -> El {
         .w_full()
 }
 
-fn header(app: &App, ask: &Ask, answered: &Answered, question: &Question, dismissible: bool) -> El {
+fn header(
+    app: &App,
+    ask: &Ask,
+    answered: &Answered,
+    question: &Question,
+    dismissible: bool,
+    questions: &[Question],
+) -> El {
     let c = &app.colors;
-    let (questions, asking) = (answered.questions(), &answered.asking);
+    let asking = &answered.asking;
     let count = (questions.len() > 1)
         .then(|| format!("{}/{}", asking.page(questions) + 1, questions.len()));
     let label = if asking.collapsed {
@@ -476,6 +483,15 @@ fn shots(
 
 fn shot_media(thread: &ThreadRef, prefix: &str, shot: &QuestionShot) -> Option<Media> {
     let name = if shot.label.trim().is_empty() { shot.id.to_string() } else { shot.label.clone() };
+    let accessible = shot
+        .alt
+        .as_deref()
+        .map(str::trim)
+        .filter(|alt| !alt.is_empty())
+        .or_else(|| (!shot.label.trim().is_empty()).then_some(shot.label.trim()))
+        .or_else(|| shot.caption.as_deref().map(str::trim).filter(|caption| !caption.is_empty()))
+        .unwrap_or(name.as_str())
+        .to_string();
     let source = if let Some(id) = shot.attachment_id.clone() {
         let file = Attachment {
             kind: "image".into(),
@@ -492,7 +508,7 @@ fn shot_media(thread: &ThreadRef, prefix: &str, shot: &QuestionShot) -> Option<M
     } else {
         return None;
     };
-    Some(Media::image(format!("{prefix}-{}", shot.id), source, name))
+    Some(Media::image(format!("{prefix}-{}", shot.id), source, name).alt(accessible))
 }
 
 fn note_field(
@@ -534,7 +550,7 @@ fn toggle_none(app: &mut App, tx: &mut Tx, ask: &Ask, on: bool) {
 
 /// "None of these" for a review card: the answer carries no pick, explicitly.
 fn none_row(app: &App, ask: &Ask, question: &Question, off: bool) -> Option<El> {
-    if !question.is_review() || !question.multi_select {
+    if !question.is_review() {
         return None;
     }
     let c = &app.colors;
@@ -700,8 +716,8 @@ fn field(app: &App, ask: &Ask, question: &Question, off: bool) -> El {
     col().key(key).w_full().child(area).child(keys)
 }
 
-fn footer(app: &App, ask: &Ask, answered: &Answered, off: bool) -> El {
-    let (questions, asking) = (answered.questions(), &answered.asking);
+fn footer(app: &App, ask: &Ask, answered: &Answered, off: bool, questions: &[Question]) -> El {
+    let asking = &answered.asking;
     let page = asking.page(questions);
     let sending = ask.is_sent(app);
     let label = match (sending, asking.is_last(questions), page) {

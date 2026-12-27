@@ -73,11 +73,25 @@ pub fn fill(app: &mut App) -> Fixtures {
 /// Sends the waiting review card again at another version, as the server would when the design
 /// changed while a draft was open.
 pub fn review_version(app: &mut App, tx: &mut Tx, thread: &ThreadRef, version: &str) {
+    apply_review(app, tx, thread, conversation::review_at(Timestamp::now(), version));
+}
+
+/// Sends the same review card as a single-select question.
+pub fn review_single_select(app: &mut App, tx: &mut Tx, thread: &ThreadRef) {
+    apply_review(app, tx, thread, conversation::review_single_at(Timestamp::now(), "v2"));
+}
+
+/// Sends the review card with two questions at the given version.
+pub fn review_two_questions(app: &mut App, tx: &mut Tx, thread: &ThreadRef, version: &str) {
+    apply_review(app, tx, thread, conversation::review_two_at(Timestamp::now(), version));
+}
+
+fn apply_review(app: &mut App, tx: &mut Tx, thread: &ThreadRef, projection: Value) {
     let Some(open) = app.get_mut::<Store>().details.get_mut(thread) else { return };
     let snapshot = json!({
         "kind": "snapshot",
         "snapshotSequence": 2,
-        "projection": conversation::review_at(Timestamp::now(), version),
+        "projection": projection,
     });
     if let Some(event) = DetailEvent::read(snapshot) {
         open.detail.apply(event);

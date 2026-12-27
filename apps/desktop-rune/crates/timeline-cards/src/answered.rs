@@ -234,11 +234,7 @@ fn review_question(
         }
         let detail = Some(option.description.trim())
             .filter(|text| !text.is_empty() && *text != option.label.trim());
-        let note = notes
-            .and_then(|notes| notes.get(key))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|text| !text.is_empty());
+        let note = review_note(notes, key, &picked, none);
         let shots = read_shots(app, thread, question, option);
         let mut entry = col()
             .key(format!("review-option-{index}"))
@@ -280,6 +276,24 @@ fn review_question(
         );
     }
     out
+}
+
+/// A per-choice comment is shown only on a choice that was actually picked, and never beside
+/// "None of these".
+fn review_note<'a>(
+    notes: Option<&'a Map<String, Value>>,
+    key: &str,
+    picked: &[&str],
+    none: bool,
+) -> Option<&'a str> {
+    if none || !picked.contains(&key) {
+        return None;
+    }
+    notes
+        .and_then(|notes| notes.get(key))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
 }
 
 fn read_shots(
@@ -336,6 +350,15 @@ fn read_shots(
 
 fn read_shot_media(thread: &ThreadRef, prefix: &str, shot: &QuestionShot) -> Option<Media> {
     let name = if shot.label.trim().is_empty() { shot.id.to_string() } else { shot.label.clone() };
+    let accessible = shot
+        .alt
+        .as_deref()
+        .map(str::trim)
+        .filter(|alt| !alt.is_empty())
+        .or_else(|| (!shot.label.trim().is_empty()).then_some(shot.label.trim()))
+        .or_else(|| shot.caption.as_deref().map(str::trim).filter(|caption| !caption.is_empty()))
+        .unwrap_or(name.as_str())
+        .to_string();
     let source = if let Some(id) = shot.attachment_id.clone() {
         let file = Attachment {
             kind: "image".into(),
@@ -352,7 +375,7 @@ fn read_shot_media(thread: &ThreadRef, prefix: &str, shot: &QuestionShot) -> Opt
     } else {
         return None;
     };
-    Some(Media::image(format!("{prefix}-{}", shot.id), source, name))
+    Some(Media::image(format!("{prefix}-{}", shot.id), source, name).alt(accessible))
 }
 
 pub(crate) fn approval(app: &App, item: &Item, request: &ApprovalRequest) -> El {
@@ -559,5 +582,15 @@ mod tests {
         let review = answers.review(&question).expect("a review answer");
         assert_eq!(review["version"], "v2");
         assert_eq!(review["notes"]["B"], "Use one button");
+    }
+
+    #[test]
+    fn a_review_answer_shows_notes_only_on_picked_choices() {
+        let answer = json!({ "A": "Keep A", "B": "Use B" });
+        let notes = answer.as_object();
+        assert_eq!(review_note(notes, "B", &["B"], false), Some("Use B"));
+        assert_eq!(review_note(notes, "A", &["B"], false), None, "A was not picked");
+        assert_eq!(review_note(notes, "B", &["B"], true), None, "None hides comments");
+        assert_eq!(review_note(notes, "B", &[], false), None, "no pick, no comment");
     }
 }

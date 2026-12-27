@@ -74,17 +74,25 @@ fn review_answer(question: &Question, draft: &Draft) -> Option<Value> {
         })
         .cloned()
         .collect();
-    let notes: Map<String, Value> = question
-        .options
-        .iter()
-        .filter_map(|option| {
-            let key = value(option);
-            let note = draft.notes.get(key)?.text.trim();
-            (!note.is_empty()).then(|| (key.to_owned(), Value::from(note)))
-        })
-        .collect();
     let comment = draft.text.text.trim();
     let none = draft.none && picked.is_empty();
+    // Only a picked choice carries its comment; an unpicked choice or None sends none.
+    let notes: Map<String, Value> = if none {
+        Map::new()
+    } else {
+        question
+            .options
+            .iter()
+            .filter_map(|option| {
+                let key = value(option);
+                if !picked.iter().any(|pick| pick == key) {
+                    return None;
+                }
+                let note = draft.notes.get(key)?.text.trim();
+                (!note.is_empty()).then(|| (key.to_owned(), Value::from(note)))
+            })
+            .collect()
+    };
     if picked.is_empty() && !none && comment.is_empty() && notes.is_empty() {
         return None;
     }
@@ -214,9 +222,11 @@ impl Asking {
         if question.is_review() {
             draft.none = false;
             if !question.multi_select {
-                draft.selected = vec![value];
+                draft.selected = vec![value.clone()];
+                draft.notes.retain(|key, _| key == &value);
             } else if let Some(at) = draft.selected.iter().position(|it| *it == value) {
                 draft.selected.remove(at);
+                draft.notes.remove(&value);
             } else {
                 draft.selected.push(value);
             }
@@ -245,6 +255,7 @@ impl Asking {
         draft.none = none;
         if none {
             draft.selected.clear();
+            draft.notes.clear();
         }
         true
     }
@@ -567,6 +578,56 @@ mod tests {
             sent(&none, &q),
             Some(json!({ "design": {
                 "version": "v3", "picked": [], "none": true, "notes": {}
+            } }))
+        );
+    }
+
+    #[test]
+    fn notes_for_unpicked_choices_or_after_none_are_not_sent() {
+        let mut asking = Asking::default();
+        let q = review("design", "v2", &["A", "B"]);
+        asking.pick(&q, &q.options[0]);
+        asking.draft_mut(&q).notes.insert("A".into(), TextEdit::new("Keep A"));
+        asking.draft_mut(&q).notes.insert("B".into(), TextEdit::new("B was never picked"));
+        assert_eq!(
+            sent(&asking, &q),
+            Some(json!({ "design": {
+                "version": "v2", "picked": ["A"], "none": false,
+                "notes": { "A": "Keep A" }
+            } })),
+            "a note on an unpicked option is not submitted"
+        );
+
+        // Unpicking A drops its note as well; the draft no longer has an answer.
+        asking.pick(&q, &q.options[0]);
+        assert!(!asking.draft(&q).notes.contains_key("A"), "unpicking clears the choice's note");
+        assert_eq!(sent(&asking, &q), None);
+
+        // Picking and writing a note, then choosing None of these, sends no note.
+        asking.pick(&q, &q.options[0]);
+        asking.draft_mut(&q).notes.insert("A".into(), TextEdit::new("Keep A"));
+        assert!(asking.set_none(&q, true));
+        assert!(asking.draft(&q).notes.is_empty(), "none clears per-choice notes");
+        assert_eq!(
+            sent(&asking, &q),
+            Some(json!({ "design": {
+                "version": "v2", "picked": [], "none": true, "notes": {}
+            } }))
+        );
+
+        // A single-select card switching choices sends only the new choice's note.
+        let mut single = review("design", "v2", &["A", "B"]);
+        single.multi_select = false;
+        let mut asking = Asking::default();
+        asking.pick(&single, &single.options[0]);
+        asking.draft_mut(&single).notes.insert("A".into(), TextEdit::new("Old choice"));
+        asking.pick(&single, &single.options[1]);
+        asking.draft_mut(&single).notes.insert("B".into(), TextEdit::new("New choice"));
+        assert_eq!(
+            sent(&asking, &single),
+            Some(json!({ "design": {
+                "version": "v2", "picked": ["B"], "none": false,
+                "notes": { "B": "New choice" }
             } }))
         );
     }

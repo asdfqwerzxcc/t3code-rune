@@ -1,0 +1,12 @@
+rune: GPU "Intel(R) Iris(R) Xe Graphics" (wgpu; Dx12, IntegratedGpu): the GPU a window would get (it drives the primary display)
+REVIEW ui submit
+REVIEW submit {"type":"runtime-request.respond","commandId":"d8ea86fa-b8ec-4d26-86db-59342dc8c511","threadId":"crew","requestId":"review","answers":{"design":{"version":"v2","picked":["B"],"none":false,"comment":"B, but keep A's spacing.","notes":{"B":"Use one shared button, not a split control."}}}}
+REVIEW ui submit ok=true
+REOPEN close/open thread=crew
+REVIEW ui resubmit
+REVIEW submit {"type":"runtime-request.respond","commandId":"eabf6a4d-ab38-4907-8f2f-1c5deb32f96f","threadId":"crew","requestId":"review","answers":{"design":{"version":"v2","picked":["B"],"none":false}}}
+REVIEW refused duplicate
+REVIEW ui resubmit ok=false
+rune: 271 frames at 60 fps, gpu init 234.8 ms, first frame 37.98 ms, frame cpu mean 1.616 ms p50 0.561 p95 3.829 max 46.937, 416 instances
+rune: frame cpu p99 17.607 ms, over budget 3 of 270 frames after the first (16.67 ms a frame at 60 fps)
+rune: animating frames 109 (cpu p50 2.225 p95 6.391 ms), at-rest frames 161 (the window draws none; forced cpu p50 0.456 p95 0.801 ms), layout nodes 13, glyphs 394

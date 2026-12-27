@@ -74,6 +74,16 @@ fn the_review_card_shows_version_shots_and_none() {
     let reference = authored(&rt, "option-3");
     assert!(reference.disabled, "reference-only choices cannot be picked");
     assert_eq!(reference.role, "checkbox");
+    assert_eq!(
+        authored(&rt, "media-design-A-a-desktop").label.as_deref(),
+        Some("Auto account desktop mock with one suggested account"),
+        "the shot's alt text is the thumbnail's accessible name"
+    );
+    assert_eq!(
+        authored(&rt, "media-design-A-a-mobile").label.as_deref(),
+        Some("A mobile"),
+        "without alt text the shot label is the accessible name"
+    );
 }
 
 #[test]
@@ -148,4 +158,51 @@ fn a_new_version_keeps_the_draft_and_warns_it_changed() {
     assert!(has(&rt, "review-stale"), "the card says it changed elsewhere");
     assert!(has(&rt, "note-design-1"), "the pick and its comment draft are kept");
     assert!(has(&rt, "v3"), "the version on show is the new one");
+}
+
+#[test]
+fn a_new_multi_question_version_renders_counts_immediately() {
+    let (mut rt, thread) = start(5);
+    // Touch the card so a draft exists against the old one-question item.
+    rt.click("option-1");
+    rt.settle_all();
+    rt.frame(0.0);
+    rt.update(move |app: &mut App, tx: &mut Tx| {
+        fixtures::review_two_questions(app, tx, &thread, "v3");
+    });
+    rt.settle_all();
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(has(&rt, "review-stale"));
+    assert!(
+        rt.elements().iter().any(|el| el.text.as_deref() == Some("1/2")),
+        "the header count comes from the card on show, not the old answered item"
+    );
+    assert!(
+        rt.elements().iter().any(|el| el.text.as_deref() == Some("Next question")),
+        "the footer knows the new card has a second question"
+    );
+    assert!(!has(&rt, "v2"), "the stale version label is replaced");
+    assert!(has(&rt, "v3"));
+}
+
+#[test]
+fn a_single_select_review_card_still_offers_none_of_these() {
+    let (mut rt, thread) = start(6);
+    rt.update(move |app: &mut App, tx: &mut Tx| {
+        fixtures::review_single_select(app, tx, &thread);
+    });
+    rt.settle_all();
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert_eq!(authored(&rt, "option-0").role, "radio", "the card is single-select");
+    assert!(has(&rt, "none-of-these"), "None of these is available on a single-select card");
+    assert_eq!(authored(&rt, "none-of-these").role, "checkbox");
+    rt.click("none-of-these");
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(has(&rt, "none-of-these"));
+    assert!(!has(&rt, "note-design-0"), "no choice is selected with None");
 }

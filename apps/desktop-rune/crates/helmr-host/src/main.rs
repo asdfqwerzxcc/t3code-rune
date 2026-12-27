@@ -305,6 +305,10 @@ struct PendingDialog {
     method: String,
     /// The review card's version when this dialog carries one.
     version: Option<String>,
+    /// The thread the dialog belongs to, so its accepted review history stays with that thread.
+    thread_id: Option<String>,
+    /// The dialog's questions, kept so the read-only review card can be rebuilt after a restart.
+    questions: Value,
 }
 
 #[derive(Clone)]
@@ -584,6 +588,7 @@ impl Core {
         }
         core.load_host_settings();
         core.load_threads();
+        core.load_review_history();
         if core.threads.is_empty() && !core.opts.no_seed_thread {
             core.seed_thread();
         }
@@ -1407,6 +1412,66 @@ impl Core {
         self.persist();
     }
 
+    fn review_history_path(&self) -> PathBuf {
+        self.opts.state_dir.join("review-history.json")
+    }
+
+    fn load_review_history(&mut self) {
+        let path = self.review_history_path();
+        let Ok(bytes) = std::fs::read(&path) else { return };
+        match serde_json::from_slice::<HashMap<String, Value>>(&bytes) {
+            Ok(history) => self.review_history = history,
+            Err(error) => {
+                eprintln!("helmr-host: cannot read review history {}: {error}", path.display())
+            }
+        }
+    }
+
+    fn persist_review_history(&self) {
+        if let Err(error) = std::fs::create_dir_all(&self.opts.state_dir) {
+            eprintln!("helmr-host: cannot create state dir: {error}");
+            return;
+        }
+        let path = self.review_history_path();
+        let tmp =
+            self.opts.state_dir.join(format!("review-history.json.tmp-{}", std::process::id()));
+        let bytes = match serde_json::to_vec_pretty(&self.review_history) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                eprintln!("helmr-host: cannot encode review history: {error}");
+                return;
+            }
+        };
+        if let Err(error) = std::fs::write(&tmp, bytes) {
+            eprintln!("helmr-host: cannot write {}: {error}", tmp.display());
+            return;
+        }
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&path);
+            if let Err(error) = std::fs::rename(&tmp, &path) {
+                eprintln!("helmr-host: cannot replace {}: {error}", path.display());
+            }
+        }
+    }
+
+    /// Attaches the accepted review history of one thread to its detail reply, so a restarted
+    /// shim can rebuild the read-only card and its once-only marker.
+    fn with_reviews(&self, thread_id: &str, mut detail: Value) -> Value {
+        let reviews: serde_json::Map<String, Value> = self
+            .review_history
+            .iter()
+            .filter(|(_, entry)| entry.get("threadId").and_then(Value::as_str) == Some(thread_id))
+            .map(|(id, entry)| (id.clone(), entry.clone()))
+            .collect();
+        detail["reviewHistory"] = Value::Object(reviews);
+        detail
+    }
+
+    fn thread_detail(&self, index: usize) -> Value {
+        let thread = &self.threads[index];
+        self.with_reviews(&thread.id, thread.detail())
+    }
+
     fn persist(&self) {
         if let Err(error) = std::fs::create_dir_all(&self.opts.state_dir) {
             eprintln!("helmr-host: cannot create state dir: {error}");
@@ -1783,15 +1848,25 @@ impl Core {
             write_json_line(&mut proc.stdin, &response)
                 .map_err(|error| format!("could not answer OmO: {error}"))?;
         }
-        if let Some(version) = dialog.version.clone() {
-            // The submitted review is immutable history: kept once, never rewritten by a retry.
+        if !cancelled && let Some(version) = dialog.version.clone() {
+            // The submitted review is immutable history: kept once, never rewritten by a retry,
+            // and only when an answer was actually accepted (not a cancelled/closed card).
             let answers = request
                 .get("reviewAnswers")
                 .cloned()
                 .unwrap_or_else(|| response.get("answers").cloned().unwrap_or(Value::Null));
-            self.review_history.entry(dialog.id.clone()).or_insert_with(
-                || json!({ "version": version, "answers": answers, "submittedAt": now_ms() }),
-            );
+            let thread_id = dialog.thread_id.clone().or_else(|| self.active_thread.clone());
+            let mut entry = json!({
+                "version": version,
+                "answers": answers,
+                "submittedAt": now_ms(),
+                "questions": dialog.questions.clone(),
+            });
+            if let Some(thread_id) = thread_id {
+                entry["threadId"] = json!(thread_id);
+            }
+            self.review_history.entry(dialog.id.clone()).or_insert(entry);
+            self.persist_review_history();
         }
         if let Some(thread_id) = self.active_thread.clone() {
             self.broadcast_event(
@@ -2502,6 +2577,8 @@ impl Core {
                     id: id.to_string(),
                     method: method.to_string(),
                     version,
+                    thread_id: self.active_thread.clone(),
+                    questions: value.get("questions").cloned().unwrap_or(Value::Null),
                 });
                 if let Some(thread_id) = self.active_thread.clone() {
                     self.broadcast_event(
@@ -3578,7 +3655,7 @@ fn dispatch(shared: &Arc<Shared>, request: &Value) -> Option<Value> {
                 .map(str::to_string);
             let mut core = shared.lock();
             if let Some(existing) = requested.as_ref().and_then(|id| core.thread_index(id)) {
-                let detail = core.threads[existing].detail();
+                let detail = core.thread_detail(existing);
                 return Some(json!({
                     "id": request.get("id").cloned().unwrap_or(Value::Null),
                     "type": "thread",
@@ -3732,7 +3809,7 @@ fn dispatch(shared: &Arc<Shared>, request: &Value) -> Option<Value> {
                 queued: Vec::new(),
                 last_visited_at: None,
             };
-            let detail = thread.detail();
+            let detail = core.with_reviews(&thread.id, thread.detail());
             eprintln!(
                 "helmr-host: thread created id={} project={} branch={:?} worktree={:?}",
                 detail["id"], detail["projectId"], detail["branch"], detail["worktreePath"]
@@ -3747,7 +3824,7 @@ fn dispatch(shared: &Arc<Shared>, request: &Value) -> Option<Value> {
             let thread_id = request.get("threadId").and_then(Value::as_str).unwrap_or("");
             match core.thread_index(thread_id) {
                 Some(index) => {
-                    json!({ "type": "thread_detail", "thread": core.threads[index].detail() })
+                    json!({ "type": "thread_detail", "thread": core.thread_detail(index) })
                 }
                 None => {
                     json!({ "type": "error", "message": format!("unknown thread: {thread_id}") })
@@ -4303,7 +4380,7 @@ fn dispatch(shared: &Arc<Shared>, request: &Value) -> Option<Value> {
                 core.threads[index].runtime_mode = Some(mode.to_string());
             }
             core.threads[index].updated_at = now_ms();
-            let detail = core.threads[index].detail();
+            let detail = core.thread_detail(index);
             core.persist();
             core.broadcast_threads();
             json!({ "type": "thread", "thread": detail })
@@ -4438,7 +4515,7 @@ fn dispatch(shared: &Arc<Shared>, request: &Value) -> Option<Value> {
                 };
                 core.threads[index].title = title;
                 core.threads[index].updated_at = now_ms();
-                let detail = core.threads[index].detail();
+                let detail = core.thread_detail(index);
                 core.persist();
                 core.broadcast_threads();
                 json!({ "type": "thread", "thread": detail })
@@ -4460,7 +4537,7 @@ fn dispatch(shared: &Arc<Shared>, request: &Value) -> Option<Value> {
             } else {
                 core.threads[index].archived_at = archive.then(now_ms);
                 core.threads[index].updated_at = now_ms();
-                let detail = core.threads[index].detail();
+                let detail = core.thread_detail(index);
                 core.persist();
                 core.broadcast_threads();
                 json!({ "type": "thread", "thread": detail })
@@ -4542,7 +4619,7 @@ fn dispatch(shared: &Arc<Shared>, request: &Value) -> Option<Value> {
             let title = request.get("title").and_then(Value::as_str).map(str::trim).unwrap_or("");
             let mut core = shared.lock();
             if let Some(index) = core.thread_index(&target_id) {
-                let detail = core.threads[index].detail();
+                let detail = core.thread_detail(index);
                 return Some(json!({
                     "id": request.get("id").cloned().unwrap_or(Value::Null),
                     "type": "thread",
@@ -4609,7 +4686,7 @@ fn dispatch(shared: &Arc<Shared>, request: &Value) -> Option<Value> {
                 queued: Vec::new(),
                 last_visited_at: None,
             };
-            let detail = thread.detail();
+            let detail = core.with_reviews(&thread.id, thread.detail());
             core.threads.push(thread);
             core.persist();
             core.broadcast_threads();
@@ -5582,6 +5659,119 @@ mod tests {
         assert_eq!(serde_json::to_string(&core.projects).unwrap(), projects_before);
         assert_eq!(serde_json::to_string(&core.threads).unwrap(), threads_before);
         assert!(core.pending_feedback.is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_submitted_review_survives_a_host_restart_and_reopen() {
+        let base = std::env::temp_dir().join(format!(
+            "helmr-host-review-persist-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let state_dir = base.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let make_options = || {
+            let mut opts = test_options("review-persist");
+            opts.state_dir = state_dir.clone();
+            opts.no_seed_thread = true;
+            opts
+        };
+        let mut core = Core::new(make_options());
+        core.seed_thread();
+        let thread_id = core.threads[0].id.clone();
+        core.active_thread = Some(thread_id.clone());
+
+        let questions = json!([{
+            "id": "design", "header": "Design review", "question": "Pick a design",
+            "version": "v2", "multiSelect": true,
+            "options": [
+                { "label": "A. Auto", "value": "A", "recommended": true },
+                { "label": "D. Reference", "value": "D", "reference": true }
+            ]
+        }]);
+        core.on_extension_ui(&json!({
+            "id": "dialog-review", "method": "question", "title": "Design review",
+            "questions": questions
+        }));
+        let review_answers = json!({ "design": {
+            "version": "v2", "picked": ["A"], "none": false,
+            "comment": "Calmer", "notes": { "A": "Keep the spacing" }
+        } });
+        core.decide(&json!({
+            "dialogId": "dialog-review", "cardVersion": "v2",
+            "answers": { "design": { "selected": ["A"], "text": "Calmer" } },
+            "reviewAnswers": review_answers
+        }))
+        .unwrap();
+        assert!(state_dir.join("review-history.json").is_file(), "history is written to disk");
+
+        // A full host restart reads the accepted review back from disk.
+        let reopened = Core::new(make_options());
+        let kept = reopened
+            .review_history
+            .get("dialog-review")
+            .expect("the accepted review survives a restart");
+        assert_eq!(kept["version"], "v2");
+        assert_eq!(kept["answers"], review_answers);
+        assert_eq!(kept["threadId"], thread_id.as_str());
+        assert_eq!(kept["questions"], questions);
+
+        let index = reopened.thread_index(&thread_id).expect("the thread persisted");
+        let detail = reopened.thread_detail(index);
+        assert_eq!(detail["reviewHistory"]["dialog-review"]["version"], "v2");
+        assert_eq!(
+            detail["reviewHistory"]["dialog-review"]["answers"], review_answers,
+            "reopening the thread returns the review to the shim for read-only history"
+        );
+
+        // Resubmission is refused from the persisted history, even after the restart.
+        let mut reopened = reopened;
+        let again = reopened.decide(&json!({
+            "dialogId": "dialog-review", "cardVersion": "v2",
+            "reviewAnswers": { "design": { "version": "v2", "picked": ["A"] } }
+        }));
+        assert!(again.unwrap_err().contains("already submitted"));
+        assert_eq!(reopened.review_history["dialog-review"]["answers"], review_answers);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn a_cancelled_review_decision_records_no_history() {
+        let base = std::env::temp_dir().join(format!(
+            "helmr-host-review-cancel-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let state_dir = base.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let mut opts = test_options("review-cancel");
+        opts.state_dir = state_dir.clone();
+        opts.no_seed_thread = true;
+        let mut core = Core::new(opts);
+        core.seed_thread();
+        let thread_id = core.threads[0].id.clone();
+        core.active_thread = Some(thread_id.clone());
+        core.on_extension_ui(&json!({
+            "id": "dialog-cancel", "method": "question", "title": "Design review",
+            "questions": [{
+                "id": "design", "header": "Design", "question": "Pick",
+                "version": "v2", "multiSelect": true,
+                "options": [{ "label": "A", "value": "A" }]
+            }]
+        }));
+        core.decide(&json!({
+            "dialogId": "dialog-cancel", "cardVersion": "v2", "cancelled": true
+        }))
+        .unwrap();
+        assert!(core.dialogs.is_empty(), "a cancelled card is closed");
+        assert!(core.review_history.is_empty(), "a cancelled card is not an answer");
+        assert!(
+            !state_dir.join("review-history.json").exists(),
+            "nothing is persisted for a cancelled card"
+        );
+        let history = &core.thread_detail(0)["reviewHistory"];
+        assert_eq!(history, &json!({}), "the timeline has no answered card to show");
         let _ = std::fs::remove_dir_all(&base);
     }
 }

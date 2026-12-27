@@ -301,7 +301,8 @@ fn projection(thread: &str, scene: &str, answered: bool, base: &str, version: &s
                       "value": "A", "recommended": true,
                       "shots": [
                         { "id": "a-desktop", "group": "Desktop", "label": "A desktop", "caption": "1440\u{d7}900",
-                          "url": format!("{base}/a-desktop.png") },
+                          "url": format!("{base}/a-desktop.png"),
+                          "alt": "Auto account desktop mock with one suggested account" },
                         { "id": "a-mobile", "group": "Mobile", "label": "A mobile", "caption": "390\u{d7}844",
                           "url": format!("{base}/a-mobile.png") }
                       ] },

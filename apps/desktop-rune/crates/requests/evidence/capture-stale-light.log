@@ -1,6 +1,6 @@
 rune: GPU "Intel(R) Iris(R) Xe Graphics" (wgpu; Dx12, IntegratedGpu): the GPU a window would get (it drives the primary display)
-SENT orchestration.dispatchCommand {"type":"runtime-request.respond","commandId":"d86a195e-b57c-4813-ba0d-5fdec6e867f6","threadId":"parent","requestId":"r1","answers":{"design":{"version":"v2","picked":["B"],"none":false,"notes":{"B":"Keep one shared button"}}}}
-REVIEW submit {"type":"runtime-request.respond","commandId":"d86a195e-b57c-4813-ba0d-5fdec6e867f6","threadId":"parent","requestId":"r1","answers":{"design":{"version":"v2","picked":["B"],"none":false,"notes":{"B":"Keep one shared button"}}}}
-rune: 271 frames at 60 fps, gpu init 122.5 ms, first frame 15.95 ms, frame cpu mean 2.917 ms p50 0.666 p95 10.076 max 66.635, 608 instances
-rune: frame cpu p99 17.455 ms, over budget 4 of 270 frames after the first (16.67 ms a frame at 60 fps)
-rune: animating frames 65 (cpu p50 5.007 p95 12.526 ms), at-rest frames 205 (the window draws none; forced cpu p50 0.545 p95 9.100 ms), layout nodes 155, glyphs 515
+SENT orchestration.dispatchCommand {"type":"runtime-request.respond","commandId":"6d2f5070-ea65-4421-a06f-fa272e672fc8","threadId":"parent","requestId":"r1","answers":{"design":{"version":"v2","picked":["B"],"none":false,"notes":{"B":"Keep one shared button"}}}}
+REVIEW submit {"type":"runtime-request.respond","commandId":"6d2f5070-ea65-4421-a06f-fa272e672fc8","threadId":"parent","requestId":"r1","answers":{"design":{"version":"v2","picked":["B"],"none":false,"notes":{"B":"Keep one shared button"}}}}
+rune: 271 frames at 60 fps, gpu init 121.1 ms, first frame 17.02 ms, frame cpu mean 2.632 ms p50 0.531 p95 8.165 max 70.893, 608 instances
+rune: frame cpu p99 17.024 ms, over budget 3 of 270 frames after the first (16.67 ms a frame at 60 fps)
+rune: animating frames 65 (cpu p50 4.818 p95 13.775 ms), at-rest frames 205 (the window draws none; forced cpu p50 0.481 p95 8.104 ms), layout nodes 155, glyphs 515

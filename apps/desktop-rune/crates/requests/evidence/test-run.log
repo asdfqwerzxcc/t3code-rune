@@ -1,215 +1,246 @@
-   Compiling t3-requests v0.1.0 (C:\Users\USER\.dori\worktrees\helmr-design-review\apps\desktop-rune\crates\requests)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 33.52s
+   Compiling t3-store v0.1.0 (C:\Users\USER\.dori\worktrees\helmr-design-review-fix\apps\desktop-rune\crates\store)
+   Compiling helmr-host v0.1.0 (C:\Users\USER\.dori\worktrees\helmr-design-review-fix\apps\desktop-rune\crates\helmr-host)
+   Compiling helmr-t3shim v0.1.0 (C:\Users\USER\.dori\worktrees\helmr-design-review-fix\apps\desktop-rune\crates\helmr-t3shim)
+   Compiling t3-cloud v0.1.0 (C:\Users\USER\.dori\worktrees\helmr-design-review-fix\apps\desktop-rune\crates\cloud)
+   Compiling t3-thread-find v0.1.0 (C:\Users\USER\.dori\worktrees\helmr-design-review-fix\apps\desktop-rune\crates\thread-find)
+   Compiling t3-images v0.1.0 (C:\Users\USER\.dori\worktrees\helmr-design-review-fix\apps\desktop-rune\crates\images)
+   Compiling t3-terminal v0.1.0 (C:\Users\USER\.dori\worktrees\helmr-design-review-fix\apps\desktop-rune\crates\terminal)
+   Compiling t3-queue v0.1.0 (C:\Users\USER\.dori\worktrees\helmr-design-review-fix\apps\desktop-rune\crates\queue)
+   Compiling t3-server-updates v0.1.0 (C:\Users\USER\.dori\worktrees\helmr-design-review-fix\apps\desktop-rune\crates\server-updates)
+   Compiling t3-sidebar-chrome v0.1.0 (C:\Users\USER\.dori\worktrees\helmr-design-review-fix\apps\desktop-rune\crates\sidebar-chrome)
+   Compiling t3-settings-connections v0.1.0 (C:\Users\USER\.dori\worktrees\helmr-design-review-fix\apps\desktop-rune\crates\settings-connections)
+   Compiling t3-desktop v0.1.0 (C:\Users\USER\.dori\worktrees\helmr-design-review-fix\apps\desktop-rune\crates\desktop)
+   Compiling t3-machines v0.1.0 (C:\Users\USER\.dori\worktrees\helmr-design-review-fix\apps\desktop-rune\crates\machines)
+   Compiling t3-native v0.1.0 (C:\Users\USER\.dori\worktrees\helmr-design-review-fix\apps\desktop-rune\crates\native)
+   Compiling t3-popout v0.1.0 (C:\Users\USER\.dori\worktrees\helmr-design-review-fix\apps\desktop-rune\crates\popout)
+   Compiling t3-settings-general v0.1.0 (C:\Users\USER\.dori\worktrees\helmr-design-review-fix\apps\desktop-rune\crates\settings-general)
+   Compiling t3-sidebar-row v0.1.0 (C:\Users\USER\.dori\worktrees\helmr-design-review-fix\apps\desktop-rune\crates\sidebar-row)
+   Compiling t3-settings-appearance v0.1.0 (C:\Users\USER\.dori\worktrees\helmr-design-review-fix\apps\desktop-rune\crates\settings-appearance)
+   Compiling t3-settings-tools v0.1.0 (C:\Users\USER\.dori\worktrees\helmr-design-review-fix\apps\desktop-rune\crates\settings-tools)
+   Compiling t3-markdown v0.1.0 (C:\Users\USER\.dori\worktrees\helmr-design-review-fix\apps\desktop-rune\crates\markdown)
+   Compiling t3-documents v0.1.0 (C:\Users\USER\.dori\worktrees\helmr-design-review-fix\apps\desktop-rune\crates\documents)
+   Compiling t3-timeline-user v0.1.0 (C:\Users\USER\.dori\worktrees\helmr-design-review-fix\apps\desktop-rune\crates\timeline-user)
+   Compiling t3-chat-pages v0.1.0 (C:\Users\USER\.dori\worktrees\helmr-design-review-fix\apps\desktop-rune\crates\chat-pages)
+   Compiling t3-requests v0.1.0 (C:\Users\USER\.dori\worktrees\helmr-design-review-fix\apps\desktop-rune\crates\requests)
+   Compiling t3-timeline-cards v0.1.0 (C:\Users\USER\.dori\worktrees\helmr-design-review-fix\apps\desktop-rune\crates\timeline-cards)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 2m 15s
      Running unittests src\main.rs (C:/Users/USER/.dori/repos/t3code-rune/apps/desktop-rune/target\debug\build\helmr-host/3a5dfaa7b77afb27\out\helmr_host-3a5dfaa7b77afb27.exe)
 
-running 71 tests
+running 73 tests
+test device_pair::tests::code_expires_after_ttl ... ok
+test device_pair::tests::discovery_ignores_self_port_reset_and_collects_remote_announce ... ok
 test device_pair::tests::e2ee_round_trip_rejects_tamper_and_replay ... ok
+test device_pair::tests::full_pairing_mutual_approval_telemetry_ping_and_unpair ... ok
 test device_pair::tests::identity_persists_and_fingerprint_is_stable ... ok
+test device_pair::tests::peer_gone_before_approval_cleans_up ... ok
+test device_pair::tests::peer_restart_goes_offline_then_reconnects ... ok
+test device_pair::tests::rejected_approval_cleans_up_and_never_registers ... ok
+test device_pair::tests::unreachable_peer_reports_honest_failure ... ok
 test device_pair::tests::wrong_code_fails_and_does_not_pair ... ok
 test device_pair::tests::wrong_code_is_rejected_and_five_wrong_attempts_lock_out ... ok
-test device_pair::tests::peer_gone_before_approval_cleans_up ... ok
-test device_pair::tests::rejected_approval_cleans_up_and_never_registers ... ok
-test git_support::tests::parses_numstat_for_normal_and_renamed_files ... ok
-test git_support::tests::non_repo_reports_honest_state_and_error ... ok
 test device_pair::tests::wrong_code_lockout_closes_window_after_five_attempts ... ok
+test git_support::tests::non_repo_reports_honest_state_and_error ... ok
+test git_support::tests::parses_numstat_for_normal_and_renamed_files ... ok
+test git_support::tests::push_and_commit_push_go_to_real_bare_remote_and_reject_non_fast_forward ... ok
+test git_support::tests::staged_unstaged_split_stage_unstage_and_real_commit ... ok
 test git_support::tests::untracked_patch_contains_real_file_text ... ok
 test github::tests::classify_gh_failures_honestly ... ok
 test github::tests::encodes_repo_paths_for_real_contents_api ... ok
 test github::tests::missing_gh_bin_reports_cli_missing_and_never_runs_a_shell ... ok
 test github::tests::parses_github_remote_forms_and_rejects_other_hosts ... ok
-test device_pair::tests::full_pairing_mutual_approval_telemetry_ping_and_unpair ... ok
 test github::tests::project_without_github_remote_returns_honest_error_and_no_fake_rows ... ok
+test github::tests::resolves_github_remote_from_real_git_config_and_reports_absent_remote ... ok
 test inbound::tests::dori_push_failure_is_recorded_and_never_fabricates_a_reply ... ok
 test inbound::tests::dori_status_and_inbound_sync_read_state_without_writing_it ... ok
 test inbound::tests::dori_sync_skips_helmr_own_inbound_files ... ok
 test inbound::tests::helmr_inbound_writes_dori_record_helper_payload_and_applies_reply ... ok
 test inbound::tests::inbound_dedupes_and_moves_new_seen_answered ... ok
 test inbound::tests::inbound_rejects_empty_oversize_and_marks_ignored ... ok
-test device_pair::tests::code_expires_after_ttl ... ok
 test inbound::tests::late_helper_reply_applies_after_restart_and_dedupes_its_outbox_line ... ok
+test inbound::tests::second_helper_reply_with_a_new_reply_id_keeps_the_first_reply ... ok
 test projects::tests::initializes_default_project_and_persists_added_real_directories ... ok
 test projects::tests::rejects_missing_relative_file_and_bad_project_ids ... ok
-test inbound::tests::second_helper_reply_with_a_new_reply_id_keeps_the_first_reply ... ok
+test remote_status::tests::local_device_reports_real_os_memory_cpu_and_disk ... ok
 test remote_status::tests::remote_status_redacts_target_from_reason ... ok
 test remote_status::tests::remote_status_rejects_malformed_machine_list ... ok
 test terminal::tests::configured_shell_label_is_real_not_fixed_powershell ... ok
 test terminal::tests::reconnect_snapshot_is_incremental_only_for_the_same_live_generation ... ok
 test terminal::tests::utf8_split_between_reads_is_preserved ... ok
-test github::tests::resolves_github_remote_from_real_git_config_and_reports_absent_remote ... ok
-test tests::assistant_text_accepts_a_plain_string ... ok
-test remote_status::tests::local_device_reports_real_os_memory_cpu_and_disk ... ok
-test tests::assistant_text_joins_text_blocks_and_ignores_thinking ... ok
+test tests::a_cancelled_review_decision_records_no_history ... ok
 test tests::a_review_card_is_version_bound_once_only_and_read_only_on_the_host ... ok
+test tests::a_submitted_review_survives_a_host_restart_and_reopen ... ok
+test tests::assistant_text_accepts_a_plain_string ... ok
+test tests::assistant_text_joins_text_blocks_and_ignores_thinking ... ok
 test tests::copy_session_dir_carries_only_session_files ... ok
-test tests::dori_chat_send_offline_push_fails_honestly_and_keeps_no_fake_reply ... ok
 test tests::dori_chat_send_is_idempotent_and_keeps_raw_ids_out_of_the_chat ... ok
+test tests::dori_chat_send_offline_push_fails_honestly_and_keeps_no_fake_reply ... ok
 test tests::dori_thread_persists_message_times_in_order_across_restart ... ok
+test tests::dori_unread_counts_real_replies_until_thread_visit_and_persists ... ok
 test tests::late_abort_response_does_not_end_a_new_turn ... ok
 test tests::late_idle_from_the_previous_turn_does_not_end_a_new_turn ... ok
-test tests::dori_unread_counts_real_replies_until_thread_visit_and_persists ... ok
-test device_pair::tests::discovery_ignores_self_port_reset_and_collects_remote_announce ... ok
+test tests::local_queue_keeps_per_item_settings_held_state_and_durability ... ok
 test tests::no_seed_starts_with_no_threads ... ok
+test tests::project_delete_removes_owned_threads_persists_registry_and_switches_default ... ok
+test tests::project_settings_overrides_persist_and_feed_new_threads ... ok
 test tests::queued_turns_default_empty_on_old_threads_and_round_trip ... ok
 test tests::runtime_modes_map_to_real_omo_presets ... ok
 test tests::session_storage_key_is_safe_and_stable ... ok
-test tests::local_queue_keeps_per_item_settings_held_state_and_durability ... ok
-test tests::project_delete_removes_owned_threads_persists_registry_and_switches_default ... ok
+test tests::stop_without_a_running_turn_is_a_noop ... ok
+test tests::streamed_deltas_build_one_assistant_message ... ok
 test tests::thread_settings_default_from_old_threads_json ... ok
-test tests::project_settings_overrides_persist_and_feed_new_threads ... ok
+test tests::thread_title_comes_from_the_first_message ... ok
 test usage_report::tests::aggregates_real_omo_usage_records_without_fabricating_limits ... ok
 test usage_report::tests::hour_windows_follow_the_requested_span_and_provider_mapping ... ok
 test usage_report::tests::numeric_message_timestamps_from_real_omo_files_are_aggregated ... ok
 test workspace::tests::lists_and_reads_real_workspace_files ... ok
-test tests::stop_without_a_running_turn_is_a_noop ... ok
+test workspace::tests::rejects_junction_escape_on_write ... ok
 test workspace::tests::rejects_traversal_absolute_missing_binary_and_large_paths ... ok
 test workspace::tests::revision_matches_t3_utf16_length_and_sha256 ... ok
 test workspace::tests::writes_real_files_with_revision_checks_and_containment ... ok
-test workspace::tests::rejects_junction_escape_on_write ... ok
-test tests::streamed_deltas_build_one_assistant_message ... ok
-test tests::thread_title_comes_from_the_first_message ... ok
-test device_pair::tests::unreachable_peer_reports_honest_failure ... ok
 test worktree::tests::cleanup_refuses_dirty_keeps_branch_and_removes_only_clean_host_worktrees ... ok
-test git_support::tests::staged_unstaged_split_stage_unstage_and_real_commit ... ok
 test worktree::tests::creates_real_worktree_with_branch_and_validates_existing_and_errors ... ok
-test git_support::tests::push_and_commit_push_go_to_real_bare_remote_and_reject_non_fast_forward ... ok
 test worktree::tests::start_from_origin_fetches_real_remote_commit_and_refuses_missing_or_broken_origin ... ok
-test device_pair::tests::peer_restart_goes_offline_then_reconnects ... ok
 
-test result: ok. 71 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 6.18s
+test result: ok. 73 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 26.69s
 
      Running unittests src\main.rs (C:/Users/USER/.dori/repos/t3code-rune/apps/desktop-rune/target\debug\build\helmr-t3shim/1314dc71cd1ef4d4\out\helmr_t3shim-1314dc71cd1ef4d4.exe)
 
-running 31 tests
-test tests::default_keybindings_publish_the_full_real_t3_table ... ok
-test tests::get_turn_item_reads_hydrated_host_messages ... ok
-test tests::dori_bot_record_uses_reply_time_and_host_unread ... ok
-test tests::dori_bot_record_carries_human_status_without_transport_ids_or_pids ... ok
+running 32 tests
 test tests::a_cancelled_review_closes_read_only_without_an_answer ... ok
-test tests::editor_and_confirm_dialog_mappings ... ok
-test tests::github_issue_mapping_reads_real_shape_and_marks_read_only ... ok
-test tests::a_submitted_review_is_recorded_once_and_survives_the_dialog_closing ... ok
 test tests::a_review_answer_is_checked_against_the_cards_version ... ok
-test tests::iso_round_trips_a_known_timestamp ... ok
+test tests::a_review_submit_through_the_shim_survives_reconnect_and_refuses_a_resubmit ... ok
+test tests::a_submitted_review_is_recorded_once_and_survives_the_dialog_closing ... ok
+test tests::default_keybindings_publish_the_full_real_t3_table ... ok
+test tests::dori_bot_record_carries_human_status_without_transport_ids_or_pids ... ok
+test tests::dori_bot_record_uses_reply_time_and_host_unread ... ok
+test tests::editor_and_confirm_dialog_mappings ... ok
+test tests::get_turn_item_reads_hydrated_host_messages ... ok
+test tests::github_issue_mapping_reads_real_shape_and_marks_read_only ... ok
 test tests::github_pr_mapping_reads_list_detail_activity_and_honest_read_only_caps ... ok
+test tests::history_page_serves_items_before_the_cursor ... ok
 test tests::hydrated_history_keeps_host_message_times_and_reply_end_times ... ok
 test tests::inbound_changed_refreshes_last_reply_and_dori_unread_without_restart ... ok
-test tests::non_permission_select_maps_to_question_card ... ok
+test tests::iso_round_trips_a_known_timestamp ... ok
 test tests::machine_cards_include_local_telemetry_and_honest_remote_blanks ... ok
+test tests::non_permission_select_maps_to_question_card ... ok
 test tests::omo_question_answers_translate_t3_answers ... ok
 test tests::options_map_t3_decisions_to_omo_labels ... ok
 test tests::pagination_cursors_and_diff_failure_mapping_are_honest ... ok
 test tests::permission_select_still_maps_to_approval_card ... ok
+test tests::pr_activity_maps_real_review_threads_and_read_only_reactions ... ok
 test tests::project_defaults_apply_only_to_the_selected_project ... ok
 test tests::question_and_input_dialogs_map_to_t3_questions ... ok
-test tests::pr_activity_maps_real_review_threads_and_read_only_reactions ... ok
-test tests::history_page_serves_items_before_the_cursor ... ok
-test tests::review_card_dialog_maps_version_shots_and_flags ... ok
 test tests::queue_changed_reorders_updates_and_cancels_queued_runs ... ok
-test tests::running_provider_session_advertises_active_steering ... ok
 test tests::queue_held_and_attachments_reach_runs_messages_and_runs_json ... ok
+test tests::review_card_dialog_maps_version_shots_and_flags ... ok
+test tests::running_provider_session_advertises_active_steering ... ok
 test tests::text_delta_reports_first_snapshot_then_offsets ... ok
 test tests::thread_visit_moves_the_read_marker_forward_only ... ok
 test tests::tool_and_run_events_queue_deltas_instead_of_thread_snapshots ... ok
 test tests::wire_timestamps_parse_iso_and_numbers ... ok
 
-test result: ok. 31 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.02s
+test result: ok. 32 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.04s
 
      Running unittests src\lib.rs (C:/Users/USER/.dori/repos/t3code-rune/apps/desktop-rune/target\debug\build\t3-requests/ccd6717a29d9b54f\out\t3_requests-ccd6717a29d9b54f.exe)
 
-running 26 tests
-test answer::tests::a_reference_choice_is_read_only_on_a_review_card ... ok
-test answer::tests::anything_done_since_outdates_a_planned_move ... ok
-test answer::tests::an_unanswered_review_card_cannot_be_submitted ... ok
-test answer::tests::per_choice_comments_survive_a_card_that_goes_away ... ok
-test answer::tests::a_required_number_of_choices_cannot_be_typed_away ... ok
+running 27 tests
+test answer::tests::a_pasted_key_never_becomes_an_answer ... ok
 test answer::tests::a_prefilled_answer_counts_until_it_is_changed ... ok
-test answer::tests::a_review_card_keeps_picks_and_its_shared_comment ... ok
+test answer::tests::a_reference_choice_is_read_only_on_a_review_card ... ok
+test answer::tests::a_required_number_of_choices_cannot_be_typed_away ... ok
 test answer::tests::a_review_answer_carries_version_none_and_per_choice_notes ... ok
-test answer::tests::text_and_options_take_each_others_place ... ok
-test answer::tests::values_go_out_exactly_and_optional_questions_can_be_skipped ... ok
+test answer::tests::a_review_card_keeps_picks_and_its_shared_comment ... ok
+test answer::tests::an_unanswered_review_card_cannot_be_submitted ... ok
+test answer::tests::anything_done_since_outdates_a_planned_move ... ok
+test answer::tests::notes_for_unpicked_choices_or_after_none_are_not_sent ... ok
 test answer::tests::one_choice_replaces_the_last_and_several_add_up ... ok
 test answer::tests::pages_wait_for_an_answer_and_remember_it ... ok
+test answer::tests::per_choice_comments_survive_a_card_that_goes_away ... ok
+test answer::tests::text_and_options_take_each_others_place ... ok
+test answer::tests::values_go_out_exactly_and_optional_questions_can_be_skipped ... ok
+test approval_text::tests::a_long_text_keeps_its_end ... ok
 test approval_text::tests::characters_that_would_not_show_are_named ... ok
 test machines::tests::a_hint_puts_the_closest_name_first ... ok
 test machines::tests::an_address_counts_as_a_machine_only_when_it_is_one ... ok
-test approval_text::tests::a_long_text_keeps_its_end ... ok
 test machines::tests::this_machine_is_not_an_address_for_others ... ok
-test state::tests::a_review_answer_is_bound_to_its_card_version ... ok
-test secret::tests::sends_what_was_typed_and_waits_for_what_is_required ... ok
-test state::tests::an_answer_goes_out_once ... ok
-test state::tests::a_new_card_version_keeps_the_draft_and_marks_it_stale ... ok
-test state::tests::unsent_review_comments_go_back_to_the_composer_when_the_card_goes_away ... ok
 test pasted::detect::tests::leaves_ordinary_text_alone ... ok
-test pasted::tests::a_pasted_key_stays_out_of_the_saved_draft ... ok
 test pasted::detect::tests::takes_keys_out_of_a_paste_and_leaves_the_rest ... ok
-test answer::tests::a_pasted_key_never_becomes_an_answer ... ok
+test pasted::tests::a_pasted_key_stays_out_of_the_saved_draft ... ok
+test secret::tests::sends_what_was_typed_and_waits_for_what_is_required ... ok
+test state::tests::a_new_card_version_keeps_the_draft_and_marks_it_stale ... ok
+test state::tests::a_review_answer_is_bound_to_its_card_version ... ok
+test state::tests::an_answer_goes_out_once ... ok
+test state::tests::unsent_review_comments_go_back_to_the_composer_when_the_card_goes_away ... ok
 
-test result: ok. 26 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.08s
+test result: ok. 27 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.16s
 
      Running tests\review.rs (C:/Users/USER/.dori/repos/t3code-rune/apps/desktop-rune/target\debug\build\t3-requests/55cb6391fb375483\out\review-55cb6391fb375483.exe)
 
-running 4 tests
-test the_review_card_shows_version_shots_and_none ... ok
+running 6 tests
+test a_new_multi_question_version_renders_counts_immediately ... ok
 test a_new_version_keeps_the_draft_and_warns_it_changed ... ok
-test picking_a_choice_shows_its_comment_and_none_takes_it_back ... ok
 test a_shot_opens_the_shared_viewer_that_steps_and_zooms ... ok
+test a_single_select_review_card_still_offers_none_of_these ... ok
+test picking_a_choice_shows_its_comment_and_none_takes_it_back ... ok
+test the_review_card_shows_version_shots_and_none ... ok
 
-test result: ok. 4 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.72s
+test result: ok. 6 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.32s
 
      Running unittests src\lib.rs (C:/Users/USER/.dori/repos/t3code-rune/apps/desktop-rune/target\debug\build\t3-store/6873c0017b5c93fe\out\t3_store-6873c0017b5c93fe.exe)
 
 running 20 tests
-test saved_secret::tests::finds_what_it_writes_and_nothing_like_it ... ok
-test tests::a_quiet_check_preserves_only_an_unseen_report ... ok
-test tests::a_change_shows_until_the_stream_catches_up_or_it_fails ... ok
 test detail::tests::a_gap_in_the_text_asks_for_a_new_snapshot ... ok
-test tests::a_rejected_command_offers_stop_until_it_succeeds_or_a_new_run_starts ... ok
+test detail::tests::a_queued_message_joins_the_timeline_when_its_run_starts ... ok
+test detail::tests::fixtures_cover_what_views_ask_for ... ok
+test detail::tests::older_pages_stay_when_the_newest_window_comes_again ... ok
 test detail::tests::text_streams_into_one_item_only ... ok
 test detail::tests::unknown_kinds_are_kept_whole ... ok
-test detail::tests::a_queued_message_joins_the_timeline_when_its_run_starts ... ok
-test tests::background_work_is_stoppable_even_when_the_turn_failed ... ok
+test saved_secret::tests::finds_what_it_writes_and_nothing_like_it ... ok
+test tests::a_change_shows_until_the_stream_catches_up_or_it_fails ... ok
+test tests::a_quiet_check_preserves_only_an_unseen_report ... ok
+test tests::a_rejected_command_offers_stop_until_it_succeeds_or_a_new_run_starts ... ok
 test tests::a_repository_found_late_survives_the_next_update ... ok
-test detail::tests::older_pages_stay_when_the_newest_window_comes_again ... ok
+test tests::background_work_is_stoppable_even_when_the_turn_failed ... ok
+test tests::commands_without_a_connection_fail_and_change_nothing ... ok
 test tests::compact_rows_are_filled_in ... ok
 test tests::message_modes_match_the_wire ... ok
 test tests::patches_change_only_what_they_name ... ok
+test tests::rows_say_what_their_threads_do ... ok
 test tests::unreadable_rows_do_not_take_the_snapshot_along ... ok
 test wire::tests::dates_round_trip ... ok
 test wire::tests::ids_are_version_4_uuids ... ok
-test tests::rows_say_what_their_threads_do ... ok
-test detail::tests::fixtures_cover_what_views_ask_for ... ok
-test tests::commands_without_a_connection_fail_and_change_nothing ... ok
 
-test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.10s
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.21s
 
      Running unittests src\lib.rs (C:/Users/USER/.dori/repos/t3code-rune/apps/desktop-rune/target\debug\build\t3-timeline-cards/7e9690b055a007f5\out\t3_timeline_cards-7e9690b055a007f5.exe)
 
-running 23 tests
-test media::tests::output_pictures_are_found_in_every_shape ... ok
-test feedback::tests::text_reaches_back_to_the_oldest_turn_that_has_any ... ok
-test app_card::tests::results_leave_the_pointer_out ... ok
+running 24 tests
 test answered::tests::a_review_answer_keeps_its_picks_notes_and_version ... ok
+test answered::tests::a_review_answer_shows_notes_only_on_picked_choices ... ok
 test answered::tests::answers_are_read_in_both_shapes_and_by_their_label ... ok
-test overview::tests::members_end_with_their_workflow ... ok
-test panel::stop::tests::only_a_strong_task_reference_targets_an_individual_native_agent ... ok
-test overview::tests::an_agent_asked_twice_is_listed_once_with_what_it_does_now ... ok
+test app_card::tests::results_leave_the_pointer_out ... ok
+test feedback::tests::text_reaches_back_to_the_oldest_turn_that_has_any ... ok
+test media::tests::output_pictures_are_found_in_every_shape ... ok
 test overview::tests::a_finished_agent_follows_its_thread_when_it_starts_again ... ok
-test overview::tests::an_approval_in_a_nested_agent_moves_its_whole_team_ahead_of_running_agents ... ok
+test overview::tests::agents_nest_by_thread_and_by_launcher_and_working_ones_come_first ... ok
 test overview::tests::agents_of_an_undone_turn_are_gone_with_their_threads ... ok
+test overview::tests::an_agent_asked_twice_is_listed_once_with_what_it_does_now ... ok
+test overview::tests::an_approval_in_a_nested_agent_moves_its_whole_team_ahead_of_running_agents ... ok
 test overview::tests::an_open_request_outlives_a_stopped_run_without_restarting_it ... ok
 test overview::tests::launching_in_a_circle_still_lists_everyone_once ... ok
-test overview::tests::agents_nest_by_thread_and_by_launcher_and_working_ones_come_first ... ok
-test text::tests::an_ended_agent_reports_its_result_first ... ok
+test overview::tests::members_end_with_their_workflow ... ok
+test panel::stop::tests::only_a_strong_task_reference_targets_an_individual_native_agent ... ok
 test plan_text::tests::a_preview_closes_the_code_it_cuts ... ok
-test setup::tests::a_setup_outlives_the_server_forgetting_it ... ok
+test plan_text::tests::file_names_are_safe_everywhere ... ok
 test plan_text::tests::the_body_leaves_out_what_the_card_says_already ... ok
 test plan_text::tests::the_title_is_the_first_heading_outside_code ... ok
-test text::tests::titles_lose_their_prefix_and_path ... ok
-test text::tests::markdown_reads_as_plain_text ... ok
+test setup::tests::a_setup_outlives_the_server_forgetting_it ... ok
 test text::tests::a_status_echo_is_not_a_detail ... ok
-test plan_text::tests::file_names_are_safe_everywhere ... ok
+test text::tests::an_ended_agent_reports_its_result_first ... ok
+test text::tests::markdown_reads_as_plain_text ... ok
+test text::tests::titles_lose_their_prefix_and_path ... ok
 
-test result: ok. 23 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
 
    Doc-tests t3_requests
 
@@ -225,10 +256,12 @@ test crates\store\src\lib.rs - (line 6) ... ignored
 
 test result: ok. 0 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
-all doctests ran in 1.08s; merged doctests compilation took 0.92s
+all doctests ran in 1.61s; merged doctests compilation took 1.22s
    Doc-tests t3_timeline_cards
 
 running 0 tests
 
 test result: ok. 0 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
+
+TEST_EXIT=0

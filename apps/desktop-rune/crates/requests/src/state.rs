@@ -466,7 +466,8 @@ mod tests {
         let item = review_item("v2");
         let mut answered = Answered::new(&item);
         let question = answered.questions()[0].clone();
-        answered.asking.note_mut(&question, &question.options[0]).text = "Keep this note".to_owned();
+        answered.asking.note_mut(&question, &question.options[0]).text =
+            "Keep this note".to_owned();
         answered.asking.draft_mut(&question).text = TextEdit::new("Keep this comment");
         let left = answered.left_over().expect("unsent text");
         assert!(left.contains("Keep this comment"), "left: {left}");

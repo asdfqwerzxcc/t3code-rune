@@ -11,28 +11,44 @@ is required. Nothing here touches Git approval or Git state.
   `recommended`, `reference`; `Question::is_review()`, `QuestionOption::pickable()`.
 - `requests/src/answer.rs`: review answers `{ version, picked, none, comment, notes }`; reference
   options cannot be picked; picks and the shared comment no longer clear each other on a review
-  card; per-choice notes; explicit "None of these"; `unsent_notes` keeps notes for cancellation.
+  card; per-choice notes are sent only for picked choices; unpicking or choosing "None of these"
+  clears that choice's notes; explicit "None of these"; `unsent_notes` keeps notes for cancellation.
 - `requests/src/state.rs`: `Answered::sync` follows the request item to a new version, keeps the
   draft and marks it stale; `Outbox::begin_bound` binds the once-only submission to the card
   version; unsent notes return to the composer when a card goes away without an answer.
 - `requests/src/send.rs`: submits with the card version bound; surfaces the server's own error
   (e.g. `stale review card: ...`) instead of a generic failure.
 - `requests/src/question.rs`: version chip, shot groups opening the shared `timeline-user` viewer
-  (zoom, pan, arrows, Escape), Recommended/Reference chips, disabled reference choice, per-choice
-  comment field on a picked choice, None of these, shared comment, stale-version banner.
+  (zoom, pan, arrows, Escape, descriptive `shot.alt` -> label/caption accessible name),
+  Recommended/Reference chips, disabled reference choice, per-choice comment field on a picked
+  choice, None of these on every review card (including single-select), shared comment, and a
+  stale-version banner; header/footer/counts render from the card on show (`pending.item`) so a
+  version that adds or removes questions updates immediately.
+- `timeline-user/src/viewer.rs`: `Media::alt` supplies the thumbnail's accessible label, falling
+  back to the shot label/caption when no alt text is given.
 - `helmr-t3shim/src/main.rs`: maps review version/shots/flags from the dialog into T3 questions;
-  validates the submitted version against the dialog; once-only guard per dialog; records the
-  accepted answer as `questionAnswer` + `reviewVersion` on the item (immutable history) and pushes
-  the updated item to clients; plain questions behave as before.
-- `helmr-host/src/main.rs`: keeps `PendingDialog.version`; `decide` rejects a stale `cardVersion`
-  without consuming the dialog, rejects a duplicate submission, and keeps the accepted review in
-  `review_history` (insert-only) without touching projects/threads or approvals.
+  strictly validates every versioned answer (explicit answer object, matching version, offered
+  non-reference picks only, valid none/comment/notes, no unknown ids, no notes for unpicked
+  choices); once-only guard per dialog; sends the raw review answer as `reviewAnswers` plus the
+  converted answer; records the accepted answer as `questionAnswer` + `reviewVersion` on the item
+  (immutable history) and pushes the updated item to clients; hydrates read-only items and
+  once-only markers from the host's `reviewHistory` on reconnect/restart; ignores a replayed
+  dialog for an already-submitted review; plain questions behave as before.
+- `helmr-host/src/main.rs`: keeps `PendingDialog.version`, `thread_id` and `questions`; `decide`
+  rejects a stale `cardVersion` without consuming the dialog, rejects a duplicate submission
+  (also after restart), and records the accepted review in `review_history` only when `!cancelled`
+  (insert-only) without touching projects/threads or approvals. `review_history` is persisted to
+  `state_dir/review-history.json`, reloaded on host start, and attached to thread details as
+  `reviewHistory` so a restarted shim can rebuild read-only history and refuse a resubmit.
 - `timeline-cards/src/answered.rs`: answered review cards render read-only (version, Read-only,
-  picks with check, Recommended/Reference, shot thumbnails that still open the viewer, per-choice
-  and shared comments).
-- Fixtures/scenes: `store::fixtures::review` (`fixtures.review`, `fixtures::review_version`),
-  `requests-scene` `SCENE=review` (synthetic PNG shots over loopback HTTP, `STALE=1`, `T3_MODE`),
-  `timeline-cards-scene` `SCENE=requests` item `request-review`.
+  picks with check, Recommended/Reference, shot thumbnails with `shot.alt` accessible names that
+  still open the viewer, per-choice comments only on picked choices and never beside None, and
+  shared comments).
+- Fixtures/scenes: `store::fixtures::review` (`fixtures.review`, `fixtures::review_version`,
+  `review_single_select`, `review_two_questions`), `requests-scene` `SCENE=review` (synthetic PNG
+  shots over loopback HTTP, `STALE=1`, `T3_MODE`), `timeline-cards-scene` `SCENE=requests` item
+  `request-review` and the stateful `SCENE=review-flow` (real `answer_questions` RPC submit ->
+  server answer -> close/reopen fresh subscription -> read-only card, then a refused resubmit).
 
 ## Tests (command and result)
 
@@ -47,26 +63,39 @@ Result (`test-run.log`, `TEST_EXIT=0`):
 
 | crate / target | result |
 | --- | --- |
-| `helmr-host` (bin) | 71 passed, 0 failed |
-| `helmr-t3shim` (bin) | 31 passed, 0 failed |
-| `t3-requests` (lib) | 26 passed, 0 failed |
-| `t3-requests` `tests/review.rs` (Rune `Runtime`) | 4 passed, 0 failed |
+| `helmr-host` (bin) | 73 passed, 0 failed |
+| `helmr-t3shim` (bin) | 32 passed, 0 failed |
+| `t3-requests` (lib) | 27 passed, 0 failed |
+| `t3-requests` `tests/review.rs` (Rune `Runtime`) | 6 passed, 0 failed |
 | `t3-store` (lib) | 20 passed, 0 failed |
-| `t3-timeline-cards` (lib) | 23 passed, 0 failed |
+| `t3-timeline-cards` (lib) | 24 passed, 0 failed |
 
 New tests by invariant:
 
 - Versioned card, shots, flags: `review_card_dialog_maps_version_shots_and_flags` (shim),
   `the_review_card_shows_version_shots_and_none` (Rune runtime).
+- Strict server validation (finding 1): `a_review_answer_is_checked_against_the_cards_version`
+  (shim) now refuses `{}`, other-only/unknown ids, an empty answer object, reference-only picks,
+  unoffered picks, malformed `picked`, `none` with picks, and notes for unpicked/None choices.
 - Viewer reuse (zoom / keyboard): `a_shot_opens_the_shared_viewer_that_steps_and_zooms`
   (opens from `media-design-A-a-desktop`, Right steps to `A mobile (2/2)`, click zooms to
   `Zoom out`, Escape closes).
+- Shot alt accessibility (finding 4): `the_review_card_shows_version_shots_and_none` asserts the
+  thumbnail accessible label is `shot.alt` (`Auto account desktop mock with one suggested
+  account`) and falls back to the shot label (`A mobile`) without alt.
 - Multi-select, none, per-choice and shared comments: `a_review_card_keeps_picks_and_its_shared_comment`,
   `a_review_answer_carries_version_none_and_per_choice_notes`, `a_reference_choice_is_read_only_on_a_review_card`,
   `picking_a_choice_shows_its_comment_and_none_takes_it_back`, `per_choice_comments_survive_a_card_that_goes_away`,
   `unsent_review_comments_go_back_to_the_composer_when_the_card_goes_away`.
-- Stale version: `a_new_card_version_keeps_the_draft_and_marks_it_stale` (requests state),
-  `a_new_version_keeps_the_draft_and_warns_it_changed` (Rune runtime),
+- Notes only for picked choices (finding 3): `notes_for_unpicked_choices_or_after_none_are_not_sent`
+  (requests answer, unpick/None/single-select switch) and
+  `a_review_answer_shows_notes_only_on_picked_choices` (timeline read model).
+- Single-select None control (finding 7): `a_single_select_review_card_still_offers_none_of_these`
+  (Rune runtime: radio choices still show `none-of-these`, clicking it clears picks).
+- Stale version / multi-question render (finding 5): `a_new_card_version_keeps_the_draft_and_marks_it_stale`
+  (requests state), `a_new_version_keeps_the_draft_and_warns_it_changed` (Rune runtime),
+  `a_new_multi_question_version_renders_counts_immediately` (Rune runtime: header immediately
+  shows `1/2` and the footer says `Next question` after the card gains a question),
   `a_review_answer_is_checked_against_the_cards_version` (shim),
   `a_review_card_is_version_bound_once_only_and_read_only_on_the_host` (host, stale decide refused,
   dialog stays pending, no history written).
@@ -74,10 +103,18 @@ New tests by invariant:
   (`Outbox::begin_bound`, second submit refused for the same request and for a new version),
   `a_submitted_review_is_recorded_once_and_survives_the_dialog_closing` (shim record once,
   `has_submitted_review`), host duplicate decide refused with `already submitted`.
+- Reconnect/reopen persistence (finding 2): `a_submitted_review_survives_a_host_restart_and_reopen`
+  (host: `review-history.json` written, reloaded in a new `Core`, returned as `reviewHistory` in
+  the thread detail, duplicate decide refused), `a_review_submit_through_the_shim_survives_reconnect_and_refuses_a_resubmit`
+  (shim: submit through the real `orchestration.dispatchCommand` request path against a loopback
+  host, second submit refused with `this review card was already submitted`, and a cold `ShimState`
+  hydrates the read-only item + once-only marker from host detail and refuses both a replayed
+  dialog and a resubmit), and the stateful UI capture `review-reopen-light/dark.png`.
 - Immutable history / reopen: `a_review_answer_keeps_its_picks_notes_and_version` (timeline read
-  model), shim keeps `questionAnswer` after `on_dialog_closed`, `review-history-light/dark.png`.
-- Cancellation: `a_cancelled_review_closes_read_only_without_an_answer` (shim closes without
-  `questionAnswer`, no submitted record).
+  model), shim keeps `questionAnswer` after `on_dialog_closed`.
+- Cancellation (finding 6): `a_cancelled_review_closes_read_only_without_an_answer` (shim closes
+  without `questionAnswer`, no submitted record) and `a_cancelled_review_decision_records_no_history`
+  (host: `cancelled: true` removes the dialog but writes no `review_history` and no file).
 - Separate from Git approval: host test asserts projects/threads/`pending_feedback` unchanged;
   the only dispatched command in captures is `runtime-request.respond` (see capture logs).
 - Missing asset: scene shot `c-missing` returns HTTP 404; card shows `Image unavailable`
@@ -108,6 +145,8 @@ T3_MODE=light SCENE=review "$EXE" --realtime --script review-missing.json --at 2
 T3_MODE=light SCENE=review "$EXE" --realtime --script review-submit.json --at 5.0 --snap review-submitted-light.png 2> capture-submit-light.log
 T3_MODE=light SCENE=requests "$TEXE" --realtime --script review-history.json --at 3.0 --snap review-history-light.png 2> capture-history-light.log
 T3_MODE=dark  SCENE=requests "$TEXE" --realtime --script review-history.json --at 3.0 --snap review-history-dark.png 2> capture-history-dark.log
+T3_MODE=light SCENE=review-flow "$TEXE" --realtime --script review-reopen.json --at 4.5 --snap review-reopen-light.png 2> capture-reopen-light.log
+T3_MODE=dark  SCENE=review-flow "$TEXE" --realtime --script review-reopen.json --at 4.5 --snap review-reopen-dark.png 2> capture-reopen-dark.log
 ```
 
 | capture | what it shows |
@@ -117,9 +156,14 @@ T3_MODE=dark  SCENE=requests "$TEXE" --realtime --script review-history.json --a
 | `review-viewer-light.png`, `review-viewer-dark.png` | shared viewer on `A desktop (1/2)` after `+` `+` (zoomed), Close, prev/next chrome |
 | `review-stale-light.png` | STALE=1: server moved to v3, first submit refused with `stale review card: this card is at version v3, but the answer was written for v2`, stale banner shown, B pick and note kept, error line visible |
 | `review-missing-light.png` | viewer opened on the 404 shot: `C updated (2/2)`, `This image could not be loaded.`, Retry |
-| `review-history-light.png`, `review-history-dark.png` | answered review in the timeline, read-only: v2 + Read-only chips, picked B with check, comments, shot thumbnails |
+| `review-history-light.png`, `review-history-dark.png` | answered review in the timeline, read-only: v2 + Read-only chips, picked B with check, comments, shot thumbnails (static fixture) |
+| `review-reopen-light.png`, `review-reopen-dark.png` | stateful `review-flow`: submit B + per-choice note through the real `answer_questions` RPC, reopen the thread on a fresh subscription, expand the read-only timeline card (v2 + Read-only, B checked, note + shared comment, thumbnails), then attempt a resubmit which the server refuses |
 
 Capture logs: `capture-*.log` (Rune frame stats + `SENT`/`REVIEW submit` lines).
+`capture-reopen-light.log` / `capture-reopen-dark.log` show the real sequence:
+`REVIEW ui submit` -> `REVIEW submit {...picked:["B"]...notes:{"B":...}}` -> `REVIEW ui submit ok=true`
+-> `REOPEN close/open thread=crew` -> a fresh subscription renders the read-only card ->
+`REVIEW ui resubmit` -> `REVIEW refused duplicate` -> `REVIEW ui resubmit ok=false`.
 `capture-stale-light.log` and `capture-submit-light.log` show the submitted payload:
 
 ```
@@ -159,13 +203,26 @@ showing the empty composer) and removed as uninformative; `capture-submit-light.
    keys and the thumbnail open.
 6. Formatting: `cargo +1.99.1-x86_64-pc-windows-msvc fmt --all -- --check` is clean after
    `cargo fmt --all`. Whole workspace: `cargo +stable-x86_64-pc-windows-gnu check --offline
-   --workspace` finished `CHECK_EXIT=0` (2m52s); only pre-existing manifest warnings in
-   `helmr-ui`, `t3-backend` and `t3-usage` (unused dependencies), none in the changed crates.
-   Clippy was not run: `cargo-clippy.exe` is not installed for the GNU host toolchain used to
-   build/tests here, and the MSVC toolchain has no linker/CRT on this host.
-7. `--locked` was not used for the test command because adding the workspace dependency
-   `t3-timeline-user` to `t3-requests` (and dev-dependency `t3-settings-appearance`) changed
-   `Cargo.lock`; the lock file was updated offline and contains no new external packages.
+   --workspace` finished `CHECK_EXIT=0`; only pre-existing manifest warnings in `helmr-ui`,
+   `t3-backend` and `t3-usage` (unused dependencies), none in the changed crates. Clippy was not
+   run: `cargo-clippy.exe` is not installed for the GNU host toolchain used to build/tests here,
+   and the MSVC toolchain has no linker/CRT on this host.
+7. Review rework (findings 1-7): first run after the fixes failed two new tests for test-only
+   mistakes, not production behaviour: the shim submit test called `handle_request` with the bare
+   `runtime-request.respond` tag instead of `orchestration.dispatchCommand` + payload `type`
+   (`unhandled call runtime-request.respond`, then `unhandled command type ""`), and the
+   timeline-cards note test passed the `{"notes": ...}` wrapper instead of the inner notes map
+   (`left: None`). Both test harness bugs were fixed; all suites pass. The first `review-flow`
+   capture also printed `REVIEW ui submit ok=false` because the stand-in matched the wrong RPC tag;
+   fixed to match `orchestration.dispatchCommand`/`runtime-request.respond`, then the capture ran
+   green. Shot thumbnails in `review-flow` first showed `Image unavailable` because the fixture
+   used relative URLs; switched to attachment ids like the existing timeline fixture, recaptured.
+8. Pre-fix failing evidence (`failing-first.log`): each new regression group was run against the
+   `5b3ce1a` production code before the fix (tests kept). Failures observed: shim `{}` answer
+   returned `Ok(Some("v2"))`; answer notes were sent for unpicked choices; single-select review
+   cards had no `none-of-these`; stale two-question header/footer lacked `1/2` and `Next question`;
+   thumbnail label was `Preview A desktop` instead of the alt text; cancelled host decide wrote a
+   `review_history` entry; host review history vanished after a restart.
 
 ## Unverified / limits
 
@@ -173,7 +230,10 @@ showing the empty composer) and removed as uninformative; `capture-submit-light.
   server and unit tests only). `omo_question_answers` translates the review answer to
   `{selected, text, notes, none}` and the host forwards it as before, but OmO accepting the extra
   `notes`/`none` fields is unverified.
-- Host `review_history` and shim `submitted_reviews` are in-process; they survive dialog close,
-  reconnect and reopening the thread within the session, but not a full host/shim restart.
+- Review history and once-only markers now persist across a host restart (`review-history.json`)
+  and are rehydrated into a restarted shim from thread detail `reviewHistory`; covered by host and
+  shim tests plus the stateful UI reopen capture. Other shim state (non-review items, pending
+  dialogs) is still rebuilt from the host as before; a restart with a still-pending review dialog
+  was not captured in the real UI.
 - Clippy and the packaged `t3code` desktop binary were not run; see item 6 above. The whole
   workspace passes `cargo check`.
