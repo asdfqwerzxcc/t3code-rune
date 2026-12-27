@@ -27,7 +27,7 @@ use crate::projects::Project;
 const GLAB_TIMEOUT: Duration = Duration::from_secs(25);
 /// Whole-operation budget for one forge read, kept below the shim's 25 s host-call timeout so the
 /// shim always receives a classified `timeout` rather than its own generic deadline error.
-const FORGE_DEADLINE: Duration = Duration::from_secs(18);
+pub(crate) const FORGE_DEADLINE: Duration = Duration::from_secs(18);
 const MAX_GLAB_STDOUT: usize = 8 * 1024 * 1024;
 const MAX_GLAB_STDERR: usize = 64 * 1024;
 const MAX_GLAB_PATCH: usize = 2 * 1024 * 1024;
@@ -47,14 +47,14 @@ pub struct GitLabRemote {
     pub project: String,
 }
 
-#[derive(Debug)]
-struct GlabFailure {
-    reason: String,
-    message: String,
+#[derive(Clone, Debug)]
+pub(crate) struct GlabFailure {
+    pub(crate) reason: String,
+    pub(crate) message: String,
 }
 
 impl GlabFailure {
-    fn new(reason: &str, message: &str) -> Self {
+    pub(crate) fn new(reason: &str, message: &str) -> Self {
         Self { reason: reason.into(), message: trim_message(message) }
     }
 
@@ -244,8 +244,46 @@ pub fn parse_auth_status_hosts(text: &str) -> Vec<String> {
     hosts
 }
 
-static AUTH_HOSTS_CACHE: Mutex<Option<(Instant, Vec<String>)>> = Mutex::new(None);
+#[derive(Clone, Debug)]
+struct AuthCache {
+    hosts: Vec<String>,
+    checked_at: Instant,
+    failure: Option<GlabFailure>,
+}
+
+/// Result of asking for authenticated hosts: hosts from the last successful probe (retained on
+/// failure) plus the latest probe failure, if the latest probe did not succeed.
+#[derive(Clone, Debug)]
+pub(crate) struct AuthLookup {
+    pub(crate) hosts: Vec<String>,
+    pub(crate) failure: Option<GlabFailure>,
+}
+
+static AUTH_HOSTS_CACHE: Mutex<Option<AuthCache>> = Mutex::new(None);
 static AUTH_REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+#[cfg(test)]
+pub(crate) static AUTH_TEST_LOCK: Mutex<()> = Mutex::new(());
+
+#[cfg(test)]
+pub(crate) fn seed_auth_cache_for_test(hosts: Vec<String>, failure: Option<GlabFailure>) {
+    *AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner) =
+        Some(AuthCache { hosts, checked_at: Instant::now(), failure });
+}
+
+#[cfg(test)]
+pub(crate) fn reset_auth_cache_for_test() {
+    *AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
+#[cfg(test)]
+fn wait_for_background_auth_refresh() {
+    for _ in 0..400 {
+        if !AUTH_REFRESH_IN_FLIGHT.load(Ordering::SeqCst) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
 /// Serializes probes so a stale background refresh can never overwrite a newer explicit one.
 static AUTH_PROBE_LOCK: Mutex<()> = Mutex::new(());
 type AuthRefreshHook = Box<dyn Fn() + Send + Sync>;
@@ -269,62 +307,113 @@ fn notify_auth_refresh() {
     }
 }
 
-fn auth_status_hosts(bin: &str) -> Vec<String> {
+fn auth_status_hosts(bin: &str, deadline: Option<Instant>) -> Result<Vec<String>, GlabFailure> {
     let cleared: Vec<(String, String)> =
         ["GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN", "CI_JOB_TOKEN"]
             .into_iter()
             .map(|name| (name.to_string(), String::new()))
             .collect();
     for args in [vec!["auth", "status", "--all"], vec!["auth", "status"]] {
-        let args: Vec<String> = args.into_iter().map(str::to_string).collect();
-        let Ok((_, stdout, stderr)) =
-            run_glab_command(bin, Path::new("."), &args, &cleared, None, true, AUTH_STATUS_TIMEOUT)
-        else {
-            return Vec::new();
+        let timeout = match deadline {
+            Some(deadline) => {
+                let now = Instant::now();
+                if now >= deadline {
+                    return Err(GlabFailure::new(
+                        "timeout",
+                        "The GitLab auth probe exceeded its time budget.",
+                    ));
+                }
+                (deadline - now).min(AUTH_STATUS_TIMEOUT)
+            }
+            None => AUTH_STATUS_TIMEOUT,
         };
+        let args: Vec<String> = args.into_iter().map(str::to_string).collect();
+        let (_, stdout, stderr) =
+            run_glab_command(bin, Path::new("."), &args, &cleared, None, true, timeout)?;
         let hosts = parse_auth_status_hosts(&format!("{stdout}\n{stderr}"));
         if !hosts.is_empty() {
-            return hosts;
+            return Ok(hosts);
         }
     }
-    Vec::new()
+    Ok(Vec::new())
+}
+
+fn cache_fresh(cache: &AuthCache) -> bool {
+    cache.checked_at.elapsed() < AUTH_CACHE_TTL
+}
+
+fn lookup_from_cache(cache: &AuthCache) -> AuthLookup {
+    AuthLookup { hosts: cache.hosts.clone(), failure: cache.failure.clone() }
+}
+
+/// Merges a probe result into the cache. A failed probe retains the last successful host list so
+/// a temporary timeout/offline/auth error never forgets a previously recognised self-managed host.
+fn merge_auth_probe(
+    previous: Option<&AuthCache>,
+    result: Result<Vec<String>, GlabFailure>,
+) -> (AuthCache, AuthLookup, bool) {
+    let previous_hosts = previous.map(|cache| cache.hosts.clone()).unwrap_or_default();
+    let cache = match result {
+        Ok(hosts) => AuthCache { hosts: hosts.clone(), checked_at: Instant::now(), failure: None },
+        Err(failure) => AuthCache {
+            hosts: previous_hosts.clone(),
+            checked_at: Instant::now(),
+            failure: Some(failure),
+        },
+    };
+    let changed = cache.hosts != previous_hosts;
+    let lookup = lookup_from_cache(&cache);
+    (cache, lookup, changed)
 }
 
 /// Authenticated GitLab hosts according to `glab auth status`, cached briefly. Only explicit
 /// forge requests (off the host connection loop and outside the core lock) may block on this.
-pub(crate) fn authenticated_hosts() -> Vec<String> {
-    authenticated_hosts_with(&|| auth_status_hosts(&glab_bin()))
+pub(crate) fn authenticated_hosts_until(deadline: Option<Instant>) -> AuthLookup {
+    authenticated_hosts_with(&|| auth_status_hosts(&glab_bin(), deadline))
 }
 
 /// Runs a probe without holding the cache lock, so hot-path readers never wait on it.
-pub(crate) fn authenticated_hosts_with(probe: &dyn Fn() -> Vec<String>) -> Vec<String> {
-    {
+pub(crate) fn authenticated_hosts_with(
+    probe: &dyn Fn() -> Result<Vec<String>, GlabFailure>,
+) -> AuthLookup {
+    authenticated_hosts_impl(probe, true)
+}
+
+fn authenticated_hosts_impl(
+    probe: &dyn Fn() -> Result<Vec<String>, GlabFailure>,
+    use_cache: bool,
+) -> AuthLookup {
+    if use_cache {
         let guard = AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((at, hosts)) = guard.as_ref()
-            && at.elapsed() < AUTH_CACHE_TTL
+        if let Some(cache) = guard.as_ref()
+            && cache_fresh(cache)
         {
-            return hosts.clone();
+            return lookup_from_cache(cache);
         }
     }
     let _probe = AUTH_PROBE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
-    let previous = {
+    if use_cache {
         let guard = AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-        if let Some((at, hosts)) = guard.as_ref()
-            && at.elapsed() < AUTH_CACHE_TTL
+        if let Some(cache) = guard.as_ref()
+            && cache_fresh(cache)
         {
-            return hosts.clone();
+            return lookup_from_cache(cache);
         }
-        guard.as_ref().map(|(_, hosts)| hosts.clone())
-    };
+    }
     AUTH_REFRESH_IN_FLIGHT.store(true, Ordering::SeqCst);
-    let hosts = probe();
-    *AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner) =
-        Some((Instant::now(), hosts.clone()));
+    let result = probe();
+    let changed = {
+        let mut guard = AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        let (cache, _, changed) = merge_auth_probe(guard.as_ref(), result);
+        *guard = Some(cache);
+        changed
+    };
     AUTH_REFRESH_IN_FLIGHT.store(false, Ordering::SeqCst);
-    if previous.as_deref() != Some(hosts.as_slice()) {
+    if changed {
         notify_auth_refresh();
     }
-    hosts
+    let guard = AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    guard.as_ref().map(lookup_from_cache).unwrap_or(AuthLookup { hosts: Vec::new(), failure: None })
 }
 
 /// Non-blocking variant for hot paths (project summaries, local Git status): returns the cached
@@ -333,7 +422,7 @@ pub(crate) fn cached_authenticated_hosts() -> Vec<String> {
     let (hosts, fresh) = {
         let guard = AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
         match guard.as_ref() {
-            Some((at, hosts)) => (hosts.clone(), at.elapsed() < AUTH_CACHE_TTL),
+            Some(cache) => (cache.hosts.clone(), cache_fresh(cache)),
             None => (Vec::new(), false),
         }
     };
@@ -342,21 +431,21 @@ pub(crate) fn cached_authenticated_hosts() -> Vec<String> {
             let _probe = AUTH_PROBE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
             let still_fresh = {
                 let guard = AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-                guard.as_ref().is_some_and(|(at, _)| at.elapsed() < AUTH_CACHE_TTL)
+                guard.as_ref().is_some_and(cache_fresh)
             };
             if still_fresh {
                 AUTH_REFRESH_IN_FLIGHT.store(false, Ordering::SeqCst);
                 return;
             }
-            let hosts = auth_status_hosts(&glab_bin());
-            let previous = {
+            let result = auth_status_hosts(&glab_bin(), None);
+            let changed = {
                 let mut guard = AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-                let previous = guard.as_ref().map(|(_, known)| known.clone());
-                *guard = Some((Instant::now(), hosts.clone()));
-                previous
+                let (cache, _, changed) = merge_auth_probe(guard.as_ref(), result);
+                *guard = Some(cache);
+                changed
             };
             AUTH_REFRESH_IN_FLIGHT.store(false, Ordering::SeqCst);
-            if previous.as_deref() != Some(hosts.as_slice()) {
+            if changed {
                 notify_auth_refresh();
             }
         });
@@ -404,8 +493,13 @@ pub fn git_remotes(root: &Path) -> Result<Vec<(String, String)>, String> {
 /// The project's GitLab remote with the remote name it was found under. A labelled remote is
 /// used directly; `glab auth status` is consulted only when an unlabelled candidate could win
 /// (an unlabelled `origin`, or no labelled remote at all), so ordinary checkouts never spawn it.
-pub fn gitlab_remote_named_for(root: &Path) -> Result<Option<(String, GitLabRemote)>, String> {
-    let remotes = git_remotes(root)?;
+/// Probe failures keep the last known hosts and return the classified failure if no labelled
+/// remote can answer.
+fn gitlab_remote_named_resolved(
+    root: &Path,
+    deadline: Option<Instant>,
+) -> Result<Option<(String, GitLabRemote)>, GlabFailure> {
+    let remotes = git_remotes(root).map_err(|message| GlabFailure::new("git-error", &message))?;
     if remotes.is_empty() {
         return Ok(None);
     }
@@ -424,10 +518,10 @@ pub fn gitlab_remote_named_for(root: &Path) -> Result<Option<(String, GitLabRemo
     if let Some((name, Some(remote), _)) = origin {
         return Ok(Some((name.clone(), remote.clone())));
     }
-    let mut authenticated: Option<Vec<String>> = None;
+    let mut authenticated: Option<AuthLookup> = None;
     if let Some((name, None, Some(candidate))) = origin {
-        let known = authenticated.get_or_insert_with(authenticated_hosts);
-        if let Some(remote) = refine_unknown_remote(candidate, known) {
+        let lookup = authenticated.get_or_insert_with(|| authenticated_hosts_until(deadline));
+        if let Some(remote) = refine_unknown_remote(candidate, &lookup.hosts) {
             return Ok(Some((name.clone(), remote)));
         }
     }
@@ -439,16 +533,23 @@ pub fn gitlab_remote_named_for(root: &Path) -> Result<Option<(String, GitLabRemo
         return Ok(Some((name, remote)));
     }
     if entries.iter().any(|(_, _, candidate)| candidate.is_some()) {
-        let known = authenticated.get_or_insert_with(authenticated_hosts);
+        let lookup = authenticated.get_or_insert_with(|| authenticated_hosts_until(deadline));
         for (name, _, candidate) in &entries {
             if let Some(candidate) = candidate
-                && let Some(remote) = refine_unknown_remote(candidate, known)
+                && let Some(remote) = refine_unknown_remote(candidate, &lookup.hosts)
             {
                 return Ok(Some((name.clone(), remote)));
             }
         }
+        if let Some(failure) = &lookup.failure {
+            return Err(failure.clone());
+        }
     }
     Ok(None)
+}
+
+pub fn gitlab_remote_named_for(root: &Path) -> Result<Option<(String, GitLabRemote)>, String> {
+    gitlab_remote_named_resolved(root, None).map_err(|failure| failure.message)
 }
 
 /// The project's GitLab remote (labelled, or refined by `glab auth status`), preferring `origin`.
@@ -957,7 +1058,7 @@ fn resolve_projects(projects: &[Project], request: &Value) -> (Vec<ResolvedProje
     let mut errors = Vec::new();
     for project in forge::selected_projects(projects, request) {
         let root = project.root_path();
-        let (remote_name, remote) = match gitlab_remote_named_for(&root) {
+        let (remote_name, remote) = match gitlab_remote_named_resolved(&root, None) {
             Ok(Some((name, remote))) => (name, remote),
             Ok(None) => {
                 errors.push(json!({
@@ -970,14 +1071,14 @@ fn resolve_projects(projects: &[Project], request: &Value) -> (Vec<ResolvedProje
                 }));
                 continue;
             }
-            Err(error) => {
+            Err(failure) => {
                 errors.push(json!({
                     "projectId": project.id,
                     "projectTitle": project.title,
                     "provider": "gitlab",
                     "host": "",
-                    "reason": "git-error",
-                    "message": error,
+                    "reason": failure.reason,
+                    "message": failure.message,
                 }));
                 continue;
             }
@@ -1044,7 +1145,7 @@ fn find_target(projects: &[Project], request: &Value) -> Result<(ResolvedProject
     let mut last_error: Option<Value> = None;
     for project in pool {
         let root = project.root_path();
-        match gitlab_remote_named_for(&root) {
+        match gitlab_remote_named_resolved(&root, None) {
             Ok(Some((remote_name, remote))) => {
                 return Ok((ResolvedProject { project, remote, remote_name, root }, number));
             }
@@ -1054,8 +1155,8 @@ fn find_target(projects: &[Project], request: &Value) -> Result<(ResolvedProject
                     "No GitLab remote is configured for this project.",
                 ));
             }
-            Err(error) => {
-                last_error = Some(target_failure("git-error", &error));
+            Err(failure) => {
+                last_error = Some(target_failure(&failure.reason, &failure.message));
             }
         }
     }
@@ -1238,6 +1339,7 @@ fn pr_checks_state(item: &Value) -> Option<&'static str> {
         return None;
     }
     let mut pending = false;
+    let mut passed = false;
     for check in checks {
         let status = check
             .get("state")
@@ -1246,14 +1348,21 @@ fn pr_checks_state(item: &Value) -> Option<&'static str> {
             .unwrap_or("")
             .to_ascii_uppercase();
         match status.as_str() {
-            "SUCCESS" | "NEUTRAL" | "SKIPPED" => {}
+            "SUCCESS" | "COMPLETED" => passed = true,
+            "NEUTRAL" | "SKIPPED" => {}
             "FAILURE" | "ERROR" | "TIMED_OUT" | "CANCELLED" | "ACTION_REQUIRED" => {
                 return Some("failing");
             }
             _ => pending = true,
         }
     }
-    Some(if pending { "pending" } else { "passing" })
+    if pending {
+        Some("pending")
+    } else if passed {
+        Some("passing")
+    } else {
+        None
+    }
 }
 
 fn pr_matches_filters(item: &Value, filters: &Value) -> bool {
@@ -1412,7 +1521,7 @@ fn list_state_from_node(node: &Value, enterprise: Option<bool>) -> ListState {
         if approved.is_none() || (approved == Some(false) && approvals == 0 && enterprise.is_none())
         {
             None
-        } else if approved == Some(false) && (enterprise == Some(true) || approvals > 0) {
+        } else if approved == Some(false) && (enterprise.is_some() || approvals > 0) {
             Some("REVIEW_REQUIRED")
         } else if approvals > 0 {
             Some("APPROVED")
@@ -2017,35 +2126,6 @@ fn merge_request_approvals(
     Ok((decision, approvers))
 }
 
-fn change_stats(changes: &Value) -> (u64, u64) {
-    let mut additions = 0u64;
-    let mut deletions = 0u64;
-    let Some(list) = changes.get("changes").and_then(Value::as_array) else {
-        return (0, 0);
-    };
-    for change in list {
-        let Some(diff) = change.get("diff").and_then(Value::as_str) else { continue };
-        let mut in_hunk = false;
-        for line in diff.lines() {
-            if line.starts_with("@@") {
-                in_hunk = true;
-                continue;
-            }
-            // File headers only appear before the first hunk; inside a hunk a line starting
-            // with `++`/`--` is content and counts.
-            if !in_hunk {
-                continue;
-            }
-            if line.starts_with('+') {
-                additions += 1;
-            } else if line.starts_with('-') {
-                deletions += 1;
-            }
-        }
-    }
-    (additions, deletions)
-}
-
 fn fetch_discussions(
     ctx: &ForgeCtx,
     root: &Path,
@@ -2122,19 +2202,51 @@ fn fetch_commits(
     Ok((commits, truncated))
 }
 
-fn fetch_changes(
+const MERGE_REQUEST_STATS_GRAPHQL_QUERY: &str = r#"query($fullPath: ID!, $iids: [String!]) {
+  project(fullPath: $fullPath) {
+    mergeRequests(iids: $iids, first: 1) {
+      nodes { iid diffStatsSummary { additions deletions } }
+    }
+  }
+}"#;
+
+/// Best-effort line counts through GraphQL's diff summary, never the full raw `/changes` payload.
+fn fetch_merge_request_stats(
     ctx: &ForgeCtx,
     root: &Path,
     host: &str,
-    encoded: &str,
+    project: &str,
     number: u64,
-) -> Result<Value, GlabFailure> {
-    let path = format!("projects/{encoded}/merge_requests/{number}/changes?access_raw_diffs=true");
-    let raw = ctx.get(root, host, &path)?;
-    match parse_json(&raw, "changes") {
-        Ok(value) if value.is_object() => Ok(value),
-        _ => Err(GlabFailure::new("operation-failed", "glab changes returned invalid JSON.")),
+) -> Result<(u64, u64), GlabFailure> {
+    let variables = json!({
+        "fullPath": project,
+        "iids": [number.to_string()],
+    });
+    let body =
+        json!({ "query": MERGE_REQUEST_STATS_GRAPHQL_QUERY, "variables": variables }).to_string();
+    let request = GlabRequest {
+        path: "graphql",
+        method: Some("POST"),
+        stdin: Some(body.as_str()),
+        include_headers: false,
+        remaining: None,
+    };
+    let raw = ctx.call(root, host, &request)?;
+    let value = parse_json(&raw, "merge request stats")?;
+    if value.get("errors").and_then(Value::as_array).is_some_and(|errors| !errors.is_empty()) {
+        return Err(GlabFailure::new(
+            "operation-failed",
+            "GitLab could not answer the merge request stats query.",
+        ));
     }
+    let node =
+        value.pointer("/data/project/mergeRequests/nodes").and_then(Value::as_array).and_then(
+            |nodes| nodes.iter().find(|node| node.get("iid").and_then(graphql_iid) == Some(number)),
+        );
+    let stats = node.and_then(|node| node.get("diffStatsSummary")).filter(|s| s.is_object());
+    let count =
+        |key: &str| stats.and_then(|stats| stats.get(key)).and_then(Value::as_u64).unwrap_or(0);
+    Ok((count("additions"), count("deletions")))
 }
 
 fn handle_pr_view(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Value {
@@ -2168,14 +2280,16 @@ fn handle_pr_view(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Valu
         .unwrap_or("")
         .to_string();
     // Independent endpoint reads share the operation deadline and run together.
-    let (discussions_res, approvals_res, commits_res, changes_res) = std::thread::scope(|scope| {
+    let (discussions_res, approvals_res, commits_res, stats_res) = std::thread::scope(|scope| {
         let discussions =
             scope.spawn(|| fetch_discussions(ctx, &target.root, &host, &encoded, number));
         let approvals =
             scope.spawn(|| merge_request_approvals(ctx, &target.root, &host, &encoded, number));
         let commits = scope.spawn(|| fetch_commits(ctx, &target.root, &host, &encoded, number));
-        let changes = scope.spawn(|| fetch_changes(ctx, &target.root, &host, &encoded, number));
-        (discussions.join(), approvals.join(), commits.join(), changes.join())
+        let stats = scope.spawn(|| {
+            fetch_merge_request_stats(ctx, &target.root, &host, &target.remote.project, number)
+        });
+        (discussions.join(), approvals.join(), commits.join(), stats.join())
     });
     let join_failure =
         || GlabFailure::new("operation-failed", "A GitLab read stopped unexpectedly.");
@@ -2199,12 +2313,16 @@ fn handle_pr_view(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Valu
         Ok(Err(error)) => return failure_response(error),
         Err(_) => return failure_response(join_failure()),
     };
-    let changes = match changes_res {
-        Ok(Ok(changes)) => changes,
-        Ok(Err(error)) => return failure_response(error),
-        Err(_) => return failure_response(join_failure()),
+    // Line stats are optional: a failed or unavailable GraphQL summary leaves zero counts rather
+    // than blocking the merge request detail (the paginated /diffs reads serve the diff itself).
+    let (additions, deletions) = match stats_res {
+        Ok(Ok(stats)) => stats,
+        Ok(Err(error)) => {
+            eprintln!("helmr-host: gitlab merge request stats unavailable: {}", error.message);
+            (0, 0)
+        }
+        Err(_) => (0, 0),
     };
-    let (additions, deletions) = change_stats(&changes);
     let changed_files: u64 = mr
         .get("changes_count")
         .and_then(|value| {
@@ -3012,10 +3130,12 @@ fn handle_issue_detail(projects: &[Project], request: &Value, ctx: &ForgeCtx) ->
     payload
 }
 
+#[cfg(test)]
 fn handle_with<'a>(projects: &[Project], request: &Value, run: &'a Runner<'a>) -> Value {
     handle_with_deadline(projects, request, run, FORGE_DEADLINE)
 }
 
+#[cfg(test)]
 fn handle_with_deadline<'a>(
     projects: &[Project],
     request: &Value,
@@ -3023,16 +3143,43 @@ fn handle_with_deadline<'a>(
     timeout: Duration,
 ) -> Value {
     let ctx = ForgeCtx::new(run, timeout);
+    dispatch_gitlab(projects, request, &ctx)
+}
+
+/// Dispatches a GitLab read under one absolute operation deadline; provider resolution time is
+/// already spent out of it, so probe time and forge time together stay under the shim timeout.
+pub(crate) fn handle_until(projects: &[Project], request: &Value, deadline: Instant) -> Value {
+    handle_until_with(projects, request, &run_glab, deadline)
+}
+
+fn handle_until_with<'a>(
+    projects: &[Project],
+    request: &Value,
+    run: &'a Runner<'a>,
+    deadline: Instant,
+) -> Value {
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return failure_response(GlabFailure::new(
+            "timeout",
+            "The GitLab read exceeded its time budget.",
+        ));
+    }
+    let ctx = ForgeCtx::new(run, remaining);
+    dispatch_gitlab(projects, request, &ctx)
+}
+
+fn dispatch_gitlab(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Value {
     match request.get("type").and_then(Value::as_str).unwrap_or("") {
-        "gitlab_pr_list" | "github_pr_list" => handle_pr_list(projects, request, &ctx),
-        "gitlab_pr_view" | "github_pr_view" => handle_pr_view(projects, request, &ctx),
-        "gitlab_pr_diff" | "github_pr_diff" => handle_pr_diff(projects, request, &ctx),
+        "gitlab_pr_list" | "github_pr_list" => handle_pr_list(projects, request, ctx),
+        "gitlab_pr_view" | "github_pr_view" => handle_pr_view(projects, request, ctx),
+        "gitlab_pr_diff" | "github_pr_diff" => handle_pr_diff(projects, request, ctx),
         "gitlab_pr_file_contents" | "github_pr_file_contents" => {
-            handle_pr_file_contents(projects, request, &ctx)
+            handle_pr_file_contents(projects, request, ctx)
         }
-        "gitlab_issue_list" | "github_issue_list" => handle_issue_list(projects, request, &ctx),
+        "gitlab_issue_list" | "github_issue_list" => handle_issue_list(projects, request, ctx),
         "gitlab_issue_detail" | "github_issue_detail" => {
-            handle_issue_detail(projects, request, &ctx)
+            handle_issue_detail(projects, request, ctx)
         }
         other => json!({
             "ok": false,
@@ -3040,11 +3187,6 @@ fn handle_with_deadline<'a>(
             "message": format!("Unknown GitLab request: {other}"),
         }),
     }
-}
-
-/// The host entry point for the read-only GitLab RPCs.
-pub fn handle(projects: &[Project], request: &Value) -> Value {
-    handle_with(projects, request, &run_glab)
 }
 
 #[cfg(test)]
@@ -3287,6 +3429,7 @@ mod tests {
         let approvals = r#"{"approved": true, "approved_by": [{"user": {"username": "carol", "name": "Carol"}}]}"#;
         let commits =
             r#"[{"id": "abc123", "title": "Fix it", "created_at": "2026-01-01T01:00:00Z"}]"#;
+        let stats = r#"{"data": {"project": {"mergeRequests": {"nodes": [{"iid": "3", "diffStatsSummary": {"additions": 3, "deletions": 1}}]}}}}"#;
         let changes = r#"{"changes": [{"old_path": "src/lib.rs", "new_path": "src/lib.rs", "new_file": false, "deleted_file": false, "renamed_file": false, "too_large": false, "diff": "@@ -1,2 +1,3 @@\n a\n-b\n+c\n+d\n"}, {"old_path": "b.txt", "new_path": "b.txt", "new_file": true, "deleted_file": false, "renamed_file": false, "too_large": false, "diff": "@@ -0,0 +1 @@\n+new\n"}]}"#;
         let run =
             move |_root: &Path, _host: &str, req: &GlabRequest| -> Result<String, GlabFailure> {
@@ -3299,6 +3442,8 @@ mod tests {
                     approvals
                 } else if path.contains("/merge_requests/3/commits") {
                     commits
+                } else if path == "graphql" {
+                    stats
                 } else if path.contains("/merge_requests/3/changes") {
                     changes
                 } else {
@@ -3488,8 +3633,11 @@ mod tests {
                 ("approvals", r#"{"approved": false, "approved_by": []}"#)
             } else if path.contains("/commits") {
                 ("commits", "[]")
-            } else if path.contains("/changes") {
-                ("changes", r#"{"changes": []}"#)
+            } else if path == "graphql" {
+                (
+                    "stats",
+                    r#"{"data": {"project": {"mergeRequests": {"nodes": [{"iid": "3", "diffStatsSummary": {"additions": 2, "deletions": 1}}]}}}}"#,
+                )
             } else {
                 return Err(GlabFailure::new("not-found", "fixture has no answer"));
             };
@@ -3517,7 +3665,7 @@ mod tests {
                 run,
             )
         };
-        for key in ["discussions", "approvals", "commits", "changes"] {
+        for key in ["discussions", "approvals", "commits"] {
             let denied = view_runner(Some((key, 1)));
             let reply = view(&denied);
             assert_eq!(reply["ok"], false, "{key} denied must not look empty: {reply}");
@@ -3654,8 +3802,19 @@ mod tests {
         let dir = scratch("unlabelled");
         git(&dir, &["init"]);
         git(&dir, &["remote", "add", "origin", "https://git.acme.invalid/acme/tool.git"]);
-        // No glab login exists for this unlabelled host, so it stays unclaimed.
+        // A successful probe with zero hosts leaves the unlabelled host unclaimed.
+        let _auth_guard = AUTH_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        wait_for_background_auth_refresh();
+        seed_auth_cache_for_test(Vec::new(), None);
         assert!(gitlab_remote_for(&dir).unwrap().is_none());
+        // A failed probe keeps the classified failure instead of pretending zero hosts.
+        seed_auth_cache_for_test(
+            Vec::new(),
+            Some(GlabFailure::new("cli-missing", "The GitLab CLI (glab) is not installed.")),
+        );
+        let error = gitlab_remote_for(&dir).unwrap_err();
+        assert!(error.contains("not installed"), "{error}");
+        reset_auth_cache_for_test();
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4423,6 +4582,16 @@ mod tests {
             "head_pipeline": {"id": 5, "status": "manual", "web_url": "p"}
         }));
         assert_eq!(item["statusCheckRollup"][0]["state"], "NEUTRAL");
+        assert_eq!(pr_checks_state(&item), None, "manual is not a passing checks state");
+        let skipped = normalize_pr_item(&json!({
+            "iid": 2,
+            "title": "Skipped",
+            "web_url": "u",
+            "state": "opened",
+            "head_pipeline": {"id": 6, "status": "skipped", "web_url": "p"}
+        }));
+        assert_eq!(skipped["statusCheckRollup"][0]["state"], "SKIPPED");
+        assert_eq!(pr_checks_state(&skipped), None, "skipped is not a passing checks state");
     }
 
     #[test]
@@ -4641,6 +4810,7 @@ mod tests {
 
     #[test]
     fn hot_cached_auth_never_blocks_on_a_cli_probe() {
+        let _auth_guard = AUTH_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         let started = Instant::now();
         let _ = cached_authenticated_hosts();
         assert!(
@@ -4805,6 +4975,7 @@ mod tests {
 
     #[test]
     fn hot_path_never_waits_for_an_in_flight_auth_probe() {
+        let _auth_guard = AUTH_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         // Holding the probe lock simulates a probe in flight without racing other tests.
         let probe_guard = AUTH_PROBE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         *AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = None;
@@ -4816,14 +4987,6 @@ mod tests {
         assert!(cached.is_empty());
         AUTH_REFRESH_IN_FLIGHT.store(false, Ordering::SeqCst);
         drop(probe_guard);
-    }
-
-    #[test]
-    fn change_stats_counts_hunk_lines_that_start_with_plus_plus_or_minus_minus() {
-        let changes = json!({"changes": [{"diff": "--- a/x.rs\n+++ b/x.rs\n@@ -1,5 +1,5 @@\n context\n--- removed content\n+++ added content\n-other\n+plus\n"}]});
-        assert_eq!(change_stats(&changes), (2, 2));
-        let plain = json!({"changes": [{"diff": "@@ -1,2 +1,3 @@\n a\n-b\n+c\n+d\n"}]});
-        assert_eq!(change_stats(&plain), (2, 1));
     }
 
     #[test]
@@ -4858,6 +5021,8 @@ mod tests {
 
     #[test]
     fn cold_start_unlabelled_identity_recovers_when_auth_refresh_fires_the_hook() {
+        let _auth_guard = AUTH_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        wait_for_background_auth_refresh();
         *AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = None;
         let dir = scratch("cold-identity");
         git(&dir, &["init"]);
@@ -4884,8 +5049,9 @@ mod tests {
                 crate::forge::repository_identity_for(&hook_dir).unwrap_or(Value::Null);
         });
 
-        let hosts = authenticated_hosts_with(&|| vec!["git.cold.test".to_string()]);
-        assert_eq!(hosts, vec!["git.cold.test".to_string()]);
+        let lookup = authenticated_hosts_with(&|| Ok(vec!["git.cold.test".to_string()]));
+        assert_eq!(lookup.hosts, vec!["git.cold.test".to_string()]);
+        assert!(lookup.failure.is_none());
         assert!(fired.load(Ordering::SeqCst) >= 1, "refresh hook must push refreshed summaries");
         assert_eq!(pushed.lock().unwrap()["provider"], "gitlab");
         assert_eq!(pushed.lock().unwrap()["canonicalKey"], "git.cold.test/acme/tool");
@@ -5050,6 +5216,166 @@ mod tests {
         assert!(path.contains("search=needle"), "host performs server-side search: {path}");
         assert_eq!(reply["results"][0]["items"][0]["number"], 9);
         assert_eq!(reply["results"][0]["provider"], "gitlab");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn failed_probe_preserves_cached_host_identity_and_classifies_failure() {
+        let _auth_guard = AUTH_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        wait_for_background_auth_refresh();
+        *AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let seeded = authenticated_hosts_impl(&|| Ok(vec!["code.acme.dev".to_string()]), false);
+        assert_eq!(seeded.hosts, vec!["code.acme.dev".to_string()]);
+
+        let timed_out = authenticated_hosts_impl(
+            &|| Err(GlabFailure::new("timeout", "The GitLab CLI command timed out.")),
+            false,
+        );
+        assert_eq!(timed_out.hosts, vec!["code.acme.dev".to_string()], "timeout retains hosts");
+        assert_eq!(
+            timed_out.failure.as_ref().map(|failure| failure.reason.as_str()),
+            Some("timeout")
+        );
+        assert_eq!(cached_authenticated_hosts(), vec!["code.acme.dev".to_string()]);
+
+        let missing = authenticated_hosts_impl(
+            &|| auth_status_hosts("helmr-glab-definitely-missing", None),
+            false,
+        );
+        assert_eq!(missing.hosts, vec!["code.acme.dev".to_string()], "missing glab retains hosts");
+        assert_eq!(
+            missing.failure.as_ref().map(|failure| failure.reason.as_str()),
+            Some("cli-missing")
+        );
+
+        let (dir, _) = gitlab_repo("probe-preserve", "https://code.acme.dev/acme/tool.git");
+        let identity =
+            crate::forge::repository_identity_for(&dir).expect("cached identity survives");
+        assert_eq!(identity["provider"], "gitlab");
+        assert_eq!(identity["canonicalKey"], "code.acme.dev/acme/tool");
+        *AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mr_detail_does_not_fetch_changes_and_tolerates_stats_failure() {
+        let (dir, project) =
+            gitlab_repo("stats-optional", "https://gitlab.example.com/acme/api.git");
+        let fixture = |stats: Option<&'static str>| {
+            move |_root: &Path, _host: &str, req: &GlabRequest| -> Result<String, GlabFailure> {
+                let path = req.path;
+                if path.contains("/changes") {
+                    return Err(GlabFailure::new(
+                        "output-too-large",
+                        "The GitLab CLI answer exceeded the 8 MiB limit.",
+                    ));
+                }
+                if path.ends_with("/merge_requests/3") {
+                    return Ok(
+                        r#"{"iid": 3, "title": "Big", "web_url": "u", "sha": "abc"}"#.to_string()
+                    );
+                }
+                if path.contains("/discussions") || path.contains("/commits") {
+                    return Ok("[]".to_string());
+                }
+                if path.contains("/approvals") {
+                    return Ok(r#"{"approved": false, "approved_by": []}"#.to_string());
+                }
+                if path == "graphql" {
+                    return match stats {
+                        Some(body) => Ok(body.to_string()),
+                        None => Err(GlabFailure::new("output-too-large", "stats answer too large")),
+                    };
+                }
+                Err(GlabFailure::new("not-found", "no fixture"))
+            }
+        };
+        let with_stats = fixture(Some(
+            r#"{"data": {"project": {"mergeRequests": {"nodes": [{"iid": "3", "diffStatsSummary": {"additions": 12, "deletions": 4}}]}}}}"#,
+        ));
+        let reply = handle_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_pr_view", "projectId": "p1", "number": 3}),
+            &with_stats,
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["data"]["additions"], 12);
+        assert_eq!(reply["data"]["deletions"], 4);
+
+        let without_stats = fixture(None);
+        let reply = handle_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_pr_view", "projectId": "p1", "number": 3}),
+            &without_stats,
+        );
+        assert_eq!(reply["ok"], true, "failed stats must not fail the detail: {reply}");
+        assert_eq!(reply["data"]["additions"], 0);
+        assert_eq!(reply["data"]["deletions"], 0);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ce_unapproved_with_zero_approvers_is_review_required() {
+        let node = json!({
+            "iid": "1",
+            "approved": false,
+            "approvedBy": {"nodes": []},
+            "reviewers": {"nodes": []}
+        });
+        assert_eq!(
+            list_state_from_node(&node, Some(false)).review_decision,
+            Some("REVIEW_REQUIRED"),
+            "explicit CE enterprise=false is authoritative"
+        );
+        assert_eq!(
+            list_state_from_node(&node, Some(true)).review_decision,
+            Some("REVIEW_REQUIRED")
+        );
+        assert_eq!(
+            list_state_from_node(&node, None).review_decision,
+            None,
+            "missing enterprise with zero approvers stays unknown"
+        );
+    }
+
+    #[test]
+    fn auth_probe_time_is_subtracted_from_the_forge_deadline() {
+        let _auth_guard = AUTH_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        wait_for_background_auth_refresh();
+        *AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let (dir, project) =
+            gitlab_repo("combined-deadline", "https://code.deadline.test/acme/tool.git");
+        let deadline = Instant::now() + Duration::from_millis(160);
+        let started = Instant::now();
+        let lookup = authenticated_hosts_impl(
+            &|| {
+                std::thread::sleep(Duration::from_millis(80));
+                Ok(vec!["code.deadline.test".to_string()])
+            },
+            false,
+        );
+        assert_eq!(lookup.hosts, vec!["code.deadline.test".to_string()]);
+        let slow = |_root: &Path, _host: &str, req: &GlabRequest| -> Result<String, GlabFailure> {
+            if req.path.ends_with("/merge_requests/3") {
+                return Ok(r#"{"iid": 3, "title": "T", "web_url": "u", "sha": "abc"}"#.to_string());
+            }
+            std::thread::sleep(Duration::from_millis(120));
+            Ok("[]".to_string())
+        };
+        let reply = handle_until_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_pr_view", "projectId": "p1", "number": 3}),
+            &slow,
+            deadline,
+        );
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(reply["reason"], "timeout", "probe time must reduce the forge budget: {reply}");
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "combined probe+operation settled promptly: {:?}",
+            started.elapsed()
+        );
+        *AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = None;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

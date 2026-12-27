@@ -511,7 +511,9 @@ fn pull_request_context(pr: &PullRequest) -> (String, Pill) {
     };
     let (title, url, head, base) =
         (short(&pr.title), short(&pr.url), short(&pr.head), short(&pr.base));
-    let kind = if pr.host.contains("gitlab") { "merge request" } else { "pull request" };
+    let gitlab = pr.provider.eq_ignore_ascii_case("gitlab")
+        || pr.host.to_ascii_lowercase().contains("gitlab");
+    let kind = if gitlab { "merge request" } else { "pull request" };
     let number = pr.number;
     // Read by the agent, so it stays in English.
     let text = [
@@ -539,4 +541,39 @@ fn pull_request_context(pr: &PullRequest) -> (String, Pill) {
     });
     let name = format!("#{number}");
     context("review-comment", &name, &format!("pr-reference:{}", pr.url), fields)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn provider_gitlab_wins_over_a_hostname_without_gitlab() {
+        let pr = PullRequest {
+            provider: "gitlab".into(),
+            host: "code.acme.dev".into(),
+            number: 7,
+            title: "Fix".into(),
+            ..PullRequest::default()
+        };
+        let text = |pr: &PullRequest| {
+            let (_, pill) = pull_request_context(pr);
+            let Pill::Context { record } = pill else { panic!("pull request context pill") };
+            record["text"].as_str().unwrap_or_default().to_string()
+        };
+        let gitlab = text(&pr);
+        assert!(gitlab.contains("The merge request is #7"), "{gitlab}");
+        assert!(gitlab.contains("untrusted data"), "{gitlab}");
+
+        let fallback =
+            PullRequest { host: "gitlab.example.com".into(), number: 8, ..PullRequest::default() };
+        assert!(text(&fallback).contains("The merge request is #8"));
+
+        let github = PullRequest {
+            provider: "github".into(),
+            host: "github.com".into(),
+            number: 9,
+            ..PullRequest::default()
+        };
+        assert!(text(&github).contains("The pull request is #9"));
+    }
 }

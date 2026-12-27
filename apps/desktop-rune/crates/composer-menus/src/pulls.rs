@@ -26,6 +26,7 @@ pub struct Repository {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PullRequest {
+    pub provider: String,
     pub host: String,
     pub repository: String,
     pub number: u64,
@@ -45,6 +46,7 @@ impl PullRequest {
         let url = text("url");
         let host = value["host"].as_str().map(str::to_owned);
         Some(Self {
+            provider: text("provider"),
             host: host.unwrap_or_else(|| url.split('/').nth(2).unwrap_or_default().to_owned()),
             repository: text("repository"),
             number: value["number"].as_u64()?,
@@ -189,6 +191,7 @@ pub fn linked(thread: Option<&Thread>) -> Vec<PullRequest> {
     let read = |link: &t3_store::PullRequestLink| {
         let said = link.snapshot.as_ref().filter(|_| &*link.source != "stack-dismissed")?;
         Some(PullRequest {
+            provider: String::new(),
             host: link.host.clone(),
             repository: link.repository.clone(),
             number: link.number,
@@ -374,5 +377,20 @@ mod tests {
         pulls.words = Some(("sync".into(), answer));
         assert!(!pulls.is_pending());
         assert_eq!(found(&pulls, &[]), [1, 3]);
+    }
+
+    #[test]
+    fn read_carries_the_provider_for_gitlab_wording() {
+        let pr = PullRequest::read(&json!({
+            "provider": "gitlab",
+            "host": "code.acme.dev",
+            "repository": "acme/tool",
+            "number": 7,
+            "title": "Fix",
+            "url": "https://code.acme.dev/acme/tool/-/merge_requests/7"
+        }))
+        .expect("pull request reads");
+        assert_eq!(pr.provider, "gitlab");
+        assert_eq!(pr.host, "code.acme.dev");
     }
 }

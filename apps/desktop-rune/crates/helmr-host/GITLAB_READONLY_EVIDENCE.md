@@ -17,6 +17,14 @@ are read-only), per the brief's dropped write-mutation scope.
   URL resolution without restarting. Regression:
   `gitlab::tests::cold_start_unlabelled_identity_recovers_when_auth_refresh_fires_the_hook`
   and shim `tests::projects_updated_push_refreshes_identity_and_gitlab_issue_search_is_advertised`.
+  Failed auth probes (timeout/missing glab) retain the last known hosts and return a
+  classified failure instead of clearing the cache; unresolved candidate remotes surface
+  that classified error instead of falling through to GitHub
+  (`gitlab::tests::failed_probe_preserves_cached_host_identity_and_classifies_failure`,
+  `forge::tests::unlabelled_probe_failure_surfaces_classified_error_not_github`). One
+  forge deadline starts before provider resolution so auth-probe time is subtracted from
+  the GitLab operation budget
+  (`gitlab::tests::auth_probe_time_is_subtracted_from_the_forge_deadline`).
 - r2 served — read-only `github_pr_list`, `github_pr_view`, `github_pr_diff`,
   `github_pr_file_contents`, `github_issue_list`, `github_issue_detail` dispatch
   between GitHub and GitLab in the host, with shim multi-tracker/multi-provider
@@ -29,6 +37,16 @@ are read-only), per the brief's dropped write-mutation scope.
   (`gitlab::tests::partial_approval_reports_review_required`); a self-hosted GitLab URL
   with an explicit port resolves to the same project identity in the Code/diff tab
   (`reference::tests::resolves_a_self_hosted_gitlab_url_with_an_explicit_port`).
+  MR detail gets line stats from an optional GraphQL `diffStatsSummary` read, never the
+  raw `/changes?access_raw_diffs=true` payload; stats failure leaves zero counts and
+  detail still succeeds (`mr_detail_does_not_fetch_changes_and_tolerates_stats_failure`).
+  CE `enterprise:false` with `approved:false` and zero approvers is REVIEW_REQUIRED
+  (`ce_unapproved_with_zero_approvers_is_review_required`). Manual/skipped GitLab
+  pipelines stay neutral/skipped and do not surface as passing
+  (`manual_pipeline_is_neutral_while_github_action_required_stays_failing` and shim
+  `gitlab_pagination_cursors_and_manual_pipeline_wire_through`); the composer carries
+  `provider` into pull-request wording for unlabelled hosts
+  (`composer-menus items::tests::provider_gitlab_wins_over_a_hostname_without_gitlab`).
   MR detail maps GitLab `reviewers` into actor objects and the shim maps them through
   detail and activity, so requested-but-not-yet-approved reviewers stay visible
   (`gitlab::tests::requested_reviewers_are_kept_before_any_approval`, shim
@@ -60,11 +78,12 @@ Run from `apps/desktop-rune` with `cargo +1.99.1-x86_64-pc-windows-gnu`:
 
 - `cargo test --locked -p helmr-host -p helmr-t3shim`
 - `cargo test --locked --offline -p t3-pr-code`
+- `cargo test --locked --offline -p t3-composer-menus`
 - `cargo fmt --all -- --check`
-- `cargo clippy --locked -p helmr-host -p helmr-t3shim --all-targets --no-deps`
+- `cargo clippy --locked -p helmr-host -p helmr-t3shim -p t3-composer-menus --all-targets --no-deps`
 
-Test counts after the seventh gate-review fixes: helmr-host 133 passed, helmr-t3shim
-43 passed, t3-pr-code 14 passed (port-URL resolution test included).
+Test counts after the eighth gate-review fixes: helmr-host 138 passed, helmr-t3shim
+43 passed, t3-pr-code 14 passed, t3-composer-menus 23 passed.
 
 ## Unverified / not tested
 

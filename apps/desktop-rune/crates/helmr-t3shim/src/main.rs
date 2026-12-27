@@ -1401,6 +1401,7 @@ fn gh_checks(value: &Value) -> (Vec<Value>, Option<&'static str>) {
     let mut checks = Vec::new();
     let mut failed = false;
     let mut pending = false;
+    let mut passed = false;
     if let Some(items) = value.as_array() {
         for item in items {
             let name = item
@@ -1420,7 +1421,12 @@ fn gh_checks(value: &Value) -> (Vec<Value>, Option<&'static str>) {
                 .unwrap_or("")
                 .to_ascii_uppercase();
             let status = match raw_state.as_str() {
-                "SUCCESS" | "NEUTRAL" | "SKIPPED" => "success",
+                "SUCCESS" | "COMPLETED" => {
+                    passed = true;
+                    "success"
+                }
+                "NEUTRAL" => "neutral",
+                "SKIPPED" => "skipped",
                 "FAILURE" | "ERROR" | "TIMED_OUT" | "CANCELLED" | "STARTUP_FAILURE" => {
                     failed = true;
                     "failure"
@@ -1433,7 +1439,6 @@ fn gh_checks(value: &Value) -> (Vec<Value>, Option<&'static str>) {
                     pending = true;
                     "pending"
                 }
-                "COMPLETED" => "success",
                 _ => {
                     pending = true;
                     "pending"
@@ -1461,8 +1466,10 @@ fn gh_checks(value: &Value) -> (Vec<Value>, Option<&'static str>) {
         Some("failing")
     } else if pending {
         Some("pending")
-    } else {
+    } else if passed {
         Some("passing")
+    } else {
+        None
     };
     (checks, overall)
 }
@@ -9208,7 +9215,20 @@ mod tests {
             }],
             "errors": []
         }));
-        assert_eq!(list["entries"][0]["checksState"], "passing");
+        assert_eq!(
+            list["entries"][0]["checksState"],
+            Value::Null,
+            "manual pipeline must not surface as passing"
+        );
+        let manual_detail = build_pr_detail(&json!({
+            "provider": "gitlab", "projectId": "p1", "repository": "acme/api", "host": "gitlab.example.com",
+            "data": {
+                "number": 4, "title": "Manual pipeline", "body": "", "url": "u",
+                "author": {"login": "ada"}, "state": "OPEN", "labels": [],
+                "statusCheckRollup": [{"name": "Pipeline #5", "state": "NEUTRAL"}]
+            }
+        }));
+        assert_eq!(manual_detail["checks"][0]["status"], "neutral");
         assert_eq!(list["providers"][0]["searchesOnHost"], true);
     }
 

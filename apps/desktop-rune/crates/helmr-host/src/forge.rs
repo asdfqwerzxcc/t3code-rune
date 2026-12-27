@@ -6,6 +6,7 @@
 //! provider for a project whose remote is unknown.
 
 use std::path::Path;
+use std::time::Instant;
 
 use serde_json::{Value, json};
 
@@ -19,13 +20,23 @@ pub enum Forge {
     GitLab(gitlab::GitLabRemote),
 }
 
+/// Outcome of resolving one checkout's provider. An unlabelled candidate whose host cannot be
+/// confirmed stays unresolved instead of falling through to the GitHub backend.
+#[derive(Clone, Debug)]
+pub(crate) enum Resolution {
+    Forge(Forge),
+    Unresolved { host: String, project: String, failure: Option<gitlab::GlabFailure> },
+    None,
+}
+
 /// The provider for a checkout: its `origin` when that remote is recognized, otherwise the first
 /// GitHub remote (the behavior HelmR already had), otherwise the first GitLab remote. Unlabelled
-/// hosts count as GitLab only when `glab auth status` reports a login for them.
+/// hosts count as GitLab only when `glab auth status` reports a login for them; an unresolved
+/// origin candidate surfaces its auth/probe failure rather than being misrouted to GitHub.
 fn resolve_remotes(
     remotes: Vec<(String, String)>,
-    auth: &dyn Fn() -> Vec<String>,
-) -> Option<Forge> {
+    auth: &dyn Fn() -> gitlab::AuthLookup,
+) -> Resolution {
     let mut parsed: Vec<(String, Option<Forge>, Option<gitlab::RemoteCandidate>)> = Vec::new();
     for (name, url) in remotes {
         let github = github::parse_github_remote(&url).map(|repository| {
@@ -41,46 +52,76 @@ fn resolve_remotes(
     }
     // A recognised origin wins outright, without consulting glab auth state.
     if let Some((_, Some(forge), _)) = parsed.iter().find(|(name, _, _)| name == "origin") {
-        return Some(forge.clone());
+        return Resolution::Forge(forge.clone());
     }
-    let mut authenticated: Option<Vec<String>> = None;
-    if let Some((_, None, Some(candidate))) = parsed.iter().find(|(name, _, _)| name == "origin") {
-        let known = authenticated.get_or_insert_with(auth);
-        if let Some(remote) = gitlab::refine_unknown_remote(candidate, known) {
-            return Some(Forge::GitLab(remote));
+    let mut lookup: Option<gitlab::AuthLookup> = None;
+    let origin_candidate = parsed.iter().find_map(|(name, forge, candidate)| {
+        (name == "origin" && forge.is_none()).then(|| candidate.clone()).flatten()
+    });
+    if let Some(candidate) = &origin_candidate {
+        let known = lookup.get_or_insert_with(auth);
+        if let Some(remote) = gitlab::refine_unknown_remote(candidate, &known.hosts) {
+            return Resolution::Forge(Forge::GitLab(remote));
         }
+    }
+    if let Some(candidate) = origin_candidate {
+        // A labelled GitLab remote can still answer; otherwise an unresolved origin is a
+        // classified unknown/auth/offline error, never a GitHub fallback.
+        if let Some(remote) = parsed.iter().find_map(|(_, forge, _)| match forge {
+            Some(Forge::GitLab(remote)) => Some(remote.clone()),
+            _ => None,
+        }) {
+            return Resolution::Forge(Forge::GitLab(remote));
+        }
+        return Resolution::Unresolved {
+            host: candidate.host,
+            project: candidate.project,
+            failure: lookup.and_then(|lookup| lookup.failure),
+        };
     }
     if let Some(github) = parsed.iter().find_map(|(_, forge, _)| match forge {
         Some(Forge::GitHub(remote)) => Some(Forge::GitHub(remote.clone())),
         _ => None,
     }) {
-        return Some(github);
+        return Resolution::Forge(github);
     }
     if let Some(forge) = parsed.iter().find_map(|(_, forge, _)| forge.clone()) {
-        return Some(forge);
+        return Resolution::Forge(forge);
     }
-    if parsed.iter().any(|(_, _, candidate)| candidate.is_some()) {
-        let known = authenticated.get_or_insert_with(auth);
-        for (_, _, candidate) in &parsed {
-            if let Some(candidate) = candidate
-                && let Some(remote) = gitlab::refine_unknown_remote(candidate, known)
-            {
-                return Some(Forge::GitLab(remote));
+    let candidates: Vec<&gitlab::RemoteCandidate> =
+        parsed.iter().filter_map(|(_, _, candidate)| candidate.as_ref()).collect();
+    if let Some(first) = candidates.first() {
+        let known = lookup.get_or_insert_with(auth);
+        for candidate in &candidates {
+            if let Some(remote) = gitlab::refine_unknown_remote(candidate, &known.hosts) {
+                return Resolution::Forge(Forge::GitLab(remote));
             }
         }
+        return Resolution::Unresolved {
+            host: first.host.clone(),
+            project: first.project.clone(),
+            failure: known.failure.clone(),
+        };
     }
-    None
+    Resolution::None
 }
 
-pub fn resolve(root: &Path) -> Result<Option<Forge>, String> {
-    Ok(resolve_remotes(gitlab::git_remotes(root)?, &gitlab::authenticated_hosts))
+fn resolve_project(root: &Path, deadline: Instant) -> Result<Resolution, String> {
+    let remotes = gitlab::git_remotes(root)?;
+    let auth = || gitlab::authenticated_hosts_until(Some(deadline));
+    Ok(resolve_remotes(remotes, &auth))
 }
 
 /// Hot-path identity: local remotes plus cached auth state only. It never runs `glab` itself;
 /// an unlabelled host is refined once the background auth refresh fills the cache.
 pub fn repository_identity_for(root: &Path) -> Option<Value> {
     let remotes = gitlab::git_remotes(root).ok()?;
-    let forge = resolve_remotes(remotes, &gitlab::cached_authenticated_hosts)?;
+    let cached =
+        || gitlab::AuthLookup { hosts: gitlab::cached_authenticated_hosts(), failure: None };
+    let forge = match resolve_remotes(remotes, &cached) {
+        Resolution::Forge(forge) => forge,
+        Resolution::Unresolved { .. } | Resolution::None => return None,
+    };
     match forge {
         Forge::GitHub(_) => github::repository_identity_for(root),
         Forge::GitLab(remote) => Some(gitlab::repository_identity_for(root, &remote)),
@@ -88,6 +129,14 @@ pub fn repository_identity_for(root: &Path) -> Option<Value> {
 }
 
 pub(crate) fn selected_projects(projects: &[Project], request: &Value) -> Vec<Project> {
+    selected_projects_until(projects, request, Instant::now() + gitlab::FORGE_DEADLINE)
+}
+
+fn selected_projects_until(
+    projects: &[Project],
+    request: &Value,
+    deadline: Instant,
+) -> Vec<Project> {
     let string_list = |value: Option<&Value>| -> Vec<String> {
         value
             .and_then(Value::as_array)
@@ -120,21 +169,19 @@ pub(crate) fn selected_projects(projects: &[Project], request: &Value) -> Vec<Pr
             }
         })
         .filter(|project| match &host_filter {
-            Some(wanted) => resolve(&project.root_path()).ok().flatten().is_some_and(|forge| {
-                let host = match forge {
-                    Forge::GitHub(_) => "github.com".to_string(),
-                    Forge::GitLab(remote) => remote.host,
-                };
-                host.eq_ignore_ascii_case(wanted)
-            }),
+            Some(wanted) => resolve_project(&project.root_path(), deadline)
+                .ok()
+                .and_then(|resolution| match resolution {
+                    Resolution::Forge(Forge::GitHub(_)) => Some("github.com".to_string()),
+                    Resolution::Forge(Forge::GitLab(remote)) => Some(remote.host),
+                    Resolution::Unresolved { host, .. } => Some(host),
+                    Resolution::None => None,
+                })
+                .is_some_and(|host| host.eq_ignore_ascii_case(wanted)),
             None => true,
         })
         .cloned()
         .collect()
-}
-
-fn is_gitlab(project: &Project) -> bool {
-    matches!(resolve(&project.root_path()), Ok(Some(Forge::GitLab(_))))
 }
 
 fn gitlab_request(request: &Value) -> Value {
@@ -162,87 +209,212 @@ fn merge_replies(mut first: Value, second: Value) -> Value {
     first
 }
 
-fn target_is_gitlab(projects: &[Project], request: &Value) -> bool {
+fn subset_request(request: &Value, ids: &[Value]) -> Value {
+    let mut subset = request.clone();
+    subset["projectIds"] = Value::Array(ids.to_vec());
+    if let Some(object) = subset.as_object_mut() {
+        object.remove("projectId");
+    }
+    subset
+}
+
+fn unresolved_reason(host: &str, failure: Option<&gitlab::GlabFailure>) -> (String, String) {
+    match failure {
+        Some(failure) => (failure.reason.clone(), failure.message.clone()),
+        None => (
+            "unknown-provider".to_string(),
+            format!(
+                "The remote host `{host}` is not a recognised GitHub host and the GitLab CLI (glab) is not signed in for it. Run `glab auth login`."
+            ),
+        ),
+    }
+}
+
+fn unresolved_response(
+    project: &Project,
+    host: &str,
+    failure: Option<&gitlab::GlabFailure>,
+) -> Value {
+    let (reason, message) = unresolved_reason(host, failure);
+    json!({
+        "ok": false,
+        "reason": reason,
+        "message": message,
+        "projectId": project.id,
+        "projectTitle": project.title,
+        "provider": "gitlab",
+        "host": host,
+    })
+}
+
+fn unresolved_list_error(
+    project: &Project,
+    host: &str,
+    failure: Option<&gitlab::GlabFailure>,
+) -> Value {
+    let (reason, message) = unresolved_reason(host, failure);
+    json!({
+        "projectId": project.id,
+        "projectTitle": project.title,
+        "provider": "gitlab",
+        "host": host,
+        "reason": reason,
+        "message": message,
+    })
+}
+
+fn append_errors(mut reply: Value, extra: &[Value]) -> Value {
+    if extra.is_empty() {
+        return reply;
+    }
+    let mut errors = reply["errors"].as_array().cloned().unwrap_or_default();
+    errors.extend(extra.iter().cloned());
+    reply["errors"] = Value::Array(errors);
+    reply
+}
+
+fn handle_list(projects: &[Project], request: &Value, deadline: Instant) -> Value {
+    let host_filtered =
+        request.get("host").and_then(Value::as_str).is_some_and(|host| !host.trim().is_empty());
+    let selected = selected_projects_until(projects, request, deadline);
+    if selected.is_empty() && host_filtered {
+        return json!({ "ok": true, "type": "forge_result", "results": [], "errors": [] });
+    }
+    let mut gitlab_ids: Vec<Value> = Vec::new();
+    let mut github_ids: Vec<Value> = Vec::new();
+    let mut unresolved_errors: Vec<Value> = Vec::new();
+    for project in &selected {
+        match resolve_project(&project.root_path(), deadline) {
+            Ok(Resolution::Forge(Forge::GitLab(_))) => gitlab_ids.push(json!(project.id)),
+            Ok(Resolution::Forge(Forge::GitHub(_))) | Ok(Resolution::None) | Err(_) => {
+                github_ids.push(json!(project.id));
+            }
+            Ok(Resolution::Unresolved { host, failure, .. }) => {
+                unresolved_errors.push(unresolved_list_error(project, &host, failure.as_ref()));
+            }
+        }
+    }
+    if gitlab_ids.is_empty() && github_ids.is_empty() {
+        if unresolved_errors.is_empty() {
+            return json!({ "ok": true, "type": "forge_result", "results": [], "errors": [] });
+        }
+        return json!({
+            "ok": true,
+            "type": "forge_result",
+            "provider": "gitlab",
+            "results": [],
+            "errors": unresolved_errors,
+        });
+    }
+    if gitlab_ids.is_empty() {
+        let reply = if unresolved_errors.is_empty() && github_ids.len() == selected.len() {
+            github::handle(projects, request)
+        } else {
+            github::handle(projects, &subset_request(request, &github_ids))
+        };
+        return append_errors(reply, &unresolved_errors);
+    }
+    if github_ids.is_empty() {
+        let request = gitlab_request(&subset_request(request, &gitlab_ids));
+        let reply = gitlab::handle_until(projects, &request, deadline);
+        return append_errors(reply, &unresolved_errors);
+    }
+    let github_reply = github::handle(projects, &subset_request(request, &github_ids));
+    let gitlab_request = gitlab_request(&subset_request(request, &gitlab_ids));
+    let gitlab_reply = gitlab::handle_until(projects, &gitlab_request, deadline);
+    append_errors(merge_replies(github_reply, gitlab_reply), &unresolved_errors)
+}
+
+fn handle_single(projects: &[Project], request: &Value, deadline: Instant) -> Value {
     if let Some(id) = request.get("projectId").and_then(Value::as_str).filter(|id| !id.is_empty()) {
-        return projects.iter().find(|project| project.id == id).is_some_and(is_gitlab);
+        let Some(project) = projects.iter().find(|project| project.id == id) else {
+            return json!({
+                "ok": false,
+                "reason": "not-found",
+                "message": format!("No project with this id was found: {id}"),
+            });
+        };
+        return match resolve_project(&project.root_path(), deadline) {
+            Ok(Resolution::Forge(Forge::GitLab(_))) => {
+                gitlab::handle_until(projects, &gitlab_request(request), deadline)
+            }
+            Ok(Resolution::Forge(Forge::GitHub(_))) | Ok(Resolution::None) | Err(_) => {
+                github::handle(projects, request)
+            }
+            Ok(Resolution::Unresolved { host, failure, .. }) => {
+                unresolved_response(project, &host, failure.as_ref())
+            }
+        };
     }
     if let Some(repository) =
         request.get("repository").and_then(Value::as_str).filter(|name| !name.is_empty())
     {
+        let mut unresolved: Option<(Project, String, Option<gitlab::GlabFailure>)> = None;
         for project in projects.iter().filter(|project| project.archived_at.is_none()) {
-            if let Ok(Some(Forge::GitLab(remote))) = resolve(&project.root_path())
-                && remote.project.eq_ignore_ascii_case(repository)
-            {
-                return true;
+            match resolve_project(&project.root_path(), deadline) {
+                Ok(Resolution::Forge(Forge::GitLab(remote)))
+                    if remote.project.eq_ignore_ascii_case(repository) =>
+                {
+                    return gitlab::handle_until(projects, &gitlab_request(request), deadline);
+                }
+                Ok(Resolution::Unresolved { host, project: candidate, failure })
+                    if candidate.eq_ignore_ascii_case(repository) && unresolved.is_none() =>
+                {
+                    unresolved = Some((project.clone(), host, failure));
+                }
+                _ => {}
             }
         }
-        return false;
+        if let Some((project, host, failure)) = unresolved {
+            return unresolved_response(&project, &host, failure.as_ref());
+        }
+        return github::handle(projects, request);
     }
     let active: Vec<&Project> = projects.iter().filter(|p| p.archived_at.is_none()).collect();
-    !active.is_empty() && active.iter().all(|project| is_gitlab(project))
+    if active.is_empty() {
+        return github::handle(projects, request);
+    }
+    let mut all_gitlab = true;
+    let mut any_github = false;
+    let mut unresolved: Option<(Project, String, Option<gitlab::GlabFailure>)> = None;
+    for project in &active {
+        match resolve_project(&project.root_path(), deadline) {
+            Ok(Resolution::Forge(Forge::GitLab(_))) => {}
+            Ok(Resolution::Forge(Forge::GitHub(_))) | Ok(Resolution::None) | Err(_) => {
+                all_gitlab = false;
+                any_github = true;
+            }
+            Ok(Resolution::Unresolved { host, failure, .. }) => {
+                all_gitlab = false;
+                if unresolved.is_none() {
+                    unresolved = Some(((*project).clone(), host, failure));
+                }
+            }
+        }
+    }
+    if all_gitlab {
+        gitlab::handle_until(projects, &gitlab_request(request), deadline)
+    } else if !any_github {
+        if let Some((project, host, failure)) = unresolved {
+            unresolved_response(&project, &host, failure.as_ref())
+        } else {
+            github::handle(projects, request)
+        }
+    } else {
+        github::handle(projects, request)
+    }
 }
 
 /// The host entry point for every read-only forge RPC. Pure routing: each backend keeps its own
-/// project resolution, honest errors, and process bounds.
+/// project resolution, honest errors, and process bounds. One deadline starts before provider
+/// resolution so auth-probe time is subtracted from the GitLab forge operation budget.
 pub fn handle(projects: &[Project], request: &Value) -> Value {
+    let deadline = Instant::now() + gitlab::FORGE_DEADLINE;
     let kind = request.get("type").and_then(Value::as_str).unwrap_or("");
-    let is_list = matches!(kind, "github_pr_list" | "github_issue_list");
-    if is_list {
-        let host_filtered =
-            request.get("host").and_then(Value::as_str).is_some_and(|host| !host.trim().is_empty());
-        let selected = selected_projects(projects, request);
-        if selected.is_empty() && host_filtered {
-            return json!({ "ok": true, "type": "forge_result", "results": [], "errors": [] });
-        }
-        let gitlab_ids: Vec<Value> = selected
-            .iter()
-            .filter(|project| is_gitlab(project))
-            .map(|project| json!(project.id))
-            .collect();
-        let github_ids: Vec<Value> = selected
-            .iter()
-            .filter(|project| !is_gitlab(project))
-            .map(|project| json!(project.id))
-            .collect();
-        if gitlab_ids.is_empty() && !host_filtered {
-            return github::handle(projects, request);
-        }
-        if github_ids.is_empty() && gitlab_ids.is_empty() {
-            return json!({ "ok": true, "type": "forge_result", "results": [], "errors": [] });
-        }
-        if github_ids.is_empty() {
-            return gitlab::handle(projects, &gitlab_request(request));
-        }
-        let mut github_req = request.clone();
-        github_req["projectIds"] = Value::Array(github_ids);
-        if let Some(object) = github_req.as_object_mut() {
-            object.remove("projectId");
-        }
-        if gitlab_ids.is_empty() {
-            return github::handle(projects, &github_req);
-        }
-        let mut gitlab_req = gitlab_request(request);
-        gitlab_req["projectIds"] = Value::Array(gitlab_ids);
-        if let Some(object) = gitlab_req.as_object_mut() {
-            object.remove("projectId");
-        }
-        let github_reply = github::handle(projects, &github_req);
-        let gitlab_reply = gitlab::handle(projects, &gitlab_req);
-        return merge_replies(github_reply, gitlab_reply);
-    }
-    if let Some(id) = request.get("projectId").and_then(Value::as_str).filter(|id| !id.is_empty())
-        && !projects.iter().any(|project| project.id == id)
-    {
-        return json!({
-            "ok": false,
-            "reason": "not-found",
-            "message": format!("No project with this id was found: {id}"),
-        });
-    }
-    if target_is_gitlab(projects, request) {
-        gitlab::handle(projects, &gitlab_request(request))
+    if matches!(kind, "github_pr_list" | "github_issue_list") {
+        handle_list(projects, request, deadline)
     } else {
-        github::handle(projects, request)
+        handle_single(projects, request, deadline)
     }
 }
 
@@ -408,70 +580,142 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    fn lookup(hosts: Vec<&str>) -> gitlab::AuthLookup {
+        gitlab::AuthLookup { hosts: hosts.into_iter().map(str::to_string).collect(), failure: None }
+    }
+
     #[test]
     fn recognised_origin_never_spawns_an_auth_probe_and_probe_is_lazy() {
-        let auth_that_panics = || -> Vec<String> { panic!("auth status must not run") };
+        let auth_that_panics = || -> gitlab::AuthLookup { panic!("auth status must not run") };
         let remotes = vec![
             ("origin".to_string(), "https://github.com/acme/atlas.git".to_string()),
             ("gitlab".to_string(), "https://git.acme.dev/acme/tool.git".to_string()),
         ];
         let forge = resolve_remotes(remotes, &auth_that_panics);
-        assert!(matches!(forge, Some(Forge::GitHub(_))));
+        assert!(matches!(forge, Resolution::Forge(Forge::GitHub(_))));
 
         let labelled = vec![
             ("origin".to_string(), "https://gitlab.example.com/acme/tool.git".to_string()),
             ("mirror".to_string(), "https://git.acme.dev/acme/tool.git".to_string()),
         ];
-        assert!(matches!(resolve_remotes(labelled, &auth_that_panics), Some(Forge::GitLab(_))));
+        assert!(matches!(
+            resolve_remotes(labelled, &auth_that_panics),
+            Resolution::Forge(Forge::GitLab(_))
+        ));
 
         let calls = std::cell::Cell::new(0usize);
-        let auth = || -> Vec<String> {
+        let auth = || -> gitlab::AuthLookup {
             calls.set(calls.get() + 1);
-            vec!["git.acme.dev".to_string()]
+            lookup(vec!["git.acme.dev"])
         };
         let unlabelled = vec![
             ("origin".to_string(), "https://git.acme.dev/acme/tool.git".to_string()),
             ("mirror".to_string(), "https://github.com/acme/atlas.git".to_string()),
         ];
         match resolve_remotes(unlabelled, &auth) {
-            Some(Forge::GitLab(remote)) => assert_eq!(remote.host, "git.acme.dev"),
+            Resolution::Forge(Forge::GitLab(remote)) => assert_eq!(remote.host, "git.acme.dev"),
             _ => panic!("an authenticated unlabelled origin must win"),
         }
         assert_eq!(calls.get(), 1, "one cached auth probe resolves the origin");
 
         let calls = std::cell::Cell::new(0usize);
-        let empty_auth = || -> Vec<String> {
+        let empty_auth = || -> gitlab::AuthLookup {
             calls.set(calls.get() + 1);
-            Vec::new()
+            lookup(vec![])
         };
         let fallback = vec![
             ("origin".to_string(), "https://git.acme.dev/acme/tool.git".to_string()),
             ("upstream".to_string(), "https://gitlab.example.com/acme/tool.git".to_string()),
         ];
         match resolve_remotes(fallback, &empty_auth) {
-            Some(Forge::GitLab(remote)) => assert_eq!(remote.host, "gitlab.example.com"),
+            Resolution::Forge(Forge::GitLab(remote)) => {
+                assert_eq!(remote.host, "gitlab.example.com")
+            }
             _ => panic!("labelled remote is the fallback when the origin is not authenticated"),
         }
         assert_eq!(calls.get(), 1);
     }
 
     #[test]
+    fn unresolved_origin_is_an_auth_error_not_a_github_fallback() {
+        let remotes = vec![
+            ("origin".to_string(), "https://code.acme.dev/acme/tool.git".to_string()),
+            ("mirror".to_string(), "https://github.com/acme/atlas.git".to_string()),
+        ];
+        let failed = || gitlab::AuthLookup {
+            hosts: Vec::new(),
+            failure: Some(gitlab::GlabFailure::new("timeout", "The GitLab CLI command timed out.")),
+        };
+        match resolve_remotes(remotes.clone(), &failed) {
+            Resolution::Unresolved { host, project, failure } => {
+                assert_eq!(host, "code.acme.dev");
+                assert_eq!(project, "acme/tool");
+                assert_eq!(failure.map(|failure| failure.reason), Some("timeout".to_string()));
+            }
+            other => panic!("probe failure must stay classified, got {other:?}"),
+        }
+        let zero = || gitlab::AuthLookup { hosts: Vec::new(), failure: None };
+        match resolve_remotes(remotes, &zero) {
+            Resolution::Unresolved { host, failure, .. } => {
+                assert_eq!(host, "code.acme.dev");
+                assert!(failure.is_none());
+            }
+            other => {
+                panic!("an unauthenticated unlabelled origin must not route to GitHub: {other:?}")
+            }
+        }
+    }
+
+    #[test]
     fn hot_identity_path_takes_cache_only_and_never_forces_a_probe() {
         let remotes = |url: &str| vec![("origin".to_string(), url.to_string())];
-        let no_cache = || -> Vec<String> { Vec::new() };
-        assert!(
-            resolve_remotes(remotes("https://git.acme.dev/acme/tool.git"), &no_cache).is_none()
-        );
+        let no_cache = || gitlab::AuthLookup { hosts: Vec::new(), failure: None };
+        assert!(matches!(
+            resolve_remotes(remotes("https://git.acme.dev/acme/tool.git"), &no_cache),
+            Resolution::Unresolved { .. }
+        ));
         let auth = vec!["git.acme.dev".to_string()];
-        match resolve_remotes(remotes("https://git.acme.dev/acme/tool.git"), &|| auth.clone()) {
-            Some(Forge::GitLab(remote)) => assert_eq!(remote.host, "git.acme.dev"),
+        match resolve_remotes(remotes("https://git.acme.dev/acme/tool.git"), &|| {
+            gitlab::AuthLookup { hosts: auth.clone(), failure: None }
+        }) {
+            Resolution::Forge(Forge::GitLab(remote)) => assert_eq!(remote.host, "git.acme.dev"),
             _ => panic!("a cached authenticated host must refine locally"),
         }
         // Recognised origins never consult the cache at all.
-        let panic_cache = || -> Vec<String> { panic!("cache must not be consulted") };
+        let panic_cache = || -> gitlab::AuthLookup { panic!("cache must not be consulted") };
         assert!(matches!(
             resolve_remotes(remotes("https://github.com/acme/atlas.git"), &panic_cache),
-            Some(Forge::GitHub(_))
+            Resolution::Forge(Forge::GitHub(_))
         ));
+    }
+
+    #[test]
+    fn unlabelled_probe_failure_surfaces_classified_error_not_github() {
+        let _guard =
+            gitlab::AUTH_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        gitlab::reset_auth_cache_for_test();
+        gitlab::seed_auth_cache_for_test(
+            Vec::new(),
+            Some(gitlab::GlabFailure::new("timeout", "The GitLab CLI command timed out.")),
+        );
+        let (dir, project) = repo("probe-failure", Some("https://code.acme.dev/acme/tool.git"));
+        let view = handle(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_pr_view", "projectId": "probe-failure", "number": 1}),
+        );
+        assert_eq!(view["ok"], false, "{view}");
+        assert_eq!(view["reason"], "timeout");
+        assert_ne!(view["reason"], "no-github-remote");
+        assert_eq!(view["provider"], "gitlab");
+        assert_eq!(view["host"], "code.acme.dev");
+
+        let list = handle(&[project], &json!({"type": "github_pr_list", "state": "open"}));
+        assert_eq!(list["ok"], true, "{list}");
+        assert_eq!(list["errors"][0]["reason"], "timeout");
+        assert_eq!(list["errors"][0]["provider"], "gitlab");
+        assert_eq!(list["errors"][0]["host"], "code.acme.dev");
+        assert!(list["results"].as_array().is_some_and(Vec::is_empty));
+        gitlab::reset_auth_cache_for_test();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
