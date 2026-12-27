@@ -5131,4 +5131,82 @@ mod tests {
         );
         let _ = std::fs::remove_dir_all(&base);
     }
+
+    #[test]
+    fn dori_chat_send_offline_push_fails_honestly_and_keeps_no_fake_reply() {
+        let base = std::env::temp_dir().join(format!(
+            "helmr-host-dori-offline-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let state_dir = base.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let dori_home = base.join("dori-home");
+        std::fs::create_dir_all(dori_home.join("state/inbound")).unwrap();
+        std::fs::write(dori_home.join("roles.json"), r#"{"lead":"hc:t1","duty":"hc:t2"}"#).unwrap();
+        let missing_bin = dori_home.join("missing-dori.exe");
+        let mut opts = test_options("dori-offline");
+        opts.state_dir = state_dir.join("host");
+        opts.dori_home = dori_home.clone();
+        opts.dori_bin = missing_bin.to_string_lossy().into_owned();
+        opts.dori_bridge_target = Some("lead".into());
+        let mut core = Core::new(opts);
+
+        let sent = core.dori_chat_send("Offline ping", Some("msg-offline")).unwrap();
+        assert_eq!(sent["ok"], true);
+        assert_eq!(sent["duplicate"], false);
+        assert_eq!(sent["status"], "failed");
+        assert_eq!(sent["target"], "lead");
+        let inbound_id = sent["inboundId"].as_str().unwrap().to_string();
+        let rows = core.inbound.list();
+        assert_eq!(rows.len(), 1);
+        let row = &rows[0];
+        assert_eq!(row["id"], inbound_id.as_str());
+        assert_eq!(row["status"], "seen");
+        assert_eq!(row["doriPushStatus"], "failed");
+        assert!(
+            row["doriPushError"].as_str().unwrap().contains("could not run"),
+            "failed push records the real reason: {row}"
+        );
+        assert!(
+            row["reply"].is_null() && row["replyStatus"].is_null(),
+            "no reply is fabricated for a failed push"
+        );
+        assert!(
+            dori_home.join("state/inbound").join(format!("{inbound_id}.json")).is_file(),
+            "the Dori inbound record still exists for the lead"
+        );
+        let thread = core.dori_thread().unwrap();
+        let users: Vec<_> = thread.messages.iter().filter(|m| m.role == "user").collect();
+        let assistants: Vec<_> = thread.messages.iter().filter(|m| m.role == "assistant").collect();
+        assert_eq!(users.len(), 1);
+        assert_eq!(users[0].text, "Offline ping");
+        assert_eq!(assistants.len(), 1, "only the status seed; no technical bubble or fake reply");
+        assert!(assistants[0].text.starts_with("Dori status"));
+
+        // A repeated click after a failed push stays idempotent: one row, one outbound record.
+        let again = core.dori_chat_send("Offline ping", Some("msg-offline")).unwrap();
+        assert_eq!(again["duplicate"], true);
+        assert_eq!(again["status"], "failed");
+        assert_eq!(core.inbound.list().len(), 1);
+        assert_eq!(core.inbound.outbound().len(), 1);
+        assert_eq!(core.inbound.outbound()[0]["status"], "failed");
+
+        // Unknown-id and empty-text helper output is skipped without touching the chat or row.
+        let junk = format!(
+            "{}\n{}\n",
+            json!({"replyId": "r-unknown", "inboundId": "inb-unknown", "text": "ignored", "at": 1}),
+            json!({"replyId": "r-blank", "inboundId": inbound_id, "text": "   ", "at": 2}),
+        );
+        std::fs::write(core.inbound.reply_outbox_path(), junk).unwrap();
+        assert_eq!(core.poll_dori_replies(), 0);
+        let thread = core.dori_thread().unwrap();
+        assert_eq!(
+            thread.messages.iter().filter(|m| m.role == "assistant").count(),
+            1,
+            "junk outbox lines add no bubble"
+        );
+        assert_eq!(core.inbound.get(&inbound_id).unwrap()["status"], "seen");
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

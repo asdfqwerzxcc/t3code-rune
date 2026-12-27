@@ -1494,4 +1494,96 @@ mod tests {
         assert_eq!(store.reply_outbox_entries().len(), 0);
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn dori_push_failure_is_recorded_and_never_fabricates_a_reply() {
+        let dir = temp("pushfail");
+        let dori = dir.join("dori-home");
+        fs::create_dir_all(dori.join("state/inbound")).unwrap();
+        fs::write(dori.join("roles.json"), r#"{"lead":"hc:t1"}"#).unwrap();
+        let missing_bin = dori.join("missing-dori.exe");
+        let mut store = BotStore::new(
+            &dir,
+            dori.clone(),
+            missing_bin.to_string_lossy().into_owned(),
+            Some("lead".into()),
+        );
+        assert_eq!(store.effective_target().as_deref(), Some("lead"));
+        let (row, duplicate) = store.add_helmr_chat("Offline ping", Some("m-offline")).unwrap();
+        assert!(!duplicate);
+        let id = row["id"].as_str().unwrap().to_string();
+        let helper = store.ensure_reply_helper().unwrap();
+        let path = store.write_dori_inbound(&row).unwrap();
+        let payload = store.dori_push_payload(&row, &path, &helper).unwrap();
+        let why = match store.push_helmr_inbound(&payload) {
+            DoriRoute::Failed(why) => why,
+            other => panic!("missing dori CLI must fail honestly, got {other:?}"),
+        };
+        assert!(why.contains("could not run"), "failure reason names the missing CLI: {why}");
+        let failed = store.set_push_status(&id, "failed", Some(&why)).unwrap();
+        assert_eq!(failed["doriPushStatus"], "failed");
+        assert_eq!(failed["doriPushError"], json!(why));
+
+        // Restart: the failed push stays failed and no reply/answer is fabricated.
+        let reopened = BotStore::new(
+            &dir,
+            dori.clone(),
+            missing_bin.to_string_lossy().into_owned(),
+            Some("lead".into()),
+        );
+        let stored = reopened.get(&id).unwrap();
+        assert_eq!(stored["status"], "seen");
+        assert_eq!(stored["doriPushStatus"], "failed");
+        assert!(stored["reply"].is_null() && stored["replyStatus"].is_null());
+        assert!(reopened.reply_outbox_entries().is_empty());
+        assert!(!dori.join("inbox").exists(), "no inbox line written when the CLI cannot run");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn late_helper_reply_applies_after_restart_and_dedupes_its_outbox_line() {
+        let dir = temp("late");
+        let dori = dir.join("dori-home");
+        fs::create_dir_all(dori.join("state/inbound")).unwrap();
+        fs::write(dori.join("roles.json"), r#"{"lead":"hc:t1"}"#).unwrap();
+        let mut store = BotStore::new(&dir, dori.clone(), "dori".into(), Some("lead".into()));
+        let (row, _) = store.add_helmr_chat("Late reply", Some("m-late")).unwrap();
+        let id = row["id"].as_str().unwrap().to_string();
+        let helper = store.ensure_reply_helper().unwrap();
+        let path = store.write_dori_inbound(&row).unwrap();
+        let payload = store.dori_push_payload(&row, &path, &helper).unwrap();
+        assert!(payload.contains(&format!("{id} \"<reply text>\"")));
+        drop(store); // the host is down while Dori runs the helper
+
+        let entry = json!({
+            "replyId": format!("{id}-1"),
+            "inboundId": id,
+            "text": "HELMR_LIVE_OK",
+            "at": 1_790_000_000_000u64,
+            "source": "helmr-reply-helper",
+        });
+        let line = serde_json::to_string(&entry).unwrap();
+        fs::write(dir.join("dori-replies.jsonl"), format!("{line}\n{line}\n")).unwrap();
+
+        let mut reopened = BotStore::new(&dir, dori.clone(), "dori".into(), Some("lead".into()));
+        let entries = reopened.reply_outbox_entries();
+        assert_eq!(entries.len(), 2, "both identical helper lines are read");
+        let first = reopened.apply_reply_entry(&entries[0]).unwrap().unwrap();
+        let answered = first.row.as_ref().unwrap();
+        assert_eq!(answered["status"], "answered");
+        assert_eq!(answered["replyStatus"], "delivered");
+        assert_eq!(answered["reply"], "HELMR_LIVE_OK");
+        assert!(
+            reopened.apply_reply_entry(&entries[1]).unwrap().is_none(),
+            "duplicate outbox line is ignored"
+        );
+        let stored = reopened.get(&id).unwrap();
+        assert_eq!(stored["reply"], "HELMR_LIVE_OK");
+        assert_eq!(stored["replyStatus"], "delivered");
+
+        // A second restart still remembers the processed reply id.
+        let mut third = BotStore::new(&dir, dori, "dori".into(), Some("lead".into()));
+        assert!(third.apply_reply_entry(&entries[0]).unwrap().is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
 }
