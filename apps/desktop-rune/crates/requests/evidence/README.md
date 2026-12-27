@@ -307,6 +307,11 @@ showing the empty composer) and removed as uninformative; `capture-submit-light.
     host so the two manually-created threads were on disk. The integration harness first failed
     STEP 5 because it looked up the old dialog-keyed history entry; it now selects the entry by
     `dialogId` + `threadId` from the `(thread, dialog)`-keyed file (`INTEGRATION PASS` on rerun).
+12. Round 3 failing-first (`failing-first-round3.log`, against `ecf0688`): requests answer test
+    still sent `comment`/`notes` when `allow_custom_answer:false` and `value()` returned `" A "`
+    instead of `"A"` for a padded label-only option; shim rule test saw `Null` instead of
+    `"A"` for the normalized label-only value; host probe for thread B sharing thread A's dialog
+    id returned `Err("this review card was already submitted")`.
 
 ## Real host+shim integration (round 2)
 
