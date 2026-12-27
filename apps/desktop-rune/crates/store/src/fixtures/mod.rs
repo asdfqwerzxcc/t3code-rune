@@ -70,6 +70,20 @@ pub fn fill(app: &mut App) -> Fixtures {
     shown
 }
 
+/// Replaces the fixture environment's projects (tests that need a repository identity of their
+/// own). Threads are cleared with the old projects.
+pub fn replace_projects(app: &mut App, projects: Vec<Value>) {
+    let store = app.get_mut::<Store>();
+    let shell = store.environments.entry(ENVIRONMENT.into()).or_default();
+    let snapshot = json!({
+        "kind": "snapshot",
+        "snapshot": { "snapshotSequence": 1, "projects": projects, "threads": [] },
+    });
+    if let Some(event) = ShellEvent::read(snapshot) {
+        shell.apply([event]);
+    }
+}
+
 /// Sends the waiting review card again at another version, as the server would when the design
 /// changed while a draft was open.
 pub fn review_version(app: &mut App, tx: &mut Tx, thread: &ThreadRef, version: &str) {

@@ -4979,6 +4979,21 @@ fn main() {
     let exit_on_stdin_eof = opts.exit_on_stdin_eof;
     let shared = Arc::new(Shared::new(opts));
     {
+        // When a cold auth probe finishes (glab auth status), re-read project identities and push
+        // fresh summaries so the shim/UI adopt newly recognised self-managed GitLab hosts.
+        let hook_shared = Arc::clone(&shared);
+        gitlab::set_auth_refresh_hook(move || {
+            let projects: Vec<projects::Project> = {
+                let core = hook_shared.lock();
+                core.projects.clone()
+            };
+            let summaries: Vec<Value> = projects.iter().map(project_summary).collect();
+            let event = json!({ "type": "projects_updated", "projects": summaries });
+            let mut core = hook_shared.lock();
+            core.broadcast(&event);
+        });
+    }
+    {
         let core = shared.lock();
         let host_info = json!({
             "addr": addr.to_string(),

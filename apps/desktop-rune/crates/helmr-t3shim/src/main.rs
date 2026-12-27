@@ -2004,6 +2004,9 @@ fn build_issue_list(reply: &Value) -> Value {
     let trackers: Vec<Value> = trackers
         .into_iter()
         .map(|(tracker, host, project_ids)| {
+            // The host sends GitLab's server-side `search` parameter, so the UI must not drop
+            // description-only matches with its own title/display-key filter.
+            let searchable = matches!(tracker.as_str(), "gitlab");
             json!({
                 "tracker": tracker,
                 "host": host,
@@ -2016,7 +2019,7 @@ fn build_issue_list(reply: &Value) -> Value {
                     "assignees": false,
                     "reactions": false,
                     "templates": false,
-                    "search": false,
+                    "search": searchable,
                     "commentReplies": false,
                 },
                 "configured": true,
@@ -6399,6 +6402,27 @@ impl ShimState {
                     self.pending_bots = Some(bot);
                 }
             }
+            Some("projects_updated") => {
+                if let Some(projects) = value.get("projects").and_then(Value::as_array) {
+                    let incoming: Vec<Value> = projects.clone();
+                    for project in incoming {
+                        let id = project.get("id").and_then(Value::as_str).unwrap_or("");
+                        if id.is_empty() {
+                            continue;
+                        }
+                        match self
+                            .projects
+                            .iter_mut()
+                            .find(|known| known.get("id").and_then(Value::as_str) == Some(id))
+                        {
+                            Some(existing) => *existing = project,
+                            None => self.projects.push(project),
+                        }
+                    }
+                    self.refresh_default_project_identity();
+                    self.dirty_shell = true;
+                }
+            }
             Some("threads_changed") => {
                 let now = now_ms();
                 if let Some(summaries) = value.get("threads").and_then(Value::as_array) {
@@ -9246,5 +9270,71 @@ mod tests {
         assert_eq!(detail["commentCount"], 130, "total comment count survives paging");
         assert_eq!(detail["comments"].as_array().map(Vec::len), Some(1));
         assert_eq!(detail["commentsCursor"], "2");
+    }
+
+    #[test]
+    fn projects_updated_push_refreshes_identity_and_gitlab_issue_search_is_advertised() {
+        let hello = json!({
+            "project": { "id": "p1", "name": "GL", "root": "/work/gl" },
+            "projects": [{
+                "id": "p1", "title": "GL", "workspaceRoot": "/work/gl",
+                "repositoryIdentity": null
+            }],
+            "model": "m", "engine": "omo", "threads": []
+        });
+        let mut state = ShimState::new(&hello, "token");
+        assert!(state.projects[0]["repositoryIdentity"].is_null());
+        state.on_host_push(&json!({
+            "type": "projects_updated",
+            "projects": [{
+                "id": "p1", "title": "GL", "workspaceRoot": "/work/gl",
+                "repositoryIdentity": {
+                    "canonicalKey": "git.cold.test/acme/tool",
+                    "webUrl": "https://git.cold.test/acme/tool",
+                    "provider": "gitlab",
+                    "displayName": "acme/tool",
+                    "owner": "acme",
+                    "name": "tool"
+                }
+            }]
+        }));
+        assert_eq!(state.projects[0]["repositoryIdentity"]["provider"], "gitlab");
+        assert!(state.dirty_shell, "a fresh shell snapshot must be pushed after the refresh");
+        let snapshot = state.shell_event(1);
+        assert_eq!(
+            snapshot["snapshot"]["projects"][0]["repositoryIdentity"]["canonicalKey"],
+            "git.cold.test/acme/tool"
+        );
+
+        let list = build_issue_list(&json!({
+            "results": [{
+                "projectId": "p1", "projectTitle": "API", "repository": "acme/api",
+                "provider": "gitlab", "host": "gitlab.example.com",
+                "items": [{
+                    "number": 9, "title": "Unrelated title",
+                    "html_url": "https://gitlab.example.com/acme/api/-/issues/9",
+                    "state": "opened", "author": {"login": "ada"},
+                    "labels": [], "assignees": [], "comments": 0
+                }],
+                "nextCursor": null
+            }],
+            "errors": []
+        }));
+        assert_eq!(
+            list["trackers"][0]["capabilities"]["search"], true,
+            "GitLab server-side search must stop the UI dropping description-only matches"
+        );
+        assert_eq!(list["entries"][0]["title"], "Unrelated title");
+
+        let detail = build_pr_detail(&json!({
+            "ok": true, "provider": "gitlab", "projectId": "p1", "repository": "acme/api",
+            "host": "gitlab.example.com",
+            "data": {
+                "number": 3, "title": "Partial", "body": "", "url": "u",
+                "author": {"login": "ada"}, "state": "OPEN", "labels": [],
+                "reviewDecision": "REVIEW_REQUIRED", "statusCheckRollup": []
+            }
+        }));
+        assert_eq!(detail["reviewDecision"], "review-required");
     }
 }

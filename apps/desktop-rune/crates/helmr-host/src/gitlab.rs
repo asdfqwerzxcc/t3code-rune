@@ -246,6 +246,28 @@ pub fn parse_auth_status_hosts(text: &str) -> Vec<String> {
 
 static AUTH_HOSTS_CACHE: Mutex<Option<(Instant, Vec<String>)>> = Mutex::new(None);
 static AUTH_REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
+/// Serializes probes so a stale background refresh can never overwrite a newer explicit one.
+static AUTH_PROBE_LOCK: Mutex<()> = Mutex::new(());
+type AuthRefreshHook = Box<dyn Fn() + Send + Sync>;
+static AUTH_REFRESH_HOOK: Mutex<Option<AuthRefreshHook>> = Mutex::new(None);
+
+/// Registers the host callback run when a background or explicit auth probe changes the cached
+/// host list, so refreshed project identities can be pushed to connected clients.
+pub(crate) fn set_auth_refresh_hook(hook: impl Fn() + Send + Sync + 'static) {
+    *AUTH_REFRESH_HOOK.lock().unwrap_or_else(PoisonError::into_inner) = Some(Box::new(hook));
+}
+
+#[cfg(test)]
+fn clear_auth_refresh_hook() {
+    *AUTH_REFRESH_HOOK.lock().unwrap_or_else(PoisonError::into_inner) = None;
+}
+
+fn notify_auth_refresh() {
+    let guard = AUTH_REFRESH_HOOK.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(hook) = guard.as_ref() {
+        hook();
+    }
+}
 
 fn auth_status_hosts(bin: &str) -> Vec<String> {
     let cleared: Vec<(String, String)> =
@@ -275,7 +297,7 @@ pub(crate) fn authenticated_hosts() -> Vec<String> {
 }
 
 /// Runs a probe without holding the cache lock, so hot-path readers never wait on it.
-fn authenticated_hosts_with(probe: &dyn Fn() -> Vec<String>) -> Vec<String> {
+pub(crate) fn authenticated_hosts_with(probe: &dyn Fn() -> Vec<String>) -> Vec<String> {
     {
         let guard = AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some((at, hosts)) = guard.as_ref()
@@ -284,11 +306,24 @@ fn authenticated_hosts_with(probe: &dyn Fn() -> Vec<String>) -> Vec<String> {
             return hosts.clone();
         }
     }
+    let _probe = AUTH_PROBE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let previous = {
+        let guard = AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((at, hosts)) = guard.as_ref()
+            && at.elapsed() < AUTH_CACHE_TTL
+        {
+            return hosts.clone();
+        }
+        guard.as_ref().map(|(_, hosts)| hosts.clone())
+    };
     AUTH_REFRESH_IN_FLIGHT.store(true, Ordering::SeqCst);
     let hosts = probe();
     *AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner) =
         Some((Instant::now(), hosts.clone()));
     AUTH_REFRESH_IN_FLIGHT.store(false, Ordering::SeqCst);
+    if previous.as_deref() != Some(hosts.as_slice()) {
+        notify_auth_refresh();
+    }
     hosts
 }
 
@@ -304,10 +339,26 @@ pub(crate) fn cached_authenticated_hosts() -> Vec<String> {
     };
     if !fresh && !AUTH_REFRESH_IN_FLIGHT.swap(true, Ordering::SeqCst) {
         std::thread::spawn(|| {
+            let _probe = AUTH_PROBE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+            let still_fresh = {
+                let guard = AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.as_ref().is_some_and(|(at, _)| at.elapsed() < AUTH_CACHE_TTL)
+            };
+            if still_fresh {
+                AUTH_REFRESH_IN_FLIGHT.store(false, Ordering::SeqCst);
+                return;
+            }
             let hosts = auth_status_hosts(&glab_bin());
-            *AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner) =
-                Some((Instant::now(), hosts));
+            let previous = {
+                let mut guard = AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+                let previous = guard.as_ref().map(|(_, known)| known.clone());
+                *guard = Some((Instant::now(), hosts.clone()));
+                previous
+            };
             AUTH_REFRESH_IN_FLIGHT.store(false, Ordering::SeqCst);
+            if previous.as_deref() != Some(hosts.as_slice()) {
+                notify_auth_refresh();
+            }
         });
     }
     hosts
@@ -1922,9 +1973,15 @@ fn merge_request_approvals(
                 .collect()
         })
         .unwrap_or_default();
-    let approved =
-        !approvers.is_empty() || value.get("approved").and_then(Value::as_bool).unwrap_or(false);
-    Ok((Some(if approved { "APPROVED" } else { "" }), approvers))
+    // `approved` is authoritative: approvers may be present while more are still required.
+    let decision = match value.get("approved").and_then(Value::as_bool) {
+        Some(true) => Some("APPROVED"),
+        Some(false) if !approvers.is_empty() => Some("REVIEW_REQUIRED"),
+        Some(false) => None,
+        None if approvers.is_empty() => None,
+        None => Some("APPROVED"),
+    };
+    Ok((decision, approvers))
 }
 
 fn change_stats(changes: &Value) -> (u64, u64) {
@@ -4710,33 +4767,17 @@ mod tests {
 
     #[test]
     fn hot_path_never_waits_for_an_in_flight_auth_probe() {
-        {
-            let mut guard = AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-            *guard = Some((
-                Instant::now().checked_sub(Duration::from_secs(120)).unwrap_or_else(Instant::now),
-                Vec::new(),
-            ));
-        }
-        let started = std::sync::Arc::new(AtomicBool::new(false));
-        let started_in_probe = std::sync::Arc::clone(&started);
-        let probe = std::thread::spawn(move || {
-            authenticated_hosts_with(&|| {
-                started_in_probe.store(true, Ordering::SeqCst);
-                std::thread::sleep(Duration::from_millis(600));
-                vec!["git.acme.dev".to_string()]
-            })
-        });
-        while !started.load(Ordering::SeqCst) {
-            std::thread::sleep(Duration::from_millis(5));
-        }
+        // Holding the probe lock simulates a probe in flight without racing other tests.
+        let probe_guard = AUTH_PROBE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        *AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        AUTH_REFRESH_IN_FLIGHT.store(true, Ordering::SeqCst);
         let began = Instant::now();
         let cached = cached_authenticated_hosts();
         let elapsed = began.elapsed();
         assert!(elapsed < Duration::from_millis(250), "hot path waited {elapsed:?} on the probe");
         assert!(cached.is_empty());
-        let _ = probe.join();
-        *AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = None;
         AUTH_REFRESH_IN_FLIGHT.store(false, Ordering::SeqCst);
+        drop(probe_guard);
     }
 
     #[test]
@@ -4745,5 +4786,103 @@ mod tests {
         assert_eq!(change_stats(&changes), (2, 2));
         let plain = json!({"changes": [{"diff": "@@ -1,2 +1,3 @@\n a\n-b\n+c\n+d\n"}]});
         assert_eq!(change_stats(&plain), (2, 1));
+    }
+
+    #[test]
+    fn partial_approval_reports_review_required() {
+        let (dir, project) = gitlab_repo("partial", "https://gitlab.example.com/acme/api.git");
+        let mr =
+            r#"{"iid": 3, "web_url": "https://gitlab.example.com/acme/api/-/merge_requests/3"}"#;
+        let approvals = r#"{"approved": false, "approved_by": [{"user": {"username": "carol", "name": "Carol"}}], "approvals_required": 2}"#;
+        let run = view_fixture_runner(mr, "[]", Ok(approvals));
+        let reply = handle_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_pr_view", "projectId": "p1", "number": 3}),
+            &run,
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(
+            reply["data"]["reviewDecision"], "REVIEW_REQUIRED",
+            "approvers present while approved=false must not read as APPROVED"
+        );
+        assert_eq!(reply["data"]["reviews"][0]["author"]["login"], "carol");
+
+        let approved = r#"{"approved": true, "approved_by": [{"user": {"username": "carol"}}], "approvals_required": 1}"#;
+        let run = view_fixture_runner(mr, "[]", Ok(approved));
+        let reply = handle_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_pr_view", "projectId": "p1", "number": 3}),
+            &run,
+        );
+        assert_eq!(reply["data"]["reviewDecision"], "APPROVED");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cold_start_unlabelled_identity_recovers_when_auth_refresh_fires_the_hook() {
+        *AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let dir = scratch("cold-identity");
+        git(&dir, &["init"]);
+        git(&dir, &["remote", "add", "origin", "https://git.cold.test/acme/tool.git"]);
+        // Cold cache: the hot path answers null without blocking, and starts a background refresh.
+        assert!(crate::forge::repository_identity_for(&dir).is_none());
+        for _ in 0..400 {
+            if !AUTH_REFRESH_IN_FLIGHT.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        *AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+
+        let fired = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let pushed = std::sync::Arc::new(Mutex::new(Value::Null));
+        let hook_dir = dir.clone();
+        let hook_fired = std::sync::Arc::clone(&fired);
+        let hook_pushed = std::sync::Arc::clone(&pushed);
+        set_auth_refresh_hook(move || {
+            hook_fired.fetch_add(1, Ordering::SeqCst);
+            // This is what the host broadcasts after the background probe stores its hosts.
+            *hook_pushed.lock().unwrap_or_else(PoisonError::into_inner) =
+                crate::forge::repository_identity_for(&hook_dir).unwrap_or(Value::Null);
+        });
+
+        let hosts = authenticated_hosts_with(&|| vec!["git.cold.test".to_string()]);
+        assert_eq!(hosts, vec!["git.cold.test".to_string()]);
+        assert!(fired.load(Ordering::SeqCst) >= 1, "refresh hook must push refreshed summaries");
+        assert_eq!(pushed.lock().unwrap()["provider"], "gitlab");
+        assert_eq!(pushed.lock().unwrap()["canonicalKey"], "git.cold.test/acme/tool");
+
+        // After the warm cache, the hot path resolves the same identity synchronously.
+        let identity = crate::forge::repository_identity_for(&dir).unwrap();
+        assert_eq!(identity["provider"], "gitlab");
+        assert_eq!(identity["canonicalKey"], "git.cold.test/acme/tool");
+        clear_auth_refresh_hook();
+        *AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_search_sends_the_query_and_keeps_description_only_matches() {
+        let (dir, project) = gitlab_repo("issue-search", "https://gitlab.example.com/acme/api.git");
+        let calls = std::sync::Mutex::new(Vec::<String>::new());
+        let run = |_root: &Path, _host: &str, req: &GlabRequest| -> Result<String, GlabFailure> {
+            if req.path.starts_with("projects/acme%2Fapi/issues?") {
+                calls.lock().unwrap().push(req.path.to_string());
+                // GitLab matched this on its description though the title lacks the query.
+                return Ok(r#"[{"iid": 9, "title": "Unrelated title", "description": "needle appears only here", "web_url": "https://gitlab.example.com/acme/api/-/issues/9", "state": "opened"}]"#.to_string());
+            }
+            Err(GlabFailure::new("not-found", "no fixture"))
+        };
+        let reply = handle_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_issue_list", "state": "open", "query": "needle", "limit": 10}),
+            &run,
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        let path = calls.lock().unwrap().first().cloned().unwrap_or_default();
+        assert!(path.contains("search=needle"), "host performs server-side search: {path}");
+        assert_eq!(reply["results"][0]["items"][0]["number"], 9);
+        assert_eq!(reply["results"][0]["provider"], "gitlab");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
