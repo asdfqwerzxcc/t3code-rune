@@ -4,6 +4,19 @@ Re-scoped review card on the existing T3 Question/QuestionOption card and the sh
 (`timeline-user`), base `abaa948`, local fork only. No Threadbear, GitLab, Dori or OpenCode server
 is required. Nothing here touches Git approval or Git state.
 
+## Scope and non-claims
+
+This evidence covers **component and protocol-level behavior**, not a live-product run:
+
+- Every PNG capture comes from the example scene binaries `requests-scene` or
+  `timeline-cards-scene`, using in-process stand-in servers and synthetic PNG shots. They are
+  component-rendering evidence, not captures of the built `t3code` desktop app.
+- The host+shim integration harness starts the compiled `helmr-host` and `helmr-t3shim` binaries,
+  but OmO is a JSONL stand-in (`fake-omo.ts`). It does **not** run the real OmO model/CLI.
+- The real built `t3code` app path, real OmO emitting this review schema, and real OmO accepting
+  the converted `{selected, text, notes, none}` answer are **unverified** (see Unverified / limits).
+  No live-product behavior is claimed here.
+
 ## What changed
 
 - `store/src/model/item.rs`: `Question.version` (card version id); `QuestionOption.shots`
@@ -64,14 +77,15 @@ is required. Nothing here touches Git approval or Git state.
 - Fixtures/scenes: `store::fixtures::review` (`fixtures.review`, `fixtures::review_version`,
   `review_single_select`, `review_two_questions`), `requests-scene` `SCENE=review` (synthetic PNG
   shots over loopback HTTP, `STALE=1`, `T3_MODE`), `timeline-cards-scene` `SCENE=requests` item
-  `request-review` and the stateful `SCENE=review-flow` (real `answer_questions` RPC submit ->
-  server answer -> close/reopen fresh subscription -> read-only card, then a refused resubmit).
+  `request-review` and the stateful `SCENE=review-flow` (production `answer_questions` call path ->
+  stand-in server answer -> close/reopen fresh subscription -> read-only card, then a refused
+  resubmit).
 
 ## Tests (command and result)
 
 ```
 cd apps/desktop-rune
-CARGO_TARGET_DIR=C:/Users/USER/.dori/repos/t3code-rune/apps/desktop-rune/target \
+CARGO_TARGET_DIR=<target-dir> \
   cargo +stable-x86_64-pc-windows-gnu test --offline \
   -p t3-store -p t3-requests -p t3-timeline-cards -p helmr-host -p helmr-t3shim
 ```
@@ -80,7 +94,7 @@ Result (`test-run.log`, `TEST_EXIT=0`):
 
 | crate / target | result |
 | --- | --- |
-| `helmr-host` (bin) | 76 passed, 0 failed |
+| `helmr-host` (bin) | 77 passed, 0 failed |
 | `helmr-t3shim` (bin) | 34 passed, 0 failed |
 | `t3-requests` (lib) | 30 passed, 0 failed |
 | `t3-requests` `tests/review.rs` (Rune `Runtime`) | 8 passed, 0 failed |
@@ -123,7 +137,7 @@ New tests by invariant:
 - Reconnect/reopen persistence (finding 2): `a_submitted_review_survives_a_host_restart_and_reopen`
   (host: `review-history.json` written, reloaded in a new `Core`, returned as `reviewHistory` in
   the thread detail, duplicate decide refused), `a_review_submit_through_the_shim_survives_reconnect_and_refuses_a_resubmit`
-  (shim: submit through the real `orchestration.dispatchCommand` request path against a loopback
+  (shim: submit through the shim's `orchestration.dispatchCommand` request path against a loopback
   host, second submit refused with `this review card was already submitted`, and a cold `ShimState`
   hydrates the read-only item + once-only marker from host detail and refuses both a replayed
   dialog and a resubmit), and the stateful UI capture `review-reopen-light/dark.png`.
@@ -144,13 +158,13 @@ Second gate findings (round 2):
   `multi_select`/`allow_custom_answer`, a string option, and an `attachment_id` shot, then restarts
   `Core` and asserts camelCase `multiSelect`/`allowCustomAnswer`, object option, and `attachmentId`
   in `review-history.json`; the shim restart test hydrates raw questions and asserts the same.
-- Real host+shim integration (3): `review-integration.ts` with `fake-omo.ts` + `fake-omo.cmd`
-  starts the real `helmr-host.exe` (engine=omo, `--omo-bin fake-omo.cmd`) and real
+- Host+shim protocol integration with fake OmO (3): `review-integration.ts` with `fake-omo.ts` +
+  `fake-omo.cmd` starts the compiled `helmr-host.exe` (engine=omo, `--omo-bin fake-omo.cmd`) and
   `helmr-t3shim.exe`, drives the shim WebSocket RPC (`message.dispatch`, subscription,
   `runtime-request.respond`), and runs v2 -> same-id v3 reissue -> stale v2 refused -> v3 accepted
   once -> duplicate refused -> host+shim process restart -> read-only item restored with normalized
-  questions; log in `integration-review.log` (`INTEGRATION_EXIT=0`, `INTEGRATION PASS`). Scene
-  captures remain supplemental rendering evidence.
+  questions; log in `integration-review.log` (`INTEGRATION_EXIT=0`, `INTEGRATION PASS`). OmO is a
+  stand-in, not the real OmO; scene captures remain supplemental rendering evidence.
 - Single-select no auto-submit (4): `a_single_select_review_choice_waits_for_submit` (answer unit,
   `settles` false — fails on pre-fix code) and `a_single_select_review_option_does_not_auto_submit`
   (Rune runtime: clicking `option-0` keeps the card open, reveals `note-design-0` and the
@@ -176,9 +190,24 @@ Third gate findings (round 3):
 - Padded label-only options (3): normalizers in host and shim assign the trimmed label as `value`;
   `a_padded_label_only_option_uses_its_trimmed_value_everywhere` (client), shim rule test
   (canonical pick accepted, raw padded pick rejected, explicit `" c "` kept exact), timeline
-  `option_key` test, host reissue test with `" B. One picker "`, and the real integration
-  `fake-omo.ts` question now uses the padded string option and asserts `label=" B. One picker "`,
-  `value="B. One picker"`. 
+  `option_key` test, host reissue test with `" B. One picker "`, and the integration
+  `fake-omo.ts` question uses the padded string option and asserts `label=" B. One picker "`,
+  `value="B. One picker"`.
+
+Fourth gate findings (round 4):
+
+- Evidence scope (1): this README rescopes all evidence to component/protocol-level behavior and
+  documents the built `t3code` app + real OmO path as unverified; no live-product claim remains.
+- Malformed history load (2) and legacy migration (3):
+  `load_review_history_skips_malformed_and_drops_entries_without_thread_id` (host: non-object
+  entries are skipped/logged without panicking; a legacy dialog-keyed entry with `threadId`
+  migrates to its `(thread, dialog)` key and gains `dialogId`; an entry without `threadId` is
+  dropped/logged).
+- Scoped no-dialog fallback (4): the two-thread host test also asserts a thread with no history
+  and no pending dialog gets `no pending dialog` (not another thread's `already submitted`) for a
+  shared dialog id.
+- Sanitized evidence (5): all evidence logs in the final tree redact local device id, machine
+  name, fingerprint, and user/worktree/temp paths; test and failure lines remain readable.
 - Separate from Git approval: host test asserts projects/threads/`pending_feedback` unchanged;
   the only dispatched command in captures is `runtime-request.respond` (see capture logs).
 - Missing asset: scene shot `c-missing` returns HTTP 404; card shows `Image unavailable`
@@ -192,12 +221,12 @@ Built and run from the crate scenes with the Rune headless snapshot tool (`--rea
 
 ```
 cd apps/desktop-rune
-CARGO_TARGET_DIR=C:/Users/USER/.dori/repos/t3code-rune/apps/desktop-rune/target \
+CARGO_TARGET_DIR=<target-dir> \
   cargo +stable-x86_64-pc-windows-gnu build --offline \
   -p t3-requests --example requests-scene -p t3-timeline-cards --example timeline-cards-scene
 cd crates/requests/evidence
-EXE=C:/Users/USER/.dori/repos/t3code-rune/apps/desktop-rune/target/debug/examples/requests-scene.exe
-TEXE=C:/Users/USER/.dori/repos/t3code-rune/apps/desktop-rune/target/debug/examples/timeline-cards-scene.exe
+EXE=<target-dir>/debug/examples/requests-scene.exe
+TEXE=<target-dir>/debug/examples/timeline-cards-scene.exe
 T3_MODE=light SCENE=review "$EXE" --realtime --at 2.5 --snap review-light.png 2> capture-light.log
 T3_MODE=dark  SCENE=review "$EXE" --realtime --at 2.5 --snap review-dark.png 2> capture-dark.log
 T3_MODE=light SCENE=review "$EXE" --realtime --script review-draft.json --at 4.0 --snap review-draft-light.png 2> capture-draft-light.log
@@ -221,10 +250,10 @@ T3_MODE=dark  SCENE=review-flow "$TEXE" --realtime --script review-reopen.json -
 | `review-stale-light.png` | STALE=1: server moved to v3, first submit refused with `stale review card: this card is at version v3, but the answer was written for v2`, stale banner shown, B pick and note kept, error line visible |
 | `review-missing-light.png` | viewer opened on the 404 shot: `C updated (2/2)`, `This image could not be loaded.`, Retry |
 | `review-history-light.png`, `review-history-dark.png` | answered review in the timeline, read-only: v2 + Read-only chips, picked B with check, comments, shot thumbnails (static fixture) |
-| `review-reopen-light.png`, `review-reopen-dark.png` | stateful `review-flow`: submit B + per-choice note through the real `answer_questions` RPC, reopen the thread on a fresh subscription, expand the read-only timeline card (v2 + Read-only, B checked, note + shared comment, thumbnails), then attempt a resubmit which the server refuses |
+| `review-reopen-light.png`, `review-reopen-dark.png` | stateful `review-flow` scene (stand-in server): submit B + per-choice note through the production `answer_questions` call path, reopen the thread on a fresh subscription, expand the read-only timeline card (v2 + Read-only, B checked, note + shared comment, thumbnails), then attempt a resubmit which the stand-in server refuses |
 
 Capture logs: `capture-*.log` (Rune frame stats + `SENT`/`REVIEW submit` lines).
-`capture-reopen-light.log` / `capture-reopen-dark.log` show the real sequence:
+`capture-reopen-light.log` / `capture-reopen-dark.log` show the logged sequence:
 `REVIEW ui submit` -> `REVIEW submit {...picked:["B"]...notes:{"B":...}}` -> `REVIEW ui submit ok=true`
 -> `REOPEN close/open thread=crew` -> a fresh subscription renders the read-only card ->
 `REVIEW ui resubmit` -> `REVIEW refused duplicate` -> `REVIEW ui resubmit ok=false`.
@@ -291,7 +320,7 @@ showing the empty composer) and removed as uninformative; `capture-submit-light.
    thumbnail label was `Preview A desktop` instead of the alt text; cancelled host decide wrote a
    `review_history` entry with `answers: null`; host review history vanished after a restart.
 9. Round 2 compile: the new shim hydration test compared `item.id` with `Option<String>` from
-   `on_dialog`; fixed to `item_id.as_deref()`, test suites green. The real integration harness first
+   `on_dialog`; fixed to `item_id.as_deref()`, test suites green. The integration harness first
    passed on its first run after the fixes (`STEP 1..7 ok`, `INTEGRATION PASS`, `INTEGRATION_EXIT=0`).
 10. Round 2 failing-first (`failing-first-round2.log`, against `3eba728`): host reissue test saw
     two pending dialogs (`left: 2, right: 1`); deletion test failed `delete_thread forgets the
@@ -312,37 +341,42 @@ showing the empty composer) and removed as uninformative; `capture-submit-light.
     instead of `"A"` for a padded label-only option; shim rule test saw `Null` instead of
     `"A"` for the normalized label-only value; host probe for thread B sharing thread A's dialog
     id returned `Err("this review card was already submitted")`.
+13. Round 4 rework: the first full test link failed with `No space left on device` on the shared
+    cargo target; removing its `debug/incremental` cache freed ~9.8G, then the full suite and
+    integration reran green. Evidence logs were re-sanitized after the final runs.
 
-## Real host+shim integration (round 2)
+## Host+shim protocol integration with fake OmO (round 2/3)
 
 `integration-review.log` is produced by the automated Bun harness `review-integration.ts` using
-`fake-omo.ts` through `fake-omo.cmd` as an OmO-style JSONL dialog source:
+`fake-omo.ts` through `fake-omo.cmd` as an OmO-style JSONL dialog source (not the real OmO):
 
 ```
 cd apps/desktop-rune
-CARGO_TARGET_DIR=C:/Users/USER/.dori/repos/t3code-rune/apps/desktop-rune/target \
+CARGO_TARGET_DIR=<target-dir> \
   cargo +stable-x86_64-pc-windows-gnu build --offline -p helmr-host -p helmr-t3shim
 cd crates/requests/evidence
-HELMR_BIN_DIR=C:/Users/USER/.dori/repos/t3code-rune/apps/desktop-rune/target/debug \
+HELMR_BIN_DIR=<target-dir>/debug \
   bun review-integration.ts > integration-review.log 2>&1
 ```
 
-The harness runs the real host and shim binaries; it verifies the v3 reissue, stale v2 refusal,
-once-only v3 submit, normalized `review-history.json` stored under its `(thread, dialog)` key,
-full host+shim restart rehydration, and refusal after restart. Its fake OmO question also carries
-a padded label-only string option (`" B. One picker "`) and the harness checks the normalized
-`label`/`value`. The scene captures (`requests-scene`, `timeline-cards-scene`) stay as
-supplemental component-rendering evidence.
+The harness runs the compiled host and shim binaries; it verifies the v3 reissue, stale v2
+refusal, once-only v3 submit, normalized `review-history.json` stored under its
+`(thread, dialog)` key, full host+shim restart rehydration, and refusal after restart. Its fake
+OmO question also carries a padded label-only string option (`" B. One picker "`) and the harness
+checks the normalized `label`/`value`. The scene captures (`requests-scene`,
+`timeline-cards-scene`) stay as supplemental component-rendering evidence.
 
 ## Unverified / limits
 
-- The real OmO `question` dialog path for review cards was not exercised with the real OmO
-  model/CLI; the integration harness uses a fake OmO speaking the same JSONL RPC protocol. OmO
-  accepting the extra `notes`/`none` fields is unverified.
+- The built `t3code` desktop app was not run against the real OmO engine. Every PNG capture is
+  from the example scene binaries with stand-in servers; the integration harness uses a fake OmO
+  speaking the same JSONL RPC protocol. Whether real OmO emits this review schema or accepts the
+  converted `{selected, text, notes, none}` answer (especially `notes`/`none`) is **unverified**.
 - Review history and once-only markers now persist across a host restart (`review-history.json`)
   and are rehydrated into a restarted shim from thread detail `reviewHistory`; covered by host and
-  shim tests plus the stateful UI reopen capture. Other shim state (non-review items, pending
+  shim tests plus the stateful scene reopen capture. Other shim state (non-review items, pending
   dialogs) is still rebuilt from the host as before; a restart with a still-pending review dialog
-  was not captured in the real UI.
+  was not exercised in the built `t3code` app.
 - Clippy and the packaged `t3code` desktop binary were not run; see item 6 above. The whole
-  workspace passes `cargo check`.
+  workspace passes `cargo check`. Failing-first logs are sanitized in the final tree; earlier git
+  commits still contain the original unsanitized logs because commit history is kept as required.

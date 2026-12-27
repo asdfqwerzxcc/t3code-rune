@@ -1,7 +1,7 @@
 === Failing-first: finding 3 (requests answer notes) against pre-fix 5b3ce1a answer.rs ===
-   Compiling t3-requests v0.1.0 (C:\Users\USER\.dori\worktrees\helmr-design-review-fix\apps\desktop-rune\crates\requests)
+   Compiling t3-requests v0.1.0 (<worktree>\apps\desktop-rune\crates\requests)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 35.24s
-     Running unittests src\lib.rs (C:/Users/USER/.dori/repos/t3code-rune/apps/desktop-rune/target\debug\build\t3-requests/ccd6717a29d9b54f\out\t3_requests-ccd6717a29d9b54f.exe)
+     Running unittests src\lib.rs (<target-repo>/apps/desktop-rune/target\debug\build\t3-requests/ccd6717a29d9b54f\out\t3_requests-ccd6717a29d9b54f.exe)
 
 running 1 test
 test answer::tests::notes_for_unpicked_choices_or_after_none_are_not_sent ... FAILED
@@ -25,9 +25,9 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 26 filtered out;
 error: test failed, to rerun pass `-p t3-requests --lib`
 
 === Failing-first: finding 1 (shim review answer validation) against pre-fix 5b3ce1a helmr-t3shim ===
-   Compiling helmr-t3shim v0.1.0 (C:\Users\USER\.dori\worktrees\helmr-design-review-fix\apps\desktop-rune\crates\helmr-t3shim)
+   Compiling helmr-t3shim v0.1.0 (<worktree>\apps\desktop-rune\crates\helmr-t3shim)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 4.57s
-     Running unittests src\main.rs (C:/Users/USER/.dori/repos/t3code-rune/apps/desktop-rune/target\debug\build\helmr-t3shim/807b69d0deee4c5d\out\helmr_t3shim-807b69d0deee4c5d.exe)
+     Running unittests src\main.rs (<target-repo>/apps/desktop-rune/target\debug\build\helmr-t3shim/807b69d0deee4c5d\out\helmr_t3shim-807b69d0deee4c5d.exe)
 
 running 1 test
 test tests::failing_first_review_validation_bypass ... FAILED
@@ -49,9 +49,9 @@ test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 31 filtered out;
 error: test failed, to rerun pass `-p helmr-t3shim --bin helmr-t3shim`
 
 === Failing-first: findings 2 & 6 (host persistence, cancelled history) against pre-fix 5b3ce1a helmr-host ===
-   Compiling helmr-host v0.1.0 (C:\Users\USER\.dori\worktrees\helmr-design-review-fix\apps\desktop-rune\crates\helmr-host)
+   Compiling helmr-host v0.1.0 (<worktree>\apps\desktop-rune\crates\helmr-host)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 7.98s
-     Running unittests src\main.rs (C:/Users/USER/.dori/repos/t3code-rune/apps/desktop-rune/target\debug\build\helmr-host/4b54522d51247001\out\helmr_host-4b54522d51247001.exe)
+     Running unittests src\main.rs (<target-repo>/apps/desktop-rune/target\debug\build\helmr-host/4b54522d51247001\out\helmr_host-4b54522d51247001.exe)
 
 running 2 tests
 test tests::failing_first_cancelled_review_writes_history ... FAILED
@@ -60,7 +60,7 @@ test tests::failing_first_review_history_is_in_memory_only ... FAILED
 failures:
 
 ---- tests::failing_first_cancelled_review_writes_history stdout ----
-helmr-host: created local device identity id=dev-01de2efb604e578d80ec79162157d8f7 name=LAPTOP-R4SKBCBU fingerprint=8365 44A8 5F15 A7B7 281B BB3C 15A4 E7E1
+helmr-host: created local device identity [redacted]
 helmr-host: event {"type":"event","threadId":"thr-ff","event":{"type":"dialog","dialogId":"dialog-ff","method":"question","title":"Design review","message":null,"options":[],"requestId":null,"toolCallId":null,"questions":[{"id":"design","header":"Design","question":"Pick","version":"v2","multiSelect":true,"options":[{"label":"A","value":"A"}]}],"placeholder":null,"prefill":null,"secret":null,"permissionRequest":null}}
 helmr-host: event {"type":"event","threadId":"thr-ff","event":{"type":"dialog_closed","dialogId":"dialog-ff"}}
 
@@ -69,7 +69,7 @@ a cancelled card must not be recorded: {"dialog-ff": Object {"version": String("
 note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
 
 ---- tests::failing_first_review_history_is_in_memory_only stdout ----
-helmr-host: created local device identity id=dev-7273cb890e8ddafb0977689b86815765 name=LAPTOP-R4SKBCBU fingerprint=9290 AB84 327B 5D1A 0EC6 1168 DBC5 4F69
+helmr-host: created local device identity [redacted]
 helmr-host: event {"type":"event","threadId":"thr-ff","event":{"type":"dialog","dialogId":"dialog-ff","method":"question","title":"Design review","message":null,"options":[],"requestId":null,"toolCallId":null,"questions":[{"id":"design","header":"Design","question":"Pick","version":"v2","multiSelect":true,"options":[{"label":"A","value":"A"}]}],"placeholder":null,"prefill":null,"secret":null,"permissionRequest":null}}
 helmr-host: event {"type":"event","threadId":"thr-ff","event":{"type":"dialog_closed","dialogId":"dialog-ff"}}
 
@@ -86,9 +86,9 @@ test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 71 filtered out;
 error: test failed, to rerun pass `-p helmr-host --bin helmr-host`
 
 === Failing-first: findings 4, 5 & 7 (shot alt label, stale multi-question render, single-select None) against pre-fix 5b3ce1a requests/question.rs ===
-   Compiling t3-requests v0.1.0 (C:\Users\USER\.dori\worktrees\helmr-design-review-fix\apps\desktop-rune\crates\requests)
+   Compiling t3-requests v0.1.0 (<worktree>\apps\desktop-rune\crates\requests)
     Finished `test` profile [unoptimized + debuginfo] target(s) in 19.66s
-     Running tests\review.rs (C:/Users/USER/.dori/repos/t3code-rune/apps/desktop-rune/target\debug\build\t3-requests/55cb6391fb375483\out\review-55cb6391fb375483.exe)
+     Running tests\review.rs (<target-repo>/apps/desktop-rune/target\debug\build\t3-requests/55cb6391fb375483\out\review-55cb6391fb375483.exe)
 
 running 6 tests
 test a_new_multi_question_version_renders_counts_immediately ... FAILED

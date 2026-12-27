@@ -1421,21 +1421,36 @@ impl Core {
         let Ok(bytes) = std::fs::read(&path) else { return };
         match serde_json::from_slice::<HashMap<String, Value>>(&bytes) {
             Ok(history) => {
-                // Also migrate older dialog-id-keyed files to (thread, dialog) keys.
-                self.review_history = history
-                    .into_iter()
-                    .map(|(key, mut entry)| {
-                        let thread_id =
-                            entry.get("threadId").and_then(Value::as_str).unwrap_or("").to_string();
-                        let dialog_id = entry
-                            .get("dialogId")
-                            .and_then(Value::as_str)
-                            .map(str::to_string)
-                            .unwrap_or(key);
-                        entry["dialogId"] = json!(dialog_id);
-                        (review_history_key(&thread_id, &dialog_id), entry)
-                    })
-                    .collect();
+                // Migrate older dialog-id-keyed and malformed entries without panicking.
+                let mut loaded = HashMap::new();
+                for (key, mut entry) in history {
+                    let Some(object) = entry.as_object_mut() else {
+                        eprintln!(
+                            "helmr-host: skipping malformed review history entry {key}: not an object"
+                        );
+                        continue;
+                    };
+                    let Some(thread_id) = object
+                        .get("threadId")
+                        .and_then(Value::as_str)
+                        .filter(|thread| !thread.trim().is_empty())
+                        .map(str::to_string)
+                    else {
+                        eprintln!(
+                            "helmr-host: dropping review history entry {key}: missing threadId"
+                        );
+                        continue;
+                    };
+                    let dialog_id = object
+                        .get("dialogId")
+                        .and_then(Value::as_str)
+                        .filter(|dialog| !dialog.trim().is_empty())
+                        .map(str::to_string)
+                        .unwrap_or(key);
+                    object.insert("dialogId".into(), json!(dialog_id));
+                    loaded.insert(review_history_key(&thread_id, &dialog_id), entry);
+                }
+                self.review_history = loaded;
             }
             Err(error) => {
                 eprintln!("helmr-host: cannot read review history {}: {error}", path.display())
@@ -1815,10 +1830,15 @@ impl Core {
                 })
         });
         let Some(index) = index else {
-            let already = self
-                .review_history
-                .values()
-                .any(|entry| entry.get("dialogId").and_then(Value::as_str) == Some(dialog_id));
+            let already = match requested_thread {
+                Some(thread) => {
+                    self.review_history.contains_key(&review_history_key(thread, dialog_id))
+                }
+                None => self
+                    .review_history
+                    .values()
+                    .any(|entry| entry.get("dialogId").and_then(Value::as_str) == Some(dialog_id)),
+            };
             if already {
                 return Err("this review card was already submitted".into());
             }
@@ -6135,6 +6155,14 @@ mod tests {
             "reviewAnswers": answer("again")
         }));
         assert!(duplicate.unwrap_err().contains("already submitted"));
+        // A thread with no history and no pending dialog must not inherit another thread's
+        // already-submitted answer for the same dialog id.
+        let unrelated = core.decide(&json!({
+            "dialogId": "dialog-shared", "threadId": "thr-other", "cardVersion": "v2",
+            "reviewAnswers": answer("other")
+        }));
+        let error = unrelated.unwrap_err();
+        assert!(error.contains("no pending dialog"), "{error}");
 
         let reopened = Core::new(make_options());
         assert_eq!(reopened.review_history.len(), 2);
@@ -6149,6 +6177,53 @@ mod tests {
             reopened.thread_detail(index_b)["reviewHistory"]["dialog-shared"]["answers"]["design"]
                 ["comment"],
             "from b"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn load_review_history_skips_malformed_and_drops_entries_without_thread_id() {
+        let base = std::env::temp_dir().join(format!(
+            "helmr-host-review-load-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let state_dir = base.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let file = json!({
+            "legacy-dialog": {
+                "version": "v2", "answers": { "design": { "version": "v2", "picked": ["A"] } },
+                "submittedAt": 123, "questions": [], "threadId": "thr-legacy"
+            },
+            "no-thread": {
+                "version": "v2", "answers": {}, "submittedAt": 124, "questions": []
+            },
+            "non-object-number": 1,
+            "non-object-array": [],
+            "scoped": {
+                "dialogId": "dialog-new", "threadId": "thr-new", "version": "v3",
+                "answers": {}, "submittedAt": 125, "questions": []
+            }
+        });
+        std::fs::write(
+            state_dir.join("review-history.json"),
+            serde_json::to_vec_pretty(&file).unwrap(),
+        )
+        .unwrap();
+        let mut opts = test_options("review-load");
+        opts.state_dir = state_dir;
+        opts.no_seed_thread = true;
+        let core = Core::new(opts);
+        assert_eq!(core.review_history.len(), 2, "malformed and threadless entries are skipped");
+        let legacy = core
+            .review_history
+            .get(&review_history_key("thr-legacy", "legacy-dialog"))
+            .expect("legacy dialog-keyed entry migrated under its thread");
+        assert_eq!(legacy["dialogId"], "legacy-dialog");
+        assert_eq!(legacy["threadId"], "thr-legacy");
+        assert!(
+            core.review_history.contains_key(&review_history_key("thr-new", "dialog-new")),
+            "a scoped entry loads under its thread and dialog"
         );
         let _ = std::fs::remove_dir_all(&base);
     }

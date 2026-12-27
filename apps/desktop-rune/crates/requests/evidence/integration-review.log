@@ -6,7 +6,7 @@ STEP 5 ok: review history persisted normalized under (thread, dialog) key
 STEP 6 ok: full host+shim restart restores read-only review history with normalized questions
 STEP 7 ok: submit after restart refused: no pending permission request with that id
 INTEGRATION PASS
-HOST: helmr-host listening on 127.0.0.1:64639 (tcp) engine=omo state=C:\Users\USER\AppData\Local\Temp\helmr-review-integration-21604-1798396078181\state
-SHIM: helmr-t3shim listening on http://127.0.0.1:64641
-HOST: helmr-host listening on 127.0.0.1:52858 (tcp) engine=omo state=C:\Users\USER\AppData\Local\Temp\helmr-review-integration-21604-1798396078181\state
-SHIM: helmr-t3shim listening on http://127.0.0.1:52860
+HOST: helmr-host listening on 127.0.0.1:63691 (tcp) engine=omo state=<tmp>/helmr-review-integration\state
+SHIM: helmr-t3shim listening on http://127.0.0.1:63693
+HOST: helmr-host listening on 127.0.0.1:63695 (tcp) engine=omo state=<tmp>/helmr-review-integration\state
+SHIM: helmr-t3shim listening on http://127.0.0.1:63697

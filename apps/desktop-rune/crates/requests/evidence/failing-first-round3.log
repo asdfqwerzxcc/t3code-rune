@@ -66,7 +66,7 @@ test tests::failing_first_shared_dialog_id_blocked_by_other_thread_history ... F
 failures:
 
 ---- tests::failing_first_shared_dialog_id_blocked_by_other_thread_history stdout ----
-helmr-host: created local device identity id=dev-2c015f4ed942ffac7e2015fae2835062 name=LAPTOP-R4SKBCBU fingerprint=6ABA 50A1 00FB 9AF6 D3BB C1BA FFD1 BEA8
+helmr-host: created local device identity [redacted]
 helmr-host: event {"type":"event","threadId":"thr-b","event":{"type":"dialog","dialogId":"dialog-shared","method":"question","title":"Design review","message":null,"options":[],"requestId":null,"toolCallId":null,"questions":[{"id":"design","header":"Design","question":"Pick","version":"v2","multiSelect":true,"options":[{"label":"A","value":"A"}]}],"placeholder":null,"prefill":null,"secret":null,"permissionRequest":null}}
 
 thread 'tests::failing_first_shared_dialog_id_blocked_by_other_thread_history' (8756) panicked at crates\helmr-host\src\main.rs:6132:9:

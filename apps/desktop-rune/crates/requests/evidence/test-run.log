@@ -1,8 +1,9 @@
-   Compiling helmr-host v0.1.0 (C:\Users\USER\.dori\worktrees\helmr-design-review-fix\apps\desktop-rune\crates\helmr-host)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.32s
-     Running unittests src\main.rs (C:/Users/USER/.dori/repos/t3code-rune/apps/desktop-rune/target\debug\build\helmr-host/3a5dfaa7b77afb27\out\helmr_host-3a5dfaa7b77afb27.exe)
+   Compiling t3-requests v0.1.0 (<worktree>\apps\desktop-rune\crates\requests)
+   Compiling t3-timeline-cards v0.1.0 (<worktree>\apps\desktop-rune\crates\timeline-cards)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1m 38s
+     Running unittests src\main.rs (<target-repo>/apps/desktop-rune/target\debug\build\helmr-host/3a5dfaa7b77afb27\out\helmr_host-3a5dfaa7b77afb27.exe)
 
-running 76 tests
+running 77 tests
 test device_pair::tests::code_expires_after_ttl ... ok
 test device_pair::tests::discovery_ignores_self_port_reset_and_collects_remote_announce ... ok
 test device_pair::tests::e2ee_round_trip_rejects_tamper_and_replay ... ok
@@ -56,6 +57,7 @@ test tests::dori_thread_persists_message_times_in_order_across_restart ... ok
 test tests::dori_unread_counts_real_replies_until_thread_visit_and_persists ... ok
 test tests::late_abort_response_does_not_end_a_new_turn ... ok
 test tests::late_idle_from_the_previous_turn_does_not_end_a_new_turn ... ok
+test tests::load_review_history_skips_malformed_and_drops_entries_without_thread_id ... ok
 test tests::local_queue_keeps_per_item_settings_held_state_and_durability ... ok
 test tests::no_seed_starts_with_no_threads ... ok
 test tests::project_delete_removes_owned_threads_persists_registry_and_switches_default ... ok
@@ -80,9 +82,9 @@ test worktree::tests::cleanup_refuses_dirty_keeps_branch_and_removes_only_clean_
 test worktree::tests::creates_real_worktree_with_branch_and_validates_existing_and_errors ... ok
 test worktree::tests::start_from_origin_fetches_real_remote_commit_and_refuses_missing_or_broken_origin ... ok
 
-test result: ok. 76 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 26.31s
+test result: ok. 77 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 27.10s
 
-     Running unittests src\main.rs (C:/Users/USER/.dori/repos/t3code-rune/apps/desktop-rune/target\debug\build\helmr-t3shim/1314dc71cd1ef4d4\out\helmr_t3shim-1314dc71cd1ef4d4.exe)
+     Running unittests src\main.rs (<target-repo>/apps/desktop-rune/target\debug\build\helmr-t3shim/1314dc71cd1ef4d4\out\helmr_t3shim-1314dc71cd1ef4d4.exe)
 
 running 34 tests
 test tests::a_cancelled_review_closes_read_only_without_an_answer ... ok
@@ -120,9 +122,9 @@ test tests::thread_visit_moves_the_read_marker_forward_only ... ok
 test tests::tool_and_run_events_queue_deltas_instead_of_thread_snapshots ... ok
 test tests::wire_timestamps_parse_iso_and_numbers ... ok
 
-test result: ok. 34 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
+test result: ok. 34 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
 
-     Running unittests src\lib.rs (C:/Users/USER/.dori/repos/t3code-rune/apps/desktop-rune/target\debug\build\t3-requests/ccd6717a29d9b54f\out\t3_requests-ccd6717a29d9b54f.exe)
+     Running unittests src\lib.rs (<target-repo>/apps/desktop-rune/target\debug\build\t3-requests/ccd6717a29d9b54f\out\t3_requests-ccd6717a29d9b54f.exe)
 
 running 30 tests
 test answer::tests::a_padded_label_only_option_uses_its_trimmed_value_everywhere ... ok
@@ -156,9 +158,9 @@ test state::tests::a_review_answer_is_bound_to_its_card_version ... ok
 test state::tests::an_answer_goes_out_once ... ok
 test state::tests::unsent_review_comments_go_back_to_the_composer_when_the_card_goes_away ... ok
 
-test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.17s
 
-     Running tests\review.rs (C:/Users/USER/.dori/repos/t3code-rune/apps/desktop-rune/target\debug\build\t3-requests/55cb6391fb375483\out\review-55cb6391fb375483.exe)
+     Running tests\review.rs (<target-repo>/apps/desktop-rune/target\debug\build\t3-requests/55cb6391fb375483\out\review-55cb6391fb375483.exe)
 
 running 8 tests
 test a_new_multi_question_version_renders_counts_immediately ... ok
@@ -170,9 +172,9 @@ test a_single_select_review_option_does_not_auto_submit ... ok
 test picking_a_choice_shows_its_comment_and_none_takes_it_back ... ok
 test the_review_card_shows_version_shots_and_none ... ok
 
-test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.86s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.99s
 
-     Running unittests src\lib.rs (C:/Users/USER/.dori/repos/t3code-rune/apps/desktop-rune/target\debug\build\t3-store/6873c0017b5c93fe\out\t3_store-6873c0017b5c93fe.exe)
+     Running unittests src\lib.rs (<target-repo>/apps/desktop-rune/target\debug\build\t3-store/6873c0017b5c93fe\out\t3_store-6873c0017b5c93fe.exe)
 
 running 20 tests
 test detail::tests::a_gap_in_the_text_asks_for_a_new_snapshot ... ok
@@ -196,9 +198,9 @@ test tests::unreadable_rows_do_not_take_the_snapshot_along ... ok
 test wire::tests::dates_round_trip ... ok
 test wire::tests::ids_are_version_4_uuids ... ok
 
-test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
 
-     Running unittests src\lib.rs (C:/Users/USER/.dori/repos/t3code-rune/apps/desktop-rune/target\debug\build\t3-timeline-cards/7e9690b055a007f5\out\t3_timeline_cards-7e9690b055a007f5.exe)
+     Running unittests src\lib.rs (<target-repo>/apps/desktop-rune/target\debug\build\t3-timeline-cards/7e9690b055a007f5\out\t3_timeline_cards-7e9690b055a007f5.exe)
 
 running 25 tests
 test answered::tests::a_review_answer_keeps_its_picks_notes_and_version ... ok
@@ -227,7 +229,7 @@ test text::tests::an_ended_agent_reports_its_result_first ... ok
 test text::tests::markdown_reads_as_plain_text ... ok
 test text::tests::titles_lose_their_prefix_and_path ... ok
 
-test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.14s
 
    Doc-tests t3_requests
 
@@ -243,7 +245,7 @@ test crates\store\src\lib.rs - (line 6) ... ignored
 
 test result: ok. 0 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
-all doctests ran in 0.92s; merged doctests compilation took 0.62s
+all doctests ran in 1.40s; merged doctests compilation took 1.17s
    Doc-tests t3_timeline_cards
 
 running 0 tests
