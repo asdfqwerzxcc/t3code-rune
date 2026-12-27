@@ -32,9 +32,10 @@ impl Draft {
     }
 }
 
-/// The value that answers with an option.
+/// The value that answers with an option. An explicit provider value stays exact; a label-only
+/// option uses its trimmed label everywhere (client, shim validator, timeline read model).
 pub fn value(option: &QuestionOption) -> &str {
-    option.value.as_deref().unwrap_or(&option.label)
+    option.value.as_deref().unwrap_or_else(|| option.label.trim())
 }
 
 pub fn takes_text(question: &Question) -> bool {
@@ -74,10 +75,12 @@ fn review_answer(question: &Question, draft: &Draft) -> Option<Value> {
         })
         .cloned()
         .collect();
-    let comment = draft.text.text.trim();
+    let allow_text = takes_text(question);
+    let comment = if allow_text { draft.text.text.trim() } else { "" };
     let none = draft.none && picked.is_empty();
-    // Only a picked choice carries its comment; an unpicked choice or None sends none.
-    let notes: Map<String, Value> = if none {
+    // Only a picked choice carries its comment; an unpicked choice or None sends none, and a
+    // card that disallows custom answers sends neither notes nor a shared comment.
+    let notes: Map<String, Value> = if none || !allow_text {
         Map::new()
     } else {
         question
@@ -349,10 +352,9 @@ impl Asking {
         for question in questions {
             let Some(draft) = self.drafts.get(&question.id) else { continue };
             for option in &question.options {
-                let note = draft
-                    .notes
-                    .get(value(option))
-                    .map(|note| note.text.trim())
+                let note = takes_text(question)
+                    .then(|| draft.notes.get(value(option)).map(|note| note.text.trim()))
+                    .flatten()
                     .filter(|note| !note.is_empty());
                 if let Some(note) = note {
                     texts.push(format!("{}: {note}", option.label));
@@ -630,6 +632,42 @@ mod tests {
             Some(json!({ "design": {
                 "version": "v2", "picked": ["B"], "none": false,
                 "notes": { "B": "New choice" }
+            } }))
+        );
+    }
+
+    #[test]
+    fn a_review_card_with_custom_answers_disabled_sends_no_comment_or_notes() {
+        let mut asking = Asking::default();
+        let q =
+            Question { allow_custom_answer: Some(false), ..review("design", "v2", &["A", "B"]) };
+        asking.pick(&q, &q.options[0]);
+        write(&mut asking, &q, "not allowed");
+        asking.draft_mut(&q).notes.insert("A".into(), TextEdit::new("not allowed either"));
+        assert_eq!(
+            sent(&asking, &q),
+            Some(json!({ "design": {
+                "version": "v2", "picked": ["A"], "none": false, "notes": {}
+            } })),
+            "allow_custom_answer:false drops the shared comment and per-choice notes"
+        );
+        assert!(asking.unsent_notes(std::slice::from_ref(&q)).is_empty());
+    }
+
+    #[test]
+    fn a_padded_label_only_option_uses_its_trimmed_value_everywhere() {
+        let mut asking = Asking::default();
+        let mut q = review("design", "v2", &["placeholder"]);
+        q.options = vec![QuestionOption { label: " A ".into(), ..Default::default() }];
+        assert_eq!(value(&q.options[0]), "A");
+        asking.pick(&q, &q.options[0]).unwrap();
+        assert!(asking.is_selected(&q, &q.options[0]));
+        asking.draft_mut(&q).notes.insert("A".into(), TextEdit::new("trimmed note"));
+        assert_eq!(
+            sent(&asking, &q),
+            Some(json!({ "design": {
+                "version": "v2", "picked": ["A"], "none": false,
+                "notes": { "A": "trimmed note" }
             } }))
         );
     }

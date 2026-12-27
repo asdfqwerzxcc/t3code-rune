@@ -1420,7 +1420,23 @@ impl Core {
         let path = self.review_history_path();
         let Ok(bytes) = std::fs::read(&path) else { return };
         match serde_json::from_slice::<HashMap<String, Value>>(&bytes) {
-            Ok(history) => self.review_history = history,
+            Ok(history) => {
+                // Also migrate older dialog-id-keyed files to (thread, dialog) keys.
+                self.review_history = history
+                    .into_iter()
+                    .map(|(key, mut entry)| {
+                        let thread_id =
+                            entry.get("threadId").and_then(Value::as_str).unwrap_or("").to_string();
+                        let dialog_id = entry
+                            .get("dialogId")
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                            .unwrap_or(key);
+                        entry["dialogId"] = json!(dialog_id);
+                        (review_history_key(&thread_id, &dialog_id), entry)
+                    })
+                    .collect();
+            }
             Err(error) => {
                 eprintln!("helmr-host: cannot read review history {}: {error}", path.display())
             }
@@ -1461,7 +1477,11 @@ impl Core {
             .review_history
             .iter()
             .filter(|(_, entry)| entry.get("threadId").and_then(Value::as_str) == Some(thread_id))
-            .map(|(id, entry)| (id.clone(), entry.clone()))
+            .map(|(key, entry)| {
+                let dialog_id =
+                    entry.get("dialogId").and_then(Value::as_str).unwrap_or(key.as_str());
+                (dialog_id.to_string(), entry.clone())
+            })
             .collect();
         detail["reviewHistory"] = Value::Object(reviews);
         detail
@@ -1787,12 +1807,33 @@ impl Core {
 
     fn decide(&mut self, request: &Value) -> Result<(), String> {
         let dialog_id = request.get("dialogId").and_then(Value::as_str).unwrap_or("");
-        if self.review_history.contains_key(dialog_id) {
-            return Err("this review card was already submitted".into());
-        }
-        let Some(index) = self.dialogs.iter().position(|dialog| dialog.id == dialog_id) else {
+        let requested_thread = request.get("threadId").and_then(Value::as_str);
+        let index = self.dialogs.iter().position(|dialog| {
+            dialog.id == dialog_id
+                && requested_thread.is_none_or(|thread| {
+                    dialog.thread_id.as_deref().is_none_or(|owner| owner == thread)
+                })
+        });
+        let Some(index) = index else {
+            let already = self
+                .review_history
+                .values()
+                .any(|entry| entry.get("dialogId").and_then(Value::as_str) == Some(dialog_id));
+            if already {
+                return Err("this review card was already submitted".into());
+            }
             return Err("no pending dialog with that id".into());
         };
+        let dialog_thread = self.dialogs[index]
+            .thread_id
+            .clone()
+            .or_else(|| self.active_thread.clone())
+            .unwrap_or_default();
+        // The once-only guard is scoped to the thread that owns this pending dialog: two
+        // threads may reuse the same OmO dialog id without blocking each other.
+        if self.review_history.contains_key(&review_history_key(&dialog_thread, dialog_id)) {
+            return Err("this review card was already submitted".into());
+        }
         // A cancellation closes the card without an answer, so it has no version to compare.
         let cancelled = request.get("cancelled").and_then(Value::as_bool).unwrap_or(false);
         // A review answer is bound to the card version it was written for. A stale answer is
@@ -1872,7 +1913,9 @@ impl Core {
                 .cloned()
                 .unwrap_or_else(|| response.get("answers").cloned().unwrap_or(Value::Null));
             let thread_id = dialog.thread_id.clone().or_else(|| self.active_thread.clone());
+            let thread_key = thread_id.clone().unwrap_or_default();
             let mut entry = json!({
+                "dialogId": dialog.id,
                 "version": version,
                 "answers": answers,
                 "submittedAt": now_ms(),
@@ -1881,10 +1924,10 @@ impl Core {
             if let Some(thread_id) = thread_id {
                 entry["threadId"] = json!(thread_id);
             }
-            self.review_history.entry(dialog.id.clone()).or_insert(entry);
+            self.review_history.entry(review_history_key(&thread_key, &dialog.id)).or_insert(entry);
             self.persist_review_history();
         }
-        if let Some(thread_id) = self.active_thread.clone() {
+        if let Some(thread_id) = dialog.thread_id.clone().or_else(|| self.active_thread.clone()) {
             self.broadcast_event(
                 &thread_id,
                 json!({ "type": "dialog_closed", "dialogId": dialog.id }),
@@ -2596,10 +2639,13 @@ impl Core {
                     thread_id: self.active_thread.clone(),
                     questions: value.get("questions").cloned().unwrap_or(Value::Null),
                 };
-                // The same card can be reissued at a newer version under the same dialog id:
-                // replace the pending entry so decide validates against the version on show.
-                if let Some(existing) =
-                    self.dialogs.iter_mut().find(|dialog| dialog.id == pending.id)
+                // The same card can be reissued at a newer version under the same dialog id in
+                // the same thread: replace that pending entry so decide validates against the
+                // version on show. A pending dialog in another thread is a separate card.
+                if let Some(existing) = self
+                    .dialogs
+                    .iter_mut()
+                    .find(|dialog| dialog.id == pending.id && dialog.thread_id == pending.thread_id)
                 {
                     *existing = pending;
                 } else {
@@ -3452,6 +3498,12 @@ fn request_root_or_error(shared: &Arc<Shared>, request: &Value) -> Result<PathBu
     })
 }
 
+/// Review history identity is per thread and dialog: OmO dialog ids are only scoped to their
+/// own session/thread, so two threads can legitimately reuse the same id.
+fn review_history_key(thread_id: &str, dialog_id: &str) -> String {
+    format!("{thread_id}\u{1f}{dialog_id}")
+}
+
 /// Normalizes OmO-shaped review questions into the camelCase Question model the T3 UI and the
 /// restarted shim read: snake_case flags, string options, and `attachment_id` shots all survive
 /// persistence.
@@ -3498,16 +3550,26 @@ fn normalize_review_questions(raw: &Value) -> Value {
                         .iter()
                         .map(|option| {
                             let Some(option) = option.as_object() else {
-                                return json!({ "label": option.as_str().unwrap_or("Option"), "description": "" });
+                                let label = option.as_str().unwrap_or("Option");
+                                return json!({
+                                    "label": label,
+                                    "description": "",
+                                    "value": label.trim()
+                                });
                             };
+                            let label =
+                                option.get("label").and_then(Value::as_str).unwrap_or("Option");
                             let mut t3 = json!({
-                                "label": option.get("label").and_then(Value::as_str).unwrap_or("Option"),
+                                "label": label,
                                 "description": option.get("description").and_then(Value::as_str).unwrap_or("")
                             });
                             for key in ["value", "recommended", "reference"] {
                                 if let Some(value) = option.get(key).filter(|value| !value.is_null()) {
                                     t3[key] = value.clone();
                                 }
+                            }
+                            if t3.get("value").is_none() && !label.trim().is_empty() {
+                                t3["value"] = json!(label.trim());
                             }
                             if let Some(shots) = option.get("shots").and_then(Value::as_array) {
                                 let shots: Vec<Value> = shots.iter().filter_map(&shot).collect();
@@ -5765,7 +5827,8 @@ mod tests {
         }))
         .unwrap();
         assert!(core.dialogs.is_empty());
-        let kept = core.review_history.get("dialog-review").expect("kept history");
+        let key = review_history_key("thr-review", "dialog-review");
+        let kept = core.review_history.get(&key).expect("kept history");
         assert_eq!(kept["version"], "v2");
         assert_eq!(kept["answers"], answers);
         let submitted_at = kept["submittedAt"].clone();
@@ -5777,8 +5840,8 @@ mod tests {
             "reviewAnswers": { "design": { "version": "v2", "picked": ["D"] } }
         }));
         assert!(again.unwrap_err().contains("already submitted"));
-        assert_eq!(core.review_history["dialog-review"]["answers"], answers);
-        assert_eq!(core.review_history["dialog-review"]["submittedAt"], submitted_at);
+        assert_eq!(core.review_history[&key]["answers"], answers);
+        assert_eq!(core.review_history[&key]["submittedAt"], submitted_at);
 
         // Answering a design review does not touch Git state or ask for any approval.
         assert_eq!(serde_json::to_string(&core.projects).unwrap(), projects_before);
@@ -5833,10 +5896,9 @@ mod tests {
 
         // A full host restart reads the accepted review back from disk.
         let reopened = Core::new(make_options());
-        let kept = reopened
-            .review_history
-            .get("dialog-review")
-            .expect("the accepted review survives a restart");
+        let key = review_history_key(&thread_id, "dialog-review");
+        let kept =
+            reopened.review_history.get(&key).expect("the accepted review survives a restart");
         assert_eq!(kept["version"], "v2");
         assert_eq!(kept["answers"], review_answers);
         assert_eq!(kept["threadId"], thread_id.as_str());
@@ -5860,7 +5922,7 @@ mod tests {
             "reviewAnswers": { "design": { "version": "v2", "picked": ["A"] } }
         }));
         assert!(again.unwrap_err().contains("already submitted"));
-        assert_eq!(reopened.review_history["dialog-review"]["answers"], review_answers);
+        assert_eq!(reopened.review_history[&key]["answers"], review_answers);
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -5932,7 +5994,7 @@ mod tests {
                     { "label": "A. Auto", "value": "A", "recommended": true,
                       "shots": [{ "id": "a-shot", "group": "Desktop", "label": "A desktop",
                                   "attachment_id": "att-raw-a" }] },
-                    "B. One picker",
+                    " B. One picker ",
                     { "label": "D. Reference", "value": "D", "reference": true }
                 ]
             }])
@@ -5977,19 +6039,116 @@ mod tests {
 
         // Restart: the persisted history carries normalized camelCase questions.
         let reopened = Core::new(make_options());
-        let kept = reopened.review_history.get("dialog-review").expect("kept history");
+        let key = review_history_key(&thread_id, "dialog-review");
+        let kept = reopened.review_history.get(&key).expect("kept history");
         assert_eq!(kept["version"], "v3");
         assert_eq!(kept["answers"], answers);
         let question = &kept["questions"][0];
         assert_eq!(question["multiSelect"], true);
         assert_eq!(question["allowCustomAnswer"], true);
-        assert_eq!(question["options"][1]["label"], "B. One picker");
+        assert_eq!(question["options"][1]["label"], " B. One picker ");
+        assert_eq!(question["options"][1]["value"], "B. One picker");
         assert_eq!(question["options"][0]["shots"][0]["attachmentId"], "att-raw-a");
         assert!(question["options"][0]["shots"][0].get("attachment_id").is_none());
         let index = reopened.thread_index(&thread_id).expect("thread persisted");
         assert_eq!(
             reopened.thread_detail(index)["reviewHistory"]["dialog-review"]["version"],
             "v3"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn two_threads_can_share_a_dialog_id_without_crossing_history() {
+        let base = std::env::temp_dir().join(format!(
+            "helmr-host-review-shared-id-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let state_dir = base.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let make_options = || {
+            let mut opts = test_options("review-shared-id");
+            opts.state_dir = state_dir.clone();
+            opts.no_seed_thread = true;
+            opts
+        };
+        let question = json!({
+            "id": "design", "header": "Design", "question": "Pick",
+            "version": "v2", "multiSelect": true,
+            "options": [{ "label": "A", "value": "A" }]
+        });
+        let mut core = Core::new(make_options());
+        for thread_id in ["thr-a", "thr-b"] {
+            let thread: Thread = serde_json::from_value(json!({
+                "id": thread_id, "title": thread_id, "updated_at": 1, "messages": [],
+                "running": false, "project_id": "helmr-project"
+            }))
+            .unwrap();
+            core.threads.push(thread);
+        }
+        core.persist();
+        for thread_id in ["thr-a", "thr-b"] {
+            core.active_thread = Some(thread_id.to_string());
+            core.on_extension_ui(&json!({
+                "id": "dialog-shared", "method": "question", "title": "Design review",
+                "questions": [question.clone()]
+            }));
+        }
+        assert_eq!(core.dialogs.len(), 2, "both threads may carry the same dialog id");
+        let answer = |from: &str| {
+            json!({ "design": {
+                "version": "v2", "picked": ["A"], "none": false,
+                "comment": from, "notes": {}
+            } })
+        };
+        core.decide(&json!({
+            "dialogId": "dialog-shared", "threadId": "thr-a", "cardVersion": "v2",
+            "answers": { "design": { "selected": ["A"], "text": "from a" } },
+            "reviewAnswers": answer("from a")
+        }))
+        .unwrap();
+        assert_eq!(core.dialogs.len(), 1, "only thread A's pending dialog is consumed");
+        assert_eq!(core.review_history.len(), 1);
+        core.decide(&json!({
+            "dialogId": "dialog-shared", "threadId": "thr-b", "cardVersion": "v2",
+            "answers": { "design": { "selected": ["A"], "text": "from b" } },
+            "reviewAnswers": answer("from b")
+        }))
+        .unwrap();
+        assert!(core.dialogs.is_empty());
+        assert_eq!(core.review_history.len(), 2);
+        let index_a = core.thread_index("thr-a").unwrap();
+        let index_b = core.thread_index("thr-b").unwrap();
+        assert_eq!(
+            core.thread_detail(index_a)["reviewHistory"]["dialog-shared"]["answers"]["design"]["comment"],
+            "from a"
+        );
+        assert_eq!(
+            core.thread_detail(index_b)["reviewHistory"]["dialog-shared"]["answers"]["design"]["comment"],
+            "from b"
+        );
+        assert!(core.review_history.contains_key(&review_history_key("thr-a", "dialog-shared")));
+        assert!(core.review_history.contains_key(&review_history_key("thr-b", "dialog-shared")));
+        let duplicate = core.decide(&json!({
+            "dialogId": "dialog-shared", "threadId": "thr-a", "cardVersion": "v2",
+            "reviewAnswers": answer("again")
+        }));
+        assert!(duplicate.unwrap_err().contains("already submitted"));
+
+        let reopened = Core::new(make_options());
+        assert_eq!(reopened.review_history.len(), 2);
+        let index_a = reopened.thread_index("thr-a").unwrap();
+        let index_b = reopened.thread_index("thr-b").unwrap();
+        assert_eq!(
+            reopened.thread_detail(index_a)["reviewHistory"]["dialog-shared"]["answers"]["design"]
+                ["comment"],
+            "from a"
+        );
+        assert_eq!(
+            reopened.thread_detail(index_b)["reviewHistory"]["dialog-shared"]["answers"]["design"]
+                ["comment"],
+            "from b"
         );
         let _ = std::fs::remove_dir_all(&base);
     }
@@ -6039,7 +6198,12 @@ mod tests {
             let mut core = shared.lock();
             add_review(&mut core, "thr-reuse", "dialog-reuse");
         }
-        assert!(shared.lock().review_history.contains_key("dialog-reuse"));
+        assert!(
+            shared
+                .lock()
+                .review_history
+                .contains_key(&review_history_key("thr-reuse", "dialog-reuse"))
+        );
         let deleted =
             dispatch(&shared, &json!({"id": 1, "type": "delete_thread", "threadId": "thr-reuse"}))
                 .unwrap();
@@ -6071,7 +6235,12 @@ mod tests {
             .unwrap();
             add_review(&mut core, "thr-proj", "dialog-proj");
         }
-        assert!(shared.lock().review_history.contains_key("dialog-proj"));
+        assert!(
+            shared
+                .lock()
+                .review_history
+                .contains_key(&review_history_key("thr-proj", "dialog-proj"))
+        );
         let reply = |_core: &Core,
                      ok: bool,
                      project_id: Option<String>,

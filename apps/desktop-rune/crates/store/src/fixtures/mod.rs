@@ -81,6 +81,11 @@ pub fn review_single_select(app: &mut App, tx: &mut Tx, thread: &ThreadRef) {
     apply_review(app, tx, thread, conversation::review_single_at(Timestamp::now(), "v2"));
 }
 
+/// Sends a review card that disallows custom answers.
+pub fn review_no_custom(app: &mut App, tx: &mut Tx, thread: &ThreadRef) {
+    apply_review(app, tx, thread, conversation::review_no_custom_at(Timestamp::now(), "v2"));
+}
+
 /// Sends the review card with two questions at the given version.
 pub fn review_two_questions(app: &mut App, tx: &mut Tx, thread: &ThreadRef, version: &str) {
     apply_review(app, tx, thread, conversation::review_two_at(Timestamp::now(), version));

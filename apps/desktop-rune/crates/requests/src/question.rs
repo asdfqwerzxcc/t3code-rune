@@ -396,7 +396,7 @@ fn option(
         row().w_full().pl(34.0).pr(8.0).pb(6.0).child(prose(app, preview, &key).shrink())
     });
     let shots = shots(app, thread, question, option);
-    let note = (question.is_review() && on && !reference)
+    let note = (question.is_review() && takes_text(question) && on && !reference)
         .then(|| note_field(app, ask, question, option, index, off));
     col()
         .key(format!("choice-{index}"))

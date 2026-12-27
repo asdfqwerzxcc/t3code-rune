@@ -35,7 +35,7 @@ const rawQuestion = (version: string) => ({
         },
       ],
     },
-    "B. One picker",
+    " B. One picker ",
     { label: "D. Moving mid-thread", description: "Reference only", value: "D", reference: true },
   ],
 });

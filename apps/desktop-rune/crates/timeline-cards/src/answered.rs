@@ -75,8 +75,7 @@ impl<'a> Answers<'a> {
 
     fn of(&self, question: &Question) -> Vec<String> {
         let label = |value: &str| {
-            let picked =
-                question.options.iter().find(|option| option.value.as_deref() == Some(value));
+            let picked = question.options.iter().find(|option| option_key(option) == value);
             picked.map_or(value, |option| &option.label).to_owned()
         };
         let given = match &self.answers[&*question.id] {
@@ -195,12 +194,8 @@ fn review_question(
         .map(|items| items.iter().filter_map(Value::as_str).collect())
         .unwrap_or_default();
     let none = answer.and_then(|map| map.get("none")).and_then(Value::as_bool) == Some(true);
-    let comment = answer
-        .and_then(|map| map.get("comment"))
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|text| !text.is_empty());
-    let notes = answer.and_then(|map| map.get("notes")).and_then(Value::as_object);
+    let comment = review_comment(question, answer);
+    let notes = review_notes(question, answer);
     let mut meta = row().key("meta").gap(6.0).items_center();
     if let Some(version) = question.version.as_deref() {
         meta = meta.child(chip_label(app, version.to_string(), c.text_muted));
@@ -215,7 +210,7 @@ fn review_question(
         .child(line::prose(question.question.clone(), c.text_muted))
         .child(meta);
     for (index, option) in question.options.iter().enumerate() {
-        let key = option.value.as_deref().unwrap_or(&option.label);
+        let key = option_key(option);
         let on = picked.contains(&key);
         let mut title = row().key("title").w_full().gap(6.0).items_center().child(
             text(&option.label)
@@ -278,8 +273,38 @@ fn review_question(
     out
 }
 
+/// The canonical answer value of an option: an explicit provider value stays exact, while a
+/// label-only option uses its trimmed label, matching the client and shim validator.
+fn option_key(option: &QuestionOption) -> &str {
+    option.value.as_deref().unwrap_or(option.label.trim())
+}
+
+fn review_comment<'a>(
+    question: &Question,
+    answer: Option<&'a Map<String, Value>>,
+) -> Option<&'a str> {
+    if question.allow_custom_answer == Some(false) {
+        return None;
+    }
+    answer
+        .and_then(|map| map.get("comment"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+fn review_notes<'a>(
+    question: &Question,
+    answer: Option<&'a Map<String, Value>>,
+) -> Option<&'a Map<String, Value>> {
+    if question.allow_custom_answer == Some(false) {
+        return None;
+    }
+    answer.and_then(|map| map.get("notes")).and_then(Value::as_object)
+}
+
 /// A per-choice comment is shown only on a choice that was actually picked, and never beside
-/// "None of these".
+/// "None of these"./
 fn review_note<'a>(
     notes: Option<&'a Map<String, Value>>,
     key: &str,
@@ -592,5 +617,28 @@ mod tests {
         assert_eq!(review_note(notes, "A", &["B"], false), None, "A was not picked");
         assert_eq!(review_note(notes, "B", &["B"], true), None, "None hides comments");
         assert_eq!(review_note(notes, "B", &[], false), None, "no pick, no comment");
+    }
+
+    #[test]
+    fn label_only_values_are_trimmed_and_custom_answers_respect_the_card() {
+        let padded = QuestionOption { label: " A ".into(), ..Default::default() };
+        assert_eq!(option_key(&padded), "A");
+        let explicit =
+            QuestionOption { label: " A ".into(), value: Some(" A ".into()), ..Default::default() };
+        assert_eq!(option_key(&explicit), " A ", "explicit provider values stay exact");
+        let question: Question = serde_json::from_value(json!({
+            "id": "design", "question": "Which?", "version": "v2", "multiSelect": true,
+            "allowCustomAnswer": false, "options": [{ "label": " A " }],
+        }))
+        .unwrap();
+        let answer = json!({ "answers": { "design": {
+            "version": "v2", "picked": ["A"], "none": false,
+            "comment": "hidden", "notes": { "A": "hidden" }
+        } } });
+        let answers = Answers::new(&answer);
+        assert_eq!(answers.of(&question), [" A "], "the canonical pick finds its option label");
+        let review = answers.review(&question);
+        assert_eq!(review_comment(&question, review), None);
+        assert_eq!(review_notes(&question, review), None);
     }
 }

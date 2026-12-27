@@ -236,3 +236,21 @@ fn a_single_select_review_option_does_not_auto_submit() {
         "picking did not attempt a submission (no error alert)"
     );
 }
+
+#[test]
+fn a_review_card_without_custom_answers_hides_its_comment_fields() {
+    let (mut rt, thread) = start(8);
+    rt.update(move |app: &mut App, tx: &mut Tx| {
+        fixtures::review_no_custom(app, tx, &thread);
+    });
+    rt.settle_all();
+    for _ in 0..10 {
+        rt.frame(1.0 / 60.0);
+    }
+    assert!(!has(&rt, "answer-design"), "the shared comment field is hidden");
+    rt.click("option-1");
+    rt.settle_all();
+    rt.frame(0.0);
+    assert!(has(&rt, "option-1"));
+    assert!(!has(&rt, "note-design-1"), "the per-choice note field is hidden too");
+}

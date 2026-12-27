@@ -160,7 +160,8 @@ function assertNormalizedQuestion(question: any, version: string) {
   assert(question.multiSelect === true, "multi_select was not normalized to multiSelect");
   assert(question.allowCustomAnswer === true, "allow_custom_answer was not normalized");
   assert(question.options[0].label === "A. Auto account", "object option label missing");
-  assert(question.options[1].label === "B. One picker", "string option was not normalized");
+  assert(question.options[1].label === " B. One picker ", "string option label missing");
+  assert(question.options[1].value === "B. One picker", "label-only value was not trimmed");
   assert(question.options[0].shots[0].attachmentId === "att-raw-a", "attachment_id was not normalized");
   assert(question.options[0].shots[0].attachment_id === undefined, "raw attachment_id leaked");
 }
@@ -279,9 +280,12 @@ async function main() {
 
   const historyPath = join(stateDir, "review-history.json");
   const historyDisk = JSON.parse(readFileSync(historyPath, "utf8"));
-  assert(historyDisk["review-int-1"]?.version === "v3", "review history was not persisted at v3");
-  assertNormalizedQuestion(historyDisk["review-int-1"].questions[0], "v3");
-  console.log("STEP 5 ok: review history persisted normalized (camelCase, string option, attachmentId)");
+  const persisted = Object.values(historyDisk).find(
+    (entry: any) => entry?.dialogId === "review-int-1" && entry?.threadId === "thr-1",
+  ) as any;
+  assert(persisted?.version === "v3", "review history was not persisted at v3 under its thread");
+  assertNormalizedQuestion(persisted.questions[0], "v3");
+  console.log("STEP 5 ok: review history persisted normalized under (thread, dialog) key");
 
   client.ws.close();
   shim.proc.kill();

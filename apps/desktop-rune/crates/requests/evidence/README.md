@@ -14,7 +14,9 @@ is required. Nothing here touches Git approval or Git state.
   card; per-choice notes are sent only for picked choices; unpicking or choosing "None of these"
   clears that choice's notes; explicit "None of these"; `unsent_notes` keeps notes for cancellation;
   a review pick never auto-submits (`Picked.settles` is always false for review cards, including
-  single-select) so the choice's note field and Submit button stay available.
+  single-select) so the choice's note field and Submit button stay available; a card with
+  `allow_custom_answer:false` drops the shared comment and notes; label-only option values use
+  the trimmed label consistently (explicit provider values stay exact).
 - `requests/src/state.rs`: `Answered::sync` follows the request item to a new version, keeps the
   draft and marks it stale; `Outbox::begin_bound` binds the once-only submission to the card
   version; unsent notes return to the composer when a card goes away without an answer.
@@ -29,10 +31,11 @@ is required. Nothing here touches Git approval or Git state.
 - `timeline-user/src/viewer.rs`: `Media::alt` supplies the thumbnail's accessible label, falling
   back to the shot label/caption when no alt text is given.
 - `helmr-t3shim/src/main.rs`: maps review version/shots/flags from the dialog into T3 questions
-  through one shared `normalize_t3_questions` helper (also used during hydration); strictly
-  validates every versioned answer (explicit answer object, matching version, offered
-  non-reference picks only, valid none/comment/notes, no unknown ids, no notes for unpicked
-  choices); a reissued dialog id updates its dialog, item and request in place instead of
+  through one shared `normalize_t3_questions` helper (also used during hydration; label-only
+  options get a trimmed `value`); strictly validates every versioned answer (explicit answer
+  object, matching version, canonical offered non-reference picks only, valid none/comment/notes,
+  no unknown ids, no notes for unpicked choices, and no comment/notes when `allowCustomAnswer` is
+  false); a reissued dialog id updates its dialog, item and request in place instead of
   appending a duplicate; once-only guard per dialog; sends the raw review answer as
   `reviewAnswers` plus the converted answer; records the accepted answer as `questionAnswer` +
   `reviewVersion` on the item (immutable history) and pushes the updated item to clients; on
@@ -42,18 +45,22 @@ is required. Nothing here touches Git approval or Git state.
   already-submitted review; plain questions behave as before.
 - `helmr-host/src/main.rs`: keeps `PendingDialog.version`, `thread_id` and `questions`; a dialog
   reissued under the same id replaces the pending entry, so `decide` validates against the newest
-  version; `decide` rejects a stale `cardVersion` without consuming the dialog, accepts a
-  cancellation without `cardVersion` (checked before version validation), rejects a duplicate
-  submission (also after restart), and records the accepted review in `review_history` only when
-  `!cancelled` (insert-only) without touching projects/threads or approvals. Persisted history
-  stores normalized T3 questions; deleting a thread or project removes matching
-  `review_history` entries and persists the removal. `review_history` is persisted to
-  `state_dir/review-history.json`, reloaded on host start, and attached to thread details as
-  `reviewHistory` so a restarted shim can rebuild read-only history and refuse a resubmit.
+  version; `decide` disambiguates a pending dialog by `threadId` when given, scopes the once-only
+  guard and stored history by `(threadId, dialogId)`, rejects a stale `cardVersion` without
+  consuming the dialog, accepts a cancellation without `cardVersion` (checked before version
+  validation), rejects a duplicate submission for the same thread/dialog (also after restart),
+  and records the accepted review in `review_history` only when `!cancelled` (insert-only)
+  without touching projects/threads or approvals. Persisted history stores normalized T3
+  questions (including trimmed values for label-only options); deleting a thread or project
+  removes matching `review_history` entries and persists the removal. `review_history` is
+  persisted to `state_dir/review-history.json` (old dialog-keyed files migrate on load),
+  reloaded on host start, and attached to thread details as `reviewHistory` so a restarted shim
+  can rebuild read-only history and refuse a resubmit.
 - `timeline-cards/src/answered.rs`: answered review cards render read-only (version, Read-only,
-  picks with check, Recommended/Reference, shot thumbnails with `shot.alt` accessible names that
-  still open the viewer, per-choice comments only on picked choices and never beside None, and
-  shared comments).
+  picks with canonical option values and check, Recommended/Reference, shot thumbnails with
+  `shot.alt` accessible names that still open the viewer, per-choice comments only on picked
+  choices and never beside None, shared comments, and no comments/notes when the card has
+  `allow_custom_answer:false`).
 - Fixtures/scenes: `store::fixtures::review` (`fixtures.review`, `fixtures::review_version`,
   `review_single_select`, `review_two_questions`), `requests-scene` `SCENE=review` (synthetic PNG
   shots over loopback HTTP, `STALE=1`, `T3_MODE`), `timeline-cards-scene` `SCENE=requests` item
@@ -73,12 +80,12 @@ Result (`test-run.log`, `TEST_EXIT=0`):
 
 | crate / target | result |
 | --- | --- |
-| `helmr-host` (bin) | 75 passed, 0 failed |
-| `helmr-t3shim` (bin) | 33 passed, 0 failed |
-| `t3-requests` (lib) | 28 passed, 0 failed |
-| `t3-requests` `tests/review.rs` (Rune `Runtime`) | 7 passed, 0 failed |
+| `helmr-host` (bin) | 76 passed, 0 failed |
+| `helmr-t3shim` (bin) | 34 passed, 0 failed |
+| `t3-requests` (lib) | 30 passed, 0 failed |
+| `t3-requests` `tests/review.rs` (Rune `Runtime`) | 8 passed, 0 failed |
 | `t3-store` (lib) | 20 passed, 0 failed |
-| `t3-timeline-cards` (lib) | 24 passed, 0 failed |
+| `t3-timeline-cards` (lib) | 25 passed, 0 failed |
 
 New tests by invariant:
 
@@ -154,6 +161,24 @@ Second gate findings (round 2):
 - Deletion cleanup (7): `deleting_threads_forgets_review_history_and_reuse_starts_empty` (host:
   `delete_thread` and `delete_project_now` remove matching review history, persist the empty file,
   and a recreated thread id starts with `reviewHistory: {}`).
+
+Third gate findings (round 3):
+
+- Per-thread history identity (1): `two_threads_can_share_a_dialog_id_without_crossing_history`
+  (host: two threads each receive the same dialog id, `decide` with `threadId` consumes the right
+  pending dialog, both reviews are accepted and attached only to their thread, duplicate on the
+  same thread is refused, and a host restart keeps both scoped histories).
+- Custom-answer policy (2): `a_review_card_with_custom_answers_disabled_sends_no_comment_or_notes`
+  (requests answer), `a_review_card_without_custom_answers_hides_its_comment_fields` (Rune runtime:
+  no `answer-design`, no `note-design-1`), `review_custom_answer_and_label_value_rules_are_consistent`
+  (shim: comment and notes rejected when `allowCustomAnswer:false`), and timeline
+  `label_only_values_are_trimmed_and_custom_answers_respect_the_card` (read model hides them).
+- Padded label-only options (3): normalizers in host and shim assign the trimmed label as `value`;
+  `a_padded_label_only_option_uses_its_trimmed_value_everywhere` (client), shim rule test
+  (canonical pick accepted, raw padded pick rejected, explicit `" c "` kept exact), timeline
+  `option_key` test, host reissue test with `" B. One picker "`, and the real integration
+  `fake-omo.ts` question now uses the padded string option and asserts `label=" B. One picker "`,
+  `value="B. One picker"`. 
 - Separate from Git approval: host test asserts projects/threads/`pending_feedback` unchanged;
   the only dispatched command in captures is `runtime-request.respond` (see capture logs).
 - Missing asset: scene shot `c-missing` returns HTTP 404; card shows `Image unavailable`
@@ -276,6 +301,12 @@ showing the empty composer) and removed as uninformative; `capture-submit-light.
     pre-fix runtime probe did not observe the `after()` timer firing, so the load-bearing
     no-auto-submit assertion is the answer unit test; the runtime test still covers the card
     staying open with its note field and Submit button.
+11. Round 3 rework: the new two-thread host test first exposed that `on_extension_ui` replaced
+    pending dialogs by dialog id globally (`left: 1, right: 2` pending dialogs); replacement is
+    now scoped to `(thread, dialog)`. The same test then called `persist()` before reopening the
+    host so the two manually-created threads were on disk. The integration harness first failed
+    STEP 5 because it looked up the old dialog-keyed history entry; it now selects the entry by
+    `dialogId` + `threadId` from the `(thread, dialog)`-keyed file (`INTEGRATION PASS` on rerun).
 
 ## Real host+shim integration (round 2)
 
@@ -292,8 +323,10 @@ HELMR_BIN_DIR=C:/Users/USER/.dori/repos/t3code-rune/apps/desktop-rune/target/deb
 ```
 
 The harness runs the real host and shim binaries; it verifies the v3 reissue, stale v2 refusal,
-once-only v3 submit, normalized `review-history.json`, full host+shim restart rehydration, and
-refusal after restart. The scene captures (`requests-scene`, `timeline-cards-scene`) stay as
+once-only v3 submit, normalized `review-history.json` stored under its `(thread, dialog)` key,
+full host+shim restart rehydration, and refusal after restart. Its fake OmO question also carries
+a padded label-only string option (`" B. One picker "`) and the harness checks the normalized
+`label`/`value`. The scene captures (`requests-scene`, `timeline-cards-scene`) stay as
 supplemental component-rendering evidence.
 
 ## Unverified / limits

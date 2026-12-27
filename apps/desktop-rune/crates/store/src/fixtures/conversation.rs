@@ -567,6 +567,15 @@ fn review_questions(version: &str, multi_select: bool) -> Value {
     }])
 }
 
+/// The same review card with custom answers disabled (no shared comment or per-choice notes).
+pub(super) fn review_no_custom_at(now: Timestamp, version: &str) -> Value {
+    let mut questions = review_questions(version, true);
+    for question in questions.as_array_mut().into_iter().flatten() {
+        question["allowCustomAnswer"] = json!(false);
+    }
+    review_projection(now, questions)
+}
+
 fn review_projection(now: Timestamp, questions: Value) -> Value {
     let mut it = Script::new("review", now.plus(-6 * MINUTE));
     it.ask("Show me a few directions for the account picker.", "running", json!({}));

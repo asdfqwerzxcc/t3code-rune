@@ -4221,7 +4221,8 @@ fn dispatch_command(
             let Some(dialog) = dialog else {
                 return vec![exit_failure(id, "no pending permission request with that id")];
             };
-            let mut request = json!({ "type": "decide", "dialogId": request_id });
+            let mut request =
+                json!({ "type": "decide", "dialogId": request_id, "threadId": thread_id });
             let mut used_feedback = false;
             let mut review_version: Option<String> = None;
             let mut review_answers = Value::Null;
@@ -4425,16 +4426,20 @@ fn normalize_t3_questions(raw: &[Value], fallback_title: &str) -> Vec<Value> {
             .iter()
             .map(|option| {
                 if let Some(label) = option.as_str() {
-                    json!({ "label": label, "description": "" })
+                    json!({ "label": label, "description": "", "value": label.trim() })
                 } else {
+                    let label = option.get("label").and_then(Value::as_str).unwrap_or("Option");
                     let mut t3 = json!({
-                        "label": option.get("label").and_then(Value::as_str).unwrap_or("Option"),
+                        "label": label,
                         "description": option.get("description").and_then(Value::as_str).unwrap_or("")
                     });
                     for key in ["value", "recommended", "reference"] {
                         if let Some(value) = option.get(key).filter(|value| !value.is_null()) {
                             t3[key] = value.clone();
                         }
+                    }
+                    if t3.get("value").is_none() && !label.trim().is_empty() {
+                        t3["value"] = json!(label.trim());
                     }
                     if let Some(shots) = option.get("shots").and_then(Value::as_array) {
                         let shots: Vec<Value> =
@@ -4514,10 +4519,18 @@ fn review_options(question: &Value) -> Vec<ReviewOption> {
         .iter()
         .filter_map(|option| {
             if let Some(label) = option.as_str() {
-                return Some(ReviewOption { value: label.to_string(), reference: false });
+                let value = label.trim();
+                if value.is_empty() {
+                    return None;
+                }
+                return Some(ReviewOption { value: value.to_string(), reference: false });
             }
             let label = option.get("label").and_then(Value::as_str).unwrap_or("");
-            let value = option.get("value").and_then(Value::as_str).unwrap_or(label).to_string();
+            let value = option
+                .get("value")
+                .and_then(Value::as_str)
+                .map(str::to_string)
+                .unwrap_or_else(|| label.trim().to_string());
             if value.is_empty() {
                 return None;
             }
@@ -4584,6 +4597,7 @@ fn validate_review_answer(question: &Value, given: &Value) -> Result<(), String>
         Some(Value::String(text)) => text.trim(),
         Some(_) => return Err(format!("malformed comment for question {qid}")),
     };
+    let mut has_notes = false;
     match map.get("notes") {
         None | Some(Value::Null) => {}
         Some(Value::Object(notes)) => {
@@ -4594,12 +4608,21 @@ fn validate_review_answer(question: &Value, given: &Value) -> Result<(), String>
                 if text.trim().is_empty() {
                     continue;
                 }
+                has_notes = true;
                 if none || !picked.iter().any(|pick| pick == key) {
                     return Err(format!("note for an unpicked option: {key}"));
                 }
             }
         }
         Some(_) => return Err(format!("malformed notes for question {qid}: expected an object")),
+    }
+    let allow_text = question
+        .get("allowCustomAnswer")
+        .or_else(|| question.get("allow_custom_answer"))
+        .and_then(Value::as_bool)
+        .unwrap_or(true);
+    if !allow_text && (!comment.is_empty() || has_notes) {
+        return Err(format!("comments are not allowed for question {qid}"));
     }
     if picked.is_empty() && !none && comment.is_empty() {
         return Err(format!("an explicit answer is required for question {qid}"));
@@ -4667,13 +4690,17 @@ fn omo_question_answers(dialog: &DialogInfo, answers: &Value) -> Result<Value, S
                 items
                     .iter()
                     .filter_map(|option| {
-                        option.as_str().map(str::to_string).or_else(|| {
-                            option
-                                .get("value")
-                                .and_then(Value::as_str)
-                                .or_else(|| option.get("label").and_then(Value::as_str))
-                                .map(str::to_string)
-                        })
+                        if let Some(label) = option.as_str() {
+                            let value = label.trim();
+                            return (!value.is_empty()).then(|| value.to_string());
+                        }
+                        let label = option
+                            .get("label")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .unwrap_or("");
+                        let value = option.get("value").and_then(Value::as_str).unwrap_or(label);
+                        (!value.is_empty()).then(|| value.to_string())
                     })
                     .collect()
             })
@@ -8453,6 +8480,56 @@ mod tests {
         assert!(item.body.get("questionAnswer").is_none(), "no answer was recorded");
         assert!(thread.submitted_reviews.is_empty());
         assert!(!thread.dialogs.contains_key("review-cancel"));
+    }
+
+    #[test]
+    fn review_custom_answer_and_label_value_rules_are_consistent() {
+        let mut thread = ThreadState::from_summary(
+            &json!({"id":"t-rules","title":"T","status":"idle","updatedAt":1}),
+            1,
+        );
+        thread.on_dialog(&json!({
+            "dialogId": "review-rules", "method": "question",
+            "questions": [{
+                "id": "design", "header": "Design", "question": "Pick",
+                "version": "v2", "multi_select": true, "allow_custom_answer": false,
+                "options": [
+                    { "label": " A " },
+                    " B ",
+                    { "label": "C", "value": " c " }
+                ]
+            }]
+        }));
+        let dialog = &thread.dialogs["review-rules"];
+        let question = &dialog.questions[0];
+        assert_eq!(question["allowCustomAnswer"], false);
+        assert_eq!(question["options"][0]["value"], "A", "label-only value is trimmed");
+        assert_eq!(question["options"][1]["value"], "B", "string option value is trimmed");
+        assert_eq!(question["options"][2]["value"], " c ", "explicit value stays exact");
+        let answer = |picked: Value| {
+            json!({ "design": {
+                "version": "v2", "picked": picked, "none": false
+            } })
+        };
+        assert!(check_review_answer(dialog, &answer(json!(["A"]))).is_ok());
+        assert!(check_review_answer(dialog, &answer(json!(["B"]))).is_ok());
+        assert!(check_review_answer(dialog, &answer(json!([" c "]))).is_ok());
+        assert!(
+            check_review_answer(dialog, &answer(json!([" A "]))).is_err(),
+            "a raw padded label-only pick is not canonical"
+        );
+        let comment = json!({ "design": {
+            "version": "v2", "picked": ["A"], "none": false, "comment": "no"
+        } });
+        let error = check_review_answer(dialog, &comment).unwrap_err();
+        assert!(error.contains("comments are not allowed"), "{error}");
+        let notes = json!({ "design": {
+            "version": "v2", "picked": ["A"], "none": false, "notes": { "A": "no" }
+        } });
+        let error = check_review_answer(dialog, &notes).unwrap_err();
+        assert!(error.contains("comments are not allowed"), "{error}");
+        let converted = omo_question_answers(dialog, &answer(json!(["A"]))).unwrap();
+        assert_eq!(converted["design"]["selected"], json!(["A"]));
     }
 
     #[test]

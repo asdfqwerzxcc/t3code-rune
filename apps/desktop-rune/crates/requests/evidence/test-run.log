@@ -1,10 +1,8 @@
    Compiling helmr-host v0.1.0 (C:\Users\USER\.dori\worktrees\helmr-design-review-fix\apps\desktop-rune\crates\helmr-host)
-   Compiling helmr-t3shim v0.1.0 (C:\Users\USER\.dori\worktrees\helmr-design-review-fix\apps\desktop-rune\crates\helmr-t3shim)
-   Compiling t3-requests v0.1.0 (C:\Users\USER\.dori\worktrees\helmr-design-review-fix\apps\desktop-rune\crates\requests)
-    Finished `test` profile [unoptimized + debuginfo] target(s) in 33.17s
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.32s
      Running unittests src\main.rs (C:/Users/USER/.dori/repos/t3code-rune/apps/desktop-rune/target\debug\build\helmr-host/3a5dfaa7b77afb27\out\helmr_host-3a5dfaa7b77afb27.exe)
 
-running 75 tests
+running 76 tests
 test device_pair::tests::code_expires_after_ttl ... ok
 test device_pair::tests::discovery_ignores_self_port_reset_and_collects_remote_announce ... ok
 test device_pair::tests::e2ee_round_trip_rejects_tamper_and_replay ... ok
@@ -69,6 +67,7 @@ test tests::stop_without_a_running_turn_is_a_noop ... ok
 test tests::streamed_deltas_build_one_assistant_message ... ok
 test tests::thread_settings_default_from_old_threads_json ... ok
 test tests::thread_title_comes_from_the_first_message ... ok
+test tests::two_threads_can_share_a_dialog_id_without_crossing_history ... ok
 test usage_report::tests::aggregates_real_omo_usage_records_without_fabricating_limits ... ok
 test usage_report::tests::hour_windows_follow_the_requested_span_and_provider_mapping ... ok
 test usage_report::tests::numeric_message_timestamps_from_real_omo_files_are_aggregated ... ok
@@ -81,11 +80,11 @@ test worktree::tests::cleanup_refuses_dirty_keeps_branch_and_removes_only_clean_
 test worktree::tests::creates_real_worktree_with_branch_and_validates_existing_and_errors ... ok
 test worktree::tests::start_from_origin_fetches_real_remote_commit_and_refuses_missing_or_broken_origin ... ok
 
-test result: ok. 75 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 26.63s
+test result: ok. 76 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 26.31s
 
      Running unittests src\main.rs (C:/Users/USER/.dori/repos/t3code-rune/apps/desktop-rune/target\debug\build\helmr-t3shim/1314dc71cd1ef4d4\out\helmr_t3shim-1314dc71cd1ef4d4.exe)
 
-running 33 tests
+running 34 tests
 test tests::a_cancelled_review_closes_read_only_without_an_answer ... ok
 test tests::a_review_answer_is_checked_against_the_cards_version ... ok
 test tests::a_review_submit_through_the_shim_survives_reconnect_and_refuses_a_resubmit ... ok
@@ -114,23 +113,26 @@ test tests::question_and_input_dialogs_map_to_t3_questions ... ok
 test tests::queue_changed_reorders_updates_and_cancels_queued_runs ... ok
 test tests::queue_held_and_attachments_reach_runs_messages_and_runs_json ... ok
 test tests::review_card_dialog_maps_version_shots_and_flags ... ok
+test tests::review_custom_answer_and_label_value_rules_are_consistent ... ok
 test tests::running_provider_session_advertises_active_steering ... ok
 test tests::text_delta_reports_first_snapshot_then_offsets ... ok
 test tests::thread_visit_moves_the_read_marker_forward_only ... ok
 test tests::tool_and_run_events_queue_deltas_instead_of_thread_snapshots ... ok
 test tests::wire_timestamps_parse_iso_and_numbers ... ok
 
-test result: ok. 33 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.05s
+test result: ok. 34 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.07s
 
      Running unittests src\lib.rs (C:/Users/USER/.dori/repos/t3code-rune/apps/desktop-rune/target\debug\build\t3-requests/ccd6717a29d9b54f\out\t3_requests-ccd6717a29d9b54f.exe)
 
-running 28 tests
+running 30 tests
+test answer::tests::a_padded_label_only_option_uses_its_trimmed_value_everywhere ... ok
 test answer::tests::a_pasted_key_never_becomes_an_answer ... ok
 test answer::tests::a_prefilled_answer_counts_until_it_is_changed ... ok
 test answer::tests::a_reference_choice_is_read_only_on_a_review_card ... ok
 test answer::tests::a_required_number_of_choices_cannot_be_typed_away ... ok
 test answer::tests::a_review_answer_carries_version_none_and_per_choice_notes ... ok
 test answer::tests::a_review_card_keeps_picks_and_its_shared_comment ... ok
+test answer::tests::a_review_card_with_custom_answers_disabled_sends_no_comment_or_notes ... ok
 test answer::tests::a_single_select_review_choice_waits_for_submit ... ok
 test answer::tests::an_unanswered_review_card_cannot_be_submitted ... ok
 test answer::tests::anything_done_since_outdates_a_planned_move ... ok
@@ -154,20 +156,21 @@ test state::tests::a_review_answer_is_bound_to_its_card_version ... ok
 test state::tests::an_answer_goes_out_once ... ok
 test state::tests::unsent_review_comments_go_back_to_the_composer_when_the_card_goes_away ... ok
 
-test result: ok. 28 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.13s
+test result: ok. 30 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.15s
 
      Running tests\review.rs (C:/Users/USER/.dori/repos/t3code-rune/apps/desktop-rune/target\debug\build\t3-requests/55cb6391fb375483\out\review-55cb6391fb375483.exe)
 
-running 7 tests
+running 8 tests
 test a_new_multi_question_version_renders_counts_immediately ... ok
 test a_new_version_keeps_the_draft_and_warns_it_changed ... ok
+test a_review_card_without_custom_answers_hides_its_comment_fields ... ok
 test a_shot_opens_the_shared_viewer_that_steps_and_zooms ... ok
 test a_single_select_review_card_still_offers_none_of_these ... ok
 test a_single_select_review_option_does_not_auto_submit ... ok
 test picking_a_choice_shows_its_comment_and_none_takes_it_back ... ok
 test the_review_card_shows_version_shots_and_none ... ok
 
-test result: ok. 7 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.31s
+test result: ok. 8 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 2.86s
 
      Running unittests src\lib.rs (C:/Users/USER/.dori/repos/t3code-rune/apps/desktop-rune/target\debug\build\t3-store/6873c0017b5c93fe\out\t3_store-6873c0017b5c93fe.exe)
 
@@ -193,14 +196,15 @@ test tests::unreadable_rows_do_not_take_the_snapshot_along ... ok
 test wire::tests::dates_round_trip ... ok
 test wire::tests::ids_are_version_4_uuids ... ok
 
-test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.20s
+test result: ok. 20 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.23s
 
      Running unittests src\lib.rs (C:/Users/USER/.dori/repos/t3code-rune/apps/desktop-rune/target\debug\build\t3-timeline-cards/7e9690b055a007f5\out\t3_timeline_cards-7e9690b055a007f5.exe)
 
-running 24 tests
+running 25 tests
 test answered::tests::a_review_answer_keeps_its_picks_notes_and_version ... ok
 test answered::tests::a_review_answer_shows_notes_only_on_picked_choices ... ok
 test answered::tests::answers_are_read_in_both_shapes_and_by_their_label ... ok
+test answered::tests::label_only_values_are_trimmed_and_custom_answers_respect_the_card ... ok
 test app_card::tests::results_leave_the_pointer_out ... ok
 test feedback::tests::text_reaches_back_to_the_oldest_turn_that_has_any ... ok
 test media::tests::output_pictures_are_found_in_every_shape ... ok
@@ -223,7 +227,7 @@ test text::tests::an_ended_agent_reports_its_result_first ... ok
 test text::tests::markdown_reads_as_plain_text ... ok
 test text::tests::titles_lose_their_prefix_and_path ... ok
 
-test result: ok. 24 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.12s
+test result: ok. 25 passed; 0 failed; 0 ignored; 0 measured; 0 filtered out; finished in 0.11s
 
    Doc-tests t3_requests
 
@@ -239,7 +243,7 @@ test crates\store\src\lib.rs - (line 6) ... ignored
 
 test result: ok. 0 passed; 0 failed; 2 ignored; 0 measured; 0 filtered out; finished in 0.00s
 
-all doctests ran in 1.08s; merged doctests compilation took 1.01s
+all doctests ran in 0.92s; merged doctests compilation took 0.62s
    Doc-tests t3_timeline_cards
 
 running 0 tests
