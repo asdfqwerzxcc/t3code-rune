@@ -271,14 +271,24 @@ fn auth_status_hosts(bin: &str) -> Vec<String> {
 /// Authenticated GitLab hosts according to `glab auth status`, cached briefly. Only explicit
 /// forge requests (off the host connection loop and outside the core lock) may block on this.
 pub(crate) fn authenticated_hosts() -> Vec<String> {
-    let mut guard = AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
-    if let Some((at, hosts)) = guard.as_ref()
-        && at.elapsed() < AUTH_CACHE_TTL
+    authenticated_hosts_with(&|| auth_status_hosts(&glab_bin()))
+}
+
+/// Runs a probe without holding the cache lock, so hot-path readers never wait on it.
+fn authenticated_hosts_with(probe: &dyn Fn() -> Vec<String>) -> Vec<String> {
     {
-        return hosts.clone();
+        let guard = AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some((at, hosts)) = guard.as_ref()
+            && at.elapsed() < AUTH_CACHE_TTL
+        {
+            return hosts.clone();
+        }
     }
-    let hosts = auth_status_hosts(&glab_bin());
-    *guard = Some((Instant::now(), hosts.clone()));
+    AUTH_REFRESH_IN_FLIGHT.store(true, Ordering::SeqCst);
+    let hosts = probe();
+    *AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner) =
+        Some((Instant::now(), hosts.clone()));
+    AUTH_REFRESH_IN_FLIGHT.store(false, Ordering::SeqCst);
     hosts
 }
 
@@ -493,14 +503,24 @@ fn redact(text: &str) -> String {
             "token:",
             "private_token=",
             "private_token:",
+            "private-token=",
+            "private-token:",
+            "job-token=",
+            "job-token:",
             "access_token=",
             "access_token:",
         ];
         if let Some(mark) = secret_marks.iter().find(|mark| head_lower.starts_with(**mark)) {
             let keep = mark.chars().count();
             out.extend(chars[at..at + keep].iter());
-            out.push_str("[redacted]");
             at += keep;
+            // "Header: value" keeps the space before the redacted value.
+            let spaces_start = at;
+            while at < chars.len() && chars[at] == ' ' {
+                at += 1;
+            }
+            out.extend(chars[spaces_start..at].iter());
+            out.push_str("[redacted]");
             while at < chars.len()
                 && !chars[at].is_whitespace()
                 && !matches!(chars[at], '&' | '"' | '\'' | ',' | ')' | ']' | '}')
@@ -1275,10 +1295,13 @@ const LIST_STATES_GRAPHQL_QUERY: &str = r#"query($fullPath: ID!, $iids: [String!
 struct ListState {
     review_decision: Option<&'static str>,
     reviewed_logins: Vec<String>,
+    /// Reviewers whose review is requested and not yet answered.
+    pending_reviewers: Vec<String>,
 }
 
 fn list_state_from_node(node: &Value, enterprise: Option<bool>) -> ListState {
     let mut reviewed_logins = Vec::new();
+    let mut pending_reviewers = Vec::new();
     let mut changes_requested = false;
     if let Some(reviewers) =
         node.get("reviewers").and_then(|reviewers| reviewers.get("nodes")).and_then(Value::as_array)
@@ -1299,6 +1322,10 @@ fn list_state_from_node(node: &Value, enterprise: Option<bool>) -> ListState {
             }
             if matches!(state, "APPROVED" | "REQUESTED_CHANGES" | "REVIEWED") {
                 reviewed_logins.push(login.to_string());
+            } else {
+                // REVIEWED/APPROVED/REQUESTED_CHANGES are answered; UNREVIEWED (or an absent
+                // interaction) is a pending request from the viewer's point of view.
+                pending_reviewers.push(login.to_string());
             }
         }
     }
@@ -1322,7 +1349,7 @@ fn list_state_from_node(node: &Value, enterprise: Option<bool>) -> ListState {
             None
         }
     };
-    ListState { review_decision, reviewed_logins }
+    ListState { review_decision, reviewed_logins, pending_reviewers }
 }
 
 /// One read-only GraphQL request per up-to-100 merge requests, mirroring T3's list-state query.
@@ -1417,11 +1444,19 @@ fn apply_list_states(
     };
     let available = !states.is_empty();
     for item in items.iter_mut() {
-        if let Some(number) = item["number"].as_u64()
-            && let Some(state) = states.get(&number)
-        {
+        let Some(number) = item["number"].as_u64() else { continue };
+        if let Some(state) = states.get(&number) {
             item["reviewDecision"] =
                 state.review_decision.map(|value| json!(value)).unwrap_or(Value::Null);
+        }
+        if let Some(viewer) = options.viewer {
+            item["viewer"] = json!(viewer);
+            let requested = states.get(&number).is_some_and(|state| {
+                state.pending_reviewers.iter().any(|login| login.eq_ignore_ascii_case(viewer))
+            });
+            item["viewerReviewRequested"] = json!(requested);
+        } else {
+            item["viewerReviewRequested"] = json!(false);
         }
     }
     if options.reviewing
@@ -1469,22 +1504,20 @@ fn handle_pr_list(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Valu
     for project in resolved {
         let host = project.remote.host.clone();
         let encoded = encode_project_path(&project.remote.project);
-        let needs_viewer = involvement == "authored" || involvement == "reviewing" || author_is_me;
-        let viewer = if needs_viewer {
-            match viewer_username(ctx, &project.root, &host) {
-                Ok(name) => Some(name),
-                Err(error) => {
-                    let mut entry = error.value();
-                    entry["projectId"] = json!(project.project.id);
-                    entry["projectTitle"] = json!(project.project.title);
-                    entry["provider"] = json!("gitlab");
-                    entry["host"] = json!(host);
-                    errors.push(entry);
-                    continue;
-                }
+        let must_viewer = involvement == "authored" || involvement == "reviewing" || author_is_me;
+        let viewer = match viewer_username(ctx, &project.root, &host) {
+            Ok(name) => Some(name),
+            Err(error) if must_viewer => {
+                let mut entry = error.value();
+                entry["projectId"] = json!(project.project.id);
+                entry["projectTitle"] = json!(project.project.title);
+                entry["provider"] = json!("gitlab");
+                entry["host"] = json!(host);
+                errors.push(entry);
+                continue;
             }
-        } else {
-            None
+            // For an ordinary list the viewer only decorates rows; missing it is not fatal.
+            Err(_) => None,
         };
         let effective_author = if author_is_me { viewer.clone() } else { author_filter.clone() };
         let mut match_filters = filters.clone();
@@ -1644,6 +1677,9 @@ fn handle_pr_list(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Valu
         let mut payload = project_payload(&project);
         payload["items"] = Value::Array(page_items);
         payload["truncated"] = json!(truncated);
+        if let Some(viewer) = &viewer {
+            payload["viewer"] = json!(viewer);
+        }
         if states_unavailable {
             payload["statesUnavailable"] = json!(true);
         }
@@ -1674,29 +1710,76 @@ fn note_url(mr_url: &str, id: u64) -> String {
 
 /// Maps GitLab discussions (diff threads) and plain notes into the shapes the T3 activity
 /// builders already read: `comments` (issue-style) and `reviewComments` (diff threads).
+struct ApprovalNote {
+    at: String,
+    author: Value,
+    approved: bool,
+}
+
+/// True when a thread's saved diff refs differ from the merge request's current diff refs.
+fn refs_are_outdated(position: &Value, current: Option<&Value>) -> bool {
+    let Some(current) = current.filter(|refs| refs.is_object()) else {
+        return false;
+    };
+    let mut complete = true;
+    let mut differs = false;
+    for key in ["base_sha", "start_sha", "head_sha"] {
+        let stored = position.get(key).and_then(Value::as_str);
+        let now = current.get(key).and_then(Value::as_str);
+        match (stored, now) {
+            (Some(stored), Some(now)) => {
+                if stored != now {
+                    differs = true;
+                }
+            }
+            _ => {
+                complete = false;
+            }
+        }
+    }
+    complete && differs
+}
+
+/// Maps GitLab discussions (diff threads) and plain notes into the shapes the T3 activity
+/// builders read: `comments` (issue-style), `reviewComments` (diff threads), and the raw
+/// approval/unapproval system notes for the fallback when `/approvals` is unsupported.
 fn normalize_discussions(
     discussions: &Value,
     mr_url: &str,
-) -> (Vec<Value>, Vec<Value>, Vec<Value>) {
+    mr_diff_refs: Option<&Value>,
+) -> (Vec<Value>, Vec<Value>, Vec<ApprovalNote>) {
     let mut comments = Vec::new();
     let mut review_comments = Vec::new();
-    let mut approvers: Vec<Value> = Vec::new();
+    let mut approval_notes: Vec<ApprovalNote> = Vec::new();
     let Some(list) = discussions.as_array() else {
-        return (comments, review_comments, approvers);
+        return (comments, review_comments, approval_notes);
     };
     for discussion in list {
         let notes = discussion.get("notes").and_then(Value::as_array);
         let Some(notes) = notes else { continue };
         let mut root_review_id: Option<u64> = None;
+        let thread_resolved = notes
+            .first()
+            .and_then(|note| note.get("resolved"))
+            .and_then(Value::as_bool)
+            .or_else(|| discussion.get("resolved").and_then(Value::as_bool))
+            .unwrap_or(false);
         for note in notes {
             let id = note.get("id").and_then(Value::as_u64).unwrap_or(0);
             if note.get("system").and_then(Value::as_bool) == Some(true) {
                 let body = as_str(note, "body").to_ascii_lowercase();
-                if body.contains("approved this merge request") {
-                    let author = note_author(note);
-                    if !approvers.iter().any(|known| known == &author) {
-                        approvers.push(author);
-                    }
+                if body.contains("unapproved this merge request") {
+                    approval_notes.push(ApprovalNote {
+                        at: as_str(note, "created_at"),
+                        author: note_author(note),
+                        approved: false,
+                    });
+                } else if body.contains("approved this merge request") {
+                    approval_notes.push(ApprovalNote {
+                        at: as_str(note, "created_at"),
+                        author: note_author(note),
+                        approved: true,
+                    });
                 }
                 continue;
             }
@@ -1711,25 +1794,57 @@ fn normalize_discussions(
                         id
                     }
                 };
-                let path = position
-                    .get("new_path")
-                    .and_then(Value::as_str)
-                    .filter(|path| !path.is_empty())
-                    .or_else(|| position.get("old_path").and_then(Value::as_str))
-                    .unwrap_or("");
-                let new_line = position.get("new_line").and_then(Value::as_u64);
-                let old_line = position.get("old_line").and_then(Value::as_u64);
-                let (line, side) = match new_line {
-                    Some(line) => (Some(line), "RIGHT"),
-                    None => (old_line, "LEFT"),
+                let position_type =
+                    position.get("position_type").and_then(Value::as_str).unwrap_or("text");
+                let new_line =
+                    position.get("new_line").and_then(Value::as_u64).filter(|line| *line > 0);
+                let old_line =
+                    position.get("old_line").and_then(Value::as_u64).filter(|line| *line > 0);
+                let (path, side, line): (String, &str, Option<u64>) = match position_type {
+                    "file" | "image" => {
+                        let path = position
+                            .get("new_path")
+                            .and_then(Value::as_str)
+                            .filter(|path| !path.is_empty())
+                            .or_else(|| position.get("old_path").and_then(Value::as_str))
+                            .unwrap_or("");
+                        (path.to_string(), "RIGHT", None)
+                    }
+                    "text" => {
+                        let (side, raw_line) = match new_line {
+                            Some(line) => ("RIGHT", Some(line)),
+                            None => ("LEFT", old_line),
+                        };
+                        let path = if side == "LEFT" {
+                            position
+                                .get("old_path")
+                                .and_then(Value::as_str)
+                                .filter(|path| !path.is_empty())
+                                .or_else(|| position.get("new_path").and_then(Value::as_str))
+                        } else {
+                            position
+                                .get("new_path")
+                                .and_then(Value::as_str)
+                                .filter(|path| !path.is_empty())
+                                .or_else(|| position.get("old_path").and_then(Value::as_str))
+                        };
+                        (path.unwrap_or("").to_string(), side, raw_line)
+                    }
+                    _ => continue,
                 };
+                if path.is_empty() {
+                    continue;
+                }
+                let outdated = refs_are_outdated(position, mr_diff_refs);
                 review_comments.push(json!({
                     "id": id,
                     "in_reply_to_id": if root == id { Value::Null } else { json!(root) },
                     "path": path,
-                    "line": if side == "RIGHT" { json!(line) } else { Value::Null },
-                    "original_line": line,
+                    "line": line.map(Value::from).unwrap_or(Value::Null),
+                    "original_line": line.map(Value::from).unwrap_or(Value::Null),
                     "side": side,
+                    "is_resolved": thread_resolved,
+                    "is_outdated": outdated,
                     "user": author,
                     "body": body,
                     "created_at": created_at,
@@ -1749,7 +1864,31 @@ fn normalize_discussions(
             }
         }
     }
-    (comments, review_comments, approvers)
+    (comments, review_comments, approval_notes)
+}
+
+/// Replays approved/unapproved system notes in time order for hosts whose `/approvals` is absent.
+fn approvals_from_notes(notes: &[ApprovalNote]) -> (Option<&'static str>, Vec<Value>) {
+    let mut ordered: Vec<&ApprovalNote> = notes.iter().collect();
+    ordered.sort_by(|left, right| left.at.cmp(&right.at));
+    let mut current: Vec<Value> = Vec::new();
+    for note in ordered {
+        let login = note.author["login"].as_str().unwrap_or("").to_string();
+        if note.approved {
+            let known = current.iter().any(|actor| {
+                actor["login"].as_str().is_some_and(|it| it.eq_ignore_ascii_case(&login))
+            });
+            if !known {
+                current.push(note.author.clone());
+            }
+        } else {
+            current.retain(|actor| {
+                !actor["login"].as_str().is_some_and(|it| it.eq_ignore_ascii_case(&login))
+            });
+        }
+    }
+    let decision = if current.is_empty() { None } else { Some("APPROVED") };
+    (decision, current)
 }
 
 fn merge_request_approvals(
@@ -1796,8 +1935,15 @@ fn change_stats(changes: &Value) -> (u64, u64) {
     };
     for change in list {
         let Some(diff) = change.get("diff").and_then(Value::as_str) else { continue };
+        let mut in_hunk = false;
         for line in diff.lines() {
-            if line.starts_with("+++") || line.starts_with("---") {
+            if line.starts_with("@@") {
+                in_hunk = true;
+                continue;
+            }
+            // File headers only appear before the first hunk; inside a hunk a line starting
+            // with `++`/`--` is content and counts.
+            if !in_hunk {
                 continue;
             }
             if line.starts_with('+') {
@@ -1948,20 +2094,16 @@ fn handle_pr_view(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Valu
         Ok(Err(error)) => return failure_response(error),
         Err(_) => return failure_response(join_failure()),
     };
-    let (comments, review_comments, mut approvers) = normalize_discussions(&discussions, &url);
-    // GitLab CE may not serve the approvals endpoint (404); that is reported as "no verdict",
-    // while denied, offline, rate-limited or malformed answers stay real failures.
-    let (review_decision, approval_list) = match approvals_res {
+    let (comments, review_comments, approval_notes) =
+        normalize_discussions(&discussions, &url, mr.get("diff_refs"));
+    // /approvals is authoritative when it answers (it lists only current approvers). GitLab CE
+    // may not serve it (404): then replay approved/unapproved notes, which keep revocations.
+    let (review_decision, approvers) = match approvals_res {
         Ok(Ok(answer)) => answer,
-        Ok(Err(error)) if error.reason == "not-found" => (None, Vec::new()),
+        Ok(Err(error)) if error.reason == "not-found" => approvals_from_notes(&approval_notes),
         Ok(Err(error)) => return failure_response(error),
         Err(_) => return failure_response(join_failure()),
     };
-    for approver in approval_list {
-        if !approvers.iter().any(|known| known == &approver) {
-            approvers.push(approver);
-        }
-    }
     let (commits, commits_truncated) = match commits_res {
         Ok(Ok(answer)) => answer,
         Ok(Err(error)) => return failure_response(error),
@@ -2760,9 +2902,12 @@ fn handle_issue_detail(projects: &[Project], request: &Value, ctx: &ForgeCtx) ->
             ));
         }
     };
+    let total_comments =
+        issue.get("user_notes_count").and_then(Value::as_i64).unwrap_or(comments.len() as i64);
     let mut data = normalize_issue_list_item(&issue);
     data["body"] = json!(issue.get("description").and_then(Value::as_str).unwrap_or(""));
     data["comments"] = Value::Array(comments);
+    data["commentCount"] = json!(total_comments);
     data["commentsTruncated"] = json!(next_cursor.is_some());
     data["commentsNextCursor"] = next_cursor.map(Value::String).unwrap_or(Value::Null);
     let mut payload = project_payload(&target);
@@ -3000,8 +3145,11 @@ mod tests {
             assert_eq!(host, "gitlab.example.com");
             if path == "graphql" {
                 return Ok(r#"{"data": {"metadata": {"enterprise": true}, "project": {"mergeRequests": {"nodes": [
-                    {"iid": "7", "approved": true, "approvedBy": {"nodes": [{"username": "carol"}]}, "reviewers": {"nodes": []}}
+                    {"iid": "7", "approved": true, "approvedBy": {"nodes": [{"username": "carol"}]}, "reviewers": {"nodes": [{"username": "ada", "mergeRequestInteraction": {"reviewState": "UNREVIEWED"}}, {"username": "bob", "mergeRequestInteraction": {"reviewState": "APPROVED"}}]}}
                 ]}}}}"#.to_string());
+            }
+            if path == "user" {
+                return Ok(r#"{"username": "ada"}"#.to_string());
             }
             assert!(path.starts_with("projects/acme%2Fplatform%2Fapi/merge_requests?"), "{path}");
             assert!(path.contains("state=opened"));
@@ -3216,6 +3364,8 @@ mod tests {
             "private_token=SECRET123&x=1",
             "access_token=SECRET123",
             "Authorization: Basic QWxhZGRpbjpvcGVuc2VzYW1l",
+            "PRIVATE-TOKEN: SECRET123",
+            "JOB-TOKEN: SECRET123",
         ] {
             let redacted = redact(text);
             assert!(!redacted.contains("SECRET123"), "{redacted}");
@@ -3514,13 +3664,15 @@ mod tests {
           {"iid": 1, "title": "Mine approved", "author": {"username": "ada"}, "state": "opened", "web_url": "u1"},
           {"iid": 2, "title": "Bob reviewed", "author": {"username": "bob"}, "state": "opened", "web_url": "u2"},
           {"iid": 3, "title": "Mine reviewed", "author": {"username": "carl"}, "state": "opened", "web_url": "u3"},
-          {"iid": 4, "title": "Mine wants changes", "author": {"username": "dana"}, "state": "opened", "web_url": "u4"}
+          {"iid": 4, "title": "Mine wants changes", "author": {"username": "dana"}, "state": "opened", "web_url": "u4"},
+          {"iid": 5, "title": "Pending my review", "author": {"username": "erin"}, "state": "opened", "web_url": "u5"}
         ]"#;
         let graphql = r#"{"data": {"metadata": {"enterprise": false}, "project": {"mergeRequests": {"nodes": [
             {"iid": "1", "approved": true, "approvedBy": {"nodes": [{"username": "ada"}]}, "reviewers": {"nodes": [{"username": "ada", "mergeRequestInteraction": {"reviewState": "APPROVED"}}]}},
             {"iid": "2", "approved": null, "approvedBy": {"nodes": []}, "reviewers": {"nodes": [{"username": "bob", "mergeRequestInteraction": {"reviewState": "APPROVED"}}]}},
             {"iid": "3", "approved": null, "approvedBy": {"nodes": []}, "reviewers": {"nodes": [{"username": "ada", "mergeRequestInteraction": {"reviewState": "REVIEWED"}}]}},
-            {"iid": "4", "approved": null, "approvedBy": {"nodes": []}, "reviewers": {"nodes": [{"username": "ada", "mergeRequestInteraction": {"reviewState": "REQUESTED_CHANGES"}}]}}
+            {"iid": "4", "approved": null, "approvedBy": {"nodes": []}, "reviewers": {"nodes": [{"username": "ada", "mergeRequestInteraction": {"reviewState": "REQUESTED_CHANGES"}}]}},
+            {"iid": "5", "approved": null, "approvedBy": {"nodes": []}, "reviewers": {"nodes": [{"username": "ada", "mergeRequestInteraction": {"reviewState": "UNREVIEWED"}}]}}
         ]}}}}"#;
         let run = |_root: &Path, _host: &str, req: &GlabRequest| -> Result<String, GlabFailure> {
             match req.path {
@@ -3545,7 +3697,51 @@ mod tests {
             .iter()
             .filter_map(|item| item["number"].as_u64())
             .collect();
-        assert_eq!(numbers, vec![2], "only MRs the viewer has not answered");
+        assert_eq!(numbers, vec![2, 5], "only MRs the viewer has not answered");
+        let result = &reply["results"][0];
+        assert_eq!(result["viewer"], "ada", "viewer reaches the UI viewers map");
+        let items = result["items"].as_array().unwrap();
+        let pending = items.iter().find(|item| item["number"] == 5).unwrap();
+        assert_eq!(pending["viewer"], "ada");
+        assert_eq!(
+            pending["viewerReviewRequested"], true,
+            "UNREVIEWED reviewer is a pending request"
+        );
+        let other = items.iter().find(|item| item["number"] == 2).unwrap();
+        assert_eq!(other["viewerReviewRequested"], false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn authored_list_carries_viewer_for_the_ui_contract() {
+        let (dir, project) = gitlab_repo("authored", "https://gitlab.example.com/acme/api.git");
+        let mrs = r#"[{"iid": 1, "title": "Mine", "author": {"username": "ada"}, "state": "opened", "web_url": "u1"}]"#;
+        let graphql = r#"{"data": {"metadata": {"enterprise": false}, "project": {"mergeRequests": {"nodes": [
+            {"iid": "1", "approved": null, "approvedBy": {"nodes": []}, "reviewers": {"nodes": [{"username": "ada", "mergeRequestInteraction": {"reviewState": "UNREVIEWED"}}]}}
+        ]}}}}"#;
+        let run = |_root: &Path, _host: &str, req: &GlabRequest| -> Result<String, GlabFailure> {
+            match req.path {
+                "user" => Ok(r#"{"username": "ada"}"#.to_string()),
+                "graphql" => Ok(graphql.to_string()),
+                path if path.starts_with("projects/acme%2Fapi/merge_requests?") => {
+                    assert!(path.contains("author_username=ada"), "{path}");
+                    Ok(mrs.to_string())
+                }
+                _ => Err(GlabFailure::new("not-found", "no fixture")),
+            }
+        };
+        let reply = handle_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_pr_list", "state": "open", "limit": 10, "involvement": "authored"}),
+            &run,
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        let result = &reply["results"][0];
+        assert_eq!(result["viewer"], "ada");
+        let item = &result["items"][0];
+        assert_eq!(item["author"]["login"], "ada");
+        assert_eq!(item["viewer"], "ada");
+        assert_eq!(item["viewerReviewRequested"], true);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4360,5 +4556,194 @@ mod tests {
         let candidate = parse_remote_candidate("https://git.acme.dev/acme/tool.git").unwrap();
         let remote = refine_unknown_remote(&candidate, &[cached("").unwrap()]).unwrap();
         assert_eq!(remote.host, "git.acme.dev");
+    }
+
+    fn view_fixture_runner(
+        mr: &'static str,
+        discussions: &'static str,
+        approvals: Result<&'static str, GlabFailure>,
+    ) -> impl Fn(&Path, &str, &GlabRequest) -> Result<String, GlabFailure> + Sync {
+        let approvals = approvals.map(|body| body.to_string());
+        move |_root: &Path, _host: &str, req: &GlabRequest| -> Result<String, GlabFailure> {
+            let path = req.path;
+            if path.ends_with("/merge_requests/3") {
+                return Ok(mr.to_string());
+            }
+            if path.contains("/discussions") {
+                return Ok(discussions.to_string());
+            }
+            if path.contains("/approvals") {
+                return match &approvals {
+                    Ok(body) => Ok(body.clone()),
+                    Err(error) => Err(GlabFailure::new(&error.reason, &error.message)),
+                };
+            }
+            if path.contains("/commits") {
+                return Ok("[]".to_string());
+            }
+            if path.contains("/changes") {
+                return Ok(r#"{"changes": []}"#.to_string());
+            }
+            Err(GlabFailure::new("not-found", "no fixture"))
+        }
+    }
+
+    #[test]
+    fn thread_metadata_keeps_left_side_resolution_and_outdated_state() {
+        let (dir, project) = gitlab_repo("threads", "https://gitlab.example.com/acme/api.git");
+        let mr = r#"{"iid": 3, "web_url": "https://gitlab.example.com/acme/api/-/merge_requests/3", "sha": "head",
+            "diff_refs": {"base_sha": "base", "start_sha": "start", "head_sha": "head"}}"#;
+        let discussions = r#"[
+          {"notes": [
+            {"id": 11, "system": false, "body": "left current", "created_at": "2026-01-01T00:00:00Z", "author": {"username": "bob"}, "resolved": true,
+             "position": {"position_type": "text", "old_path": "src/a.rs", "new_path": "src/a.rs", "old_line": 7, "new_line": null, "base_sha": "base", "start_sha": "start", "head_sha": "head"}},
+            {"id": 12, "system": false, "in_reply_to_id": 11, "body": "reply", "created_at": "2026-01-01T00:01:00Z", "author": {"username": "carl"},
+             "position": {"position_type": "text", "old_path": "src/a.rs", "new_path": "src/a.rs", "old_line": 7, "new_line": null, "base_sha": "base", "start_sha": "start", "head_sha": "head"}}
+          ]},
+          {"notes": [
+            {"id": 21, "system": false, "body": "right outdated", "created_at": "2026-01-01T00:02:00Z", "author": {"username": "bob"}, "resolved": false,
+             "position": {"position_type": "text", "old_path": "src/b.rs", "new_path": "src/b.rs", "old_line": 3, "new_line": 9, "base_sha": "oldbase", "start_sha": "start", "head_sha": "head"}}
+          ]},
+          {"notes": [
+            {"id": 31, "system": false, "body": "file level", "created_at": "2026-01-01T00:03:00Z", "author": {"username": "dana"}, "resolved": false,
+             "position": {"position_type": "file", "new_path": "asset.bin", "old_path": "asset.bin"}}
+          ]}
+        ]"#;
+        let run =
+            view_fixture_runner(mr, discussions, Ok(r#"{"approved": false, "approved_by": []}"#));
+        let reply = handle_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_pr_view", "projectId": "p1", "number": 3}),
+            &run,
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        let comments = reply["data"]["reviewComments"].as_array().unwrap();
+        let left = comments.iter().find(|comment| comment["id"] == 11).unwrap();
+        assert_eq!(left["side"], "LEFT");
+        assert_eq!(left["line"], 7, "left-side comments keep old_line");
+        assert_eq!(left["original_line"], 7);
+        assert_eq!(left["is_resolved"], true);
+        assert_eq!(left["is_outdated"], false);
+        let reply_note = comments.iter().find(|comment| comment["id"] == 12).unwrap();
+        assert_eq!(reply_note["in_reply_to_id"], 11);
+        assert_eq!(reply_note["is_resolved"], true);
+        let outdated = comments.iter().find(|comment| comment["id"] == 21).unwrap();
+        assert_eq!(outdated["side"], "RIGHT");
+        assert_eq!(outdated["line"], 9);
+        assert_eq!(outdated["is_outdated"], true, "older diff refs mark the thread outdated");
+        let file_level = comments.iter().find(|comment| comment["id"] == 31).unwrap();
+        assert_eq!(file_level["line"], Value::Null);
+        assert_eq!(file_level["is_outdated"], false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn revoked_approvals_are_not_current_and_notes_fallback_replays_revocations() {
+        let (dir, project) = gitlab_repo("revoked", "https://gitlab.example.com/acme/api.git");
+        let mr =
+            r#"{"iid": 3, "web_url": "https://gitlab.example.com/acme/api/-/merge_requests/3"}"#;
+        let discussions = r#"[
+          {"notes": [{"id": 1, "system": true, "body": "carol approved this merge request", "created_at": "2026-01-01T00:00:00Z", "author": {"username": "carol", "name": "Carol"}}]},
+          {"notes": [{"id": 2, "system": true, "body": "carol unapproved this merge request", "created_at": "2026-01-02T00:00:00Z", "author": {"username": "carol", "name": "Carol"}}]}
+        ]"#;
+        // /approvals answers with no current approver: the revoked note must not resurrect carol.
+        let revoked =
+            view_fixture_runner(mr, discussions, Ok(r#"{"approved": false, "approved_by": []}"#));
+        let reply = handle_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_pr_view", "projectId": "p1", "number": 3}),
+            &revoked,
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["data"]["reviews"], json!([]), "revoked approver is not current");
+        assert_eq!(reply["data"]["reviewDecision"], Value::Null);
+
+        // /approvals unsupported (404): replay notes in order so revocations remove approvers.
+        let notes = r#"[
+          {"notes": [{"id": 1, "system": true, "body": "carol approved this merge request", "created_at": "2026-01-01T00:00:00Z", "author": {"username": "carol"}}]},
+          {"notes": [{"id": 2, "system": true, "body": "carol unapproved this merge request", "created_at": "2026-01-02T00:00:00Z", "author": {"username": "carol"}}]},
+          {"notes": [{"id": 3, "system": true, "body": "dave approved this merge request", "created_at": "2026-01-03T00:00:00Z", "author": {"username": "dave"}}]},
+          {"notes": [{"id": 4, "system": true, "body": "bob approved this merge request", "created_at": "2026-01-04T00:00:00Z", "author": {"username": "bob"}}]},
+          {"notes": [{"id": 5, "system": true, "body": "bob unapproved this merge request", "created_at": "2026-01-05T00:00:00Z", "author": {"username": "bob"}}]}
+        ]"#;
+        let missing = GlabFailure::new("not-found", "404 Not Found");
+        let fallback = view_fixture_runner(mr, notes, Err(missing));
+        let reply = handle_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_pr_view", "projectId": "p1", "number": 3}),
+            &fallback,
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        let reviews = reply["data"]["reviews"].as_array().unwrap();
+        assert_eq!(reviews.len(), 1, "{reviews:?}");
+        assert_eq!(reviews[0]["author"]["login"], "dave");
+        assert_eq!(reply["data"]["reviewDecision"], "APPROVED");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_detail_keeps_total_comment_count_beyond_page() {
+        let (dir, project) = gitlab_repo("issue-total", "https://gitlab.example.com/acme/api.git");
+        let run = |_root: &Path, _host: &str, req: &GlabRequest| -> Result<String, GlabFailure> {
+            if req.path.ends_with("/issues/5") {
+                return Ok(r#"{"iid": 5, "title": "Busy", "web_url": "https://gitlab.example.com/acme/api/-/issues/5", "state": "opened", "user_notes_count": 130}"#.to_string());
+            }
+            if req.path.contains("/issues/5/notes") {
+                let notes: Vec<String> = (1..=100u64)
+                    .map(|id| format!(r#"{{"id": {id}, "system": false, "body": "c{id}", "author": {{"username": "bob"}}}}"#))
+                    .collect();
+                return Ok(format!("[{}]", notes.join(",")));
+            }
+            Err(GlabFailure::new("not-found", "no fixture"))
+        };
+        let reply = handle_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_issue_detail", "projectId": "p1", "key": "5"}),
+            &run,
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["data"]["commentCount"], 130, "total survives the page array");
+        assert_eq!(reply["data"]["comments"].as_array().map(Vec::len), Some(100));
+        assert_eq!(reply["data"]["commentsNextCursor"], "2");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn hot_path_never_waits_for_an_in_flight_auth_probe() {
+        {
+            let mut guard = AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+            *guard = Some((
+                Instant::now().checked_sub(Duration::from_secs(120)).unwrap_or_else(Instant::now),
+                Vec::new(),
+            ));
+        }
+        let started = std::sync::Arc::new(AtomicBool::new(false));
+        let started_in_probe = std::sync::Arc::clone(&started);
+        let probe = std::thread::spawn(move || {
+            authenticated_hosts_with(&|| {
+                started_in_probe.store(true, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(600));
+                vec!["git.acme.dev".to_string()]
+            })
+        });
+        while !started.load(Ordering::SeqCst) {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let began = Instant::now();
+        let cached = cached_authenticated_hosts();
+        let elapsed = began.elapsed();
+        assert!(elapsed < Duration::from_millis(250), "hot path waited {elapsed:?} on the probe");
+        assert!(cached.is_empty());
+        let _ = probe.join();
+        *AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        AUTH_REFRESH_IN_FLIGHT.store(false, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn change_stats_counts_hunk_lines_that_start_with_plus_plus_or_minus_minus() {
+        let changes = json!({"changes": [{"diff": "--- a/x.rs\n+++ b/x.rs\n@@ -1,5 +1,5 @@\n context\n--- removed content\n+++ added content\n-other\n+plus\n"}]});
+        assert_eq!(change_stats(&changes), (2, 2));
+        let plain = json!({"changes": [{"diff": "@@ -1,2 +1,3 @@\n a\n-b\n+c\n+d\n"}]});
+        assert_eq!(change_stats(&plain), (2, 1));
     }
 }

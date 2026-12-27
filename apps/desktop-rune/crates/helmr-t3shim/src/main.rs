@@ -1489,7 +1489,8 @@ fn build_pr_entry(project: &Value, item: &Value) -> Value {
         "labels": gh_labels(&item["labels"]),
         "reviewDecision": pr_review_decision(review),
         "checksState": overall,
-        "viewerReviewRequested": false,
+        "viewer": item["viewer"].as_str(),
+        "viewerReviewRequested": item["viewerReviewRequested"].as_bool().unwrap_or(false),
     })
 }
 
@@ -1516,11 +1517,16 @@ fn push_forge_provider(
 fn build_pr_list(reply: &Value) -> Value {
     let mut entries = Vec::new();
     let mut grouped: Vec<(String, String, Vec<Value>)> = Vec::new();
+    let mut viewers = serde_json::Map::new();
     let mut truncated = false;
     if let Some(results) = reply["results"].as_array() {
         for result in results {
             if let Some(id) = result["projectId"].as_str() {
                 push_forge_provider(&mut grouped, result, id);
+            }
+            if let Some(viewer) = result["viewer"].as_str().filter(|viewer| !viewer.is_empty()) {
+                let host = result["host"].as_str().unwrap_or("github.com");
+                viewers.insert(host.to_string(), json!(viewer));
             }
             truncated |= result["truncated"].as_bool().unwrap_or(false);
             if let Some(items) = result["items"].as_array() {
@@ -1556,7 +1562,7 @@ fn build_pr_list(reply: &Value) -> Value {
         })
         .collect();
     json!({
-        "viewers": {},
+        "viewers": viewers,
         "providers": providers,
         "entries": entries,
         "errors": errors,
@@ -1820,7 +1826,10 @@ fn build_review_threads(data: &Value) -> Vec<Value> {
         .map(|(id, items)| {
             let root = items[0];
             let line = root["line"].as_u64().or_else(|| root["original_line"].as_u64());
-            let outdated = root["line"].is_null() && root["original_line"].as_u64().is_some();
+            let outdated = root["is_outdated"].as_bool().unwrap_or_else(|| {
+                root["line"].is_null() && root["original_line"].as_u64().is_some()
+            });
+            let is_resolved = root["is_resolved"].as_bool().unwrap_or(false);
             let side = match root["side"].as_str().unwrap_or("RIGHT").to_ascii_lowercase().as_str()
             {
                 "left" => "left",
@@ -1848,7 +1857,7 @@ fn build_review_threads(data: &Value) -> Vec<Value> {
                 "path": root["path"].as_str().unwrap_or(""),
                 "line": line,
                 "side": side,
-                "isResolved": false,
+                "isResolved": is_resolved,
                 "isOutdated": outdated,
                 "comments": comments,
                 "commentCount": comments.len(),
@@ -1902,7 +1911,7 @@ fn build_issue_summary(project: &Value, item: &Value) -> Value {
         "closedAt": item["closedAt"].as_str().or_else(|| item["closed_at"].as_str()),
         "assignees": gh_people(item.get("assignees").unwrap_or(&Value::Null)),
         "labels": gh_issue_labels(item.get("labels").unwrap_or(&Value::Null)),
-        "commentCount": item["comments"].as_i64().or_else(|| item["comments"].as_array().map(|a| a.len() as i64)).unwrap_or(0),
+        "commentCount": item["commentCount"].as_i64().or_else(|| item["comments"].as_i64()).or_else(|| item["comments"].as_array().map(|a| a.len() as i64)).unwrap_or(0),
     })
 }
 
@@ -2080,8 +2089,9 @@ fn build_issue_detail(reply: &Value) -> Value {
     ]);
     detail["body"] = json!(data["body"].as_str().unwrap_or(""));
     detail["reactions"] = Value::Null;
+    let total_comments = detail["commentCount"].as_i64().unwrap_or(comments.len() as i64);
     detail["comments"] = json!(comments);
-    detail["commentCount"] = json!(comments.len());
+    detail["commentCount"] = json!(total_comments);
     detail["commentAudiences"] = json!(false);
     detail["commentsCursor"] = data
         .get("commentsNextCursor")
@@ -9169,5 +9179,72 @@ mod tests {
         }));
         assert_eq!(list["entries"][0]["checksState"], "passing");
         assert_eq!(list["providers"][0]["searchesOnHost"], true);
+    }
+
+    #[test]
+    fn viewer_review_request_and_thread_metadata_reach_the_ui_contract() {
+        let list = build_pr_list(&json!({
+            "provider": "gitlab",
+            "results": [{
+                "projectId": "p1", "projectTitle": "API", "repository": "acme/api",
+                "host": "gitlab.example.com", "provider": "gitlab", "viewer": "ada", "truncated": false,
+                "items": [
+                    {"number": 5, "title": "Pending", "url": "u5", "author": {"login": "erin"},
+                     "state": "OPEN", "labels": [], "viewer": "ada", "viewerReviewRequested": true},
+                    {"number": 6, "title": "Someone else's request", "url": "u6", "author": {"login": "ada"},
+                     "state": "OPEN", "labels": [], "viewer": "ada", "viewerReviewRequested": false}
+                ]
+            }],
+            "errors": []
+        }));
+        assert_eq!(list["viewers"]["gitlab.example.com"], "ada");
+        let entries = list["entries"].as_array().unwrap();
+        assert_eq!(entries[0]["viewer"], "ada");
+        assert_eq!(entries[0]["viewerReviewRequested"], true);
+        assert_eq!(entries[1]["viewer"], "ada");
+        assert_eq!(entries[1]["viewerReviewRequested"], false);
+
+        let activity = build_pr_activity(&json!({
+            "data": {
+                "comments": [], "reviews": [], "latestReviews": [], "commits": [],
+                "reviewComments": [
+                    {"id": 11, "in_reply_to_id": null, "path": "src/a.rs", "line": 7, "original_line": 7, "side": "LEFT",
+                     "is_resolved": true, "is_outdated": false, "user": {"login": "bob"}, "body": "left", "created_at": "t1"},
+                    {"id": 21, "in_reply_to_id": null, "path": "src/b.rs", "line": 9, "original_line": 9, "side": "RIGHT",
+                     "is_resolved": false, "is_outdated": true, "user": {"login": "bob"}, "body": "old", "created_at": "t2"},
+                    {"id": 31, "in_reply_to_id": null, "path": "asset.bin", "line": null, "original_line": null, "side": "RIGHT",
+                     "is_resolved": false, "is_outdated": false, "user": {"login": "bob"}, "body": "file", "created_at": "t3"},
+                    {"id": 41, "in_reply_to_id": null, "path": "old.rs", "line": null, "original_line": 5, "side": "RIGHT",
+                     "user": {"login": "bob"}, "body": "github outdated fallback", "created_at": "t4"}
+                ]
+            }
+        }));
+        let threads = activity["reviewThreads"].as_array().unwrap();
+        let left = threads.iter().find(|thread| thread["id"] == "review-11").unwrap();
+        assert_eq!(left["side"], "left");
+        assert_eq!(left["line"], 7);
+        assert_eq!(left["isResolved"], true);
+        assert_eq!(left["isOutdated"], false);
+        let outdated = threads.iter().find(|thread| thread["id"] == "review-21").unwrap();
+        assert_eq!(outdated["isOutdated"], true);
+        let file = threads.iter().find(|thread| thread["id"] == "review-31").unwrap();
+        assert_eq!(file["line"], Value::Null);
+        assert_eq!(file["isOutdated"], false);
+        let legacy = threads.iter().find(|thread| thread["id"] == "review-41").unwrap();
+        assert_eq!(legacy["isOutdated"], true, "GitHub line-null threads still fall back");
+
+        let detail = build_issue_detail(&json!({
+            "ok": true, "provider": "gitlab", "projectId": "p1", "projectTitle": "API",
+            "repository": "acme/api", "host": "gitlab.example.com",
+            "data": {
+                "number": 5, "title": "Busy", "body": "b", "url": "u", "state": "opened",
+                "author": {"login": "ada"}, "assignees": [], "labels": [],
+                "commentCount": 130, "commentsNextCursor": "2",
+                "comments": [{"id": "note-1", "author": {"login": "bob"}, "body": "c1", "createdAt": "t"}]
+            }
+        }));
+        assert_eq!(detail["commentCount"], 130, "total comment count survives paging");
+        assert_eq!(detail["comments"].as_array().map(Vec::len), Some(1));
+        assert_eq!(detail["commentsCursor"], "2");
     }
 }
