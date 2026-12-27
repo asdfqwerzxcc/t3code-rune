@@ -1207,12 +1207,14 @@ fn build_dori_status(reply: &Value) -> Value {
         "bridge": bridge,
         "bridgeError": bridge_error,
         "backlogItems": backlog_items,
+        "unread": reply.get("unreadReplies").and_then(Value::as_u64).unwrap_or(0),
     })
 }
 
 /// Builds the real T3 bot record for the Dori adapter from host-reported Dori state.
 fn build_dori_bot(reply: &Value, state: &ShimState) -> Value {
     let at = reply.get("updatedAt").and_then(Value::as_u64).unwrap_or_else(now_ms);
+    let last_reply_at = reply.get("lastReplyAt").and_then(Value::as_u64).unwrap_or(at);
     let last_reply = reply.get("lastReply").and_then(Value::as_str).map(str::trim).unwrap_or("");
     let dori_status = build_dori_status(reply);
     json!({
@@ -1246,7 +1248,7 @@ fn build_dori_bot(reply: &Value, state: &ShimState) -> Value {
         "pendingOks": 0,
         "runsToday": Value::Null,
         "replyChoices": Value::Null,
-        "lastReply": { "text": last_reply, "at": iso(at) },
+        "lastReply": { "text": last_reply, "at": iso(last_reply_at) },
         "notice": Value::Null,
         "asking": Value::Null,
         "doriStatus": dori_status,
@@ -3449,6 +3451,7 @@ fn sync_thread_from_reply(state: &Mutex<ShimState>, reply: &Value) {
             detail.get("forkedFromThreadId").and_then(Value::as_str).map(str::to_string);
         existing.forked_from_run_id =
             detail.get("forkedFromRunId").and_then(Value::as_str).map(str::to_string);
+        existing.last_visited_ms = detail.get("lastVisitedAt").and_then(Value::as_u64);
         // A freshly created thread may already have been listed by threads_changed. Hydrate it
         // now from the create reply so an early subscribeThread does not overwrite event ids.
         existing.hydrate_from(&messages);
@@ -3915,6 +3918,41 @@ fn dispatch_command(
                     sync_thread_from_reply(state, &reply);
                     let seq = state.lock().unwrap_or_else(PoisonError::into_inner).seq;
                     vec![exit_success(id, json!({ "sequence": seq }))]
+                }
+                Err(error) => vec![exit_failure(id, &error)],
+            }
+        }
+        "thread.visit" => {
+            let visited_at = payload.get("visitedAt").and_then(wire_ms).unwrap_or_else(now_ms);
+            {
+                let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(thread) = guard.threads.get_mut(&thread_id) {
+                    thread.note_visited(visited_at);
+                    guard.shell_updates.push(ShellUpdate::Thread(thread_id.clone()));
+                }
+            }
+            match host.call(json!({
+                "type": "thread_visit",
+                "threadId": thread_id,
+                "visitedAt": visited_at,
+            })) {
+                Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {
+                    if thread_id == DORI_THREAD_ID {
+                        // The Dori row's unread count comes from the host read marker.
+                        push_dori_bot(state, host);
+                    }
+                    // The shell update for the new lastVisitedAt was queued above.
+                    flush_frames(state);
+                    let seq = state.lock().unwrap_or_else(PoisonError::into_inner).seq;
+                    vec![exit_success(id, json!({ "sequence": seq }))]
+                }
+                Ok(reply) => {
+                    let message = reply
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("helmr-host refused the visit")
+                        .to_string();
+                    vec![exit_failure(id, &message)]
                 }
                 Err(error) => vec![exit_failure(id, &error)],
             }
@@ -4494,6 +4532,8 @@ struct ThreadState {
     project_id: String,
     branch: Option<String>,
     worktree_path: Option<String>,
+    /// When the user last read this thread (host-persisted), for `lastVisitedAt`.
+    last_visited_ms: Option<u64>,
 }
 
 impl ThreadState {
@@ -4515,6 +4555,7 @@ impl ThreadState {
         let project_id = summary.get("projectId").and_then(Value::as_str).unwrap_or("").to_string();
         let branch = summary.get("branch").and_then(Value::as_str).map(str::to_string);
         let worktree_path = summary.get("worktreePath").and_then(Value::as_str).map(str::to_string);
+        let last_visited_ms = summary.get("lastVisitedAt").and_then(Value::as_u64);
         Self {
             id,
             title,
@@ -4548,7 +4589,13 @@ impl ThreadState {
             project_id,
             branch,
             worktree_path,
+            last_visited_ms,
         }
+    }
+
+    /// Moves the read marker forward, never backward.
+    fn note_visited(&mut self, at: u64) {
+        self.last_visited_ms = Some(self.last_visited_ms.map_or(at, |old| old.max(at)));
     }
 
     fn hydrate_from(&mut self, messages: &[Value]) {
@@ -4570,7 +4617,11 @@ impl ThreadState {
             if text.is_empty() && role != "assistant" {
                 continue;
             }
-            let at = base + index as u64;
+            let at = message
+                .get("at")
+                .and_then(Value::as_u64)
+                .filter(|at| *at > 0)
+                .unwrap_or(base + index as u64);
             if role == "user" {
                 let intent =
                     message.get("inputIntent").and_then(Value::as_str).unwrap_or("turn_start");
@@ -4628,6 +4679,13 @@ impl ThreadState {
             } else if role == "assistant" {
                 let run_id =
                     current_run.clone().or_else(|| self.runs.last().map(|run| run.id.clone()));
+                // The hydrated turn ends when its reply was written, not when the user wrote.
+                if let Some(run) = run_id
+                    .as_ref()
+                    .and_then(|run_id| self.runs.iter_mut().find(|run| &run.id == run_id))
+                {
+                    run.end_ms = Some(run.end_ms.map_or(at, |end| end.max(at)));
+                }
                 let ordinal = self.next_ordinal;
                 self.next_ordinal += 1;
                 let item_id = format!("i-{}-{}", self.id, ordinal);
@@ -5745,6 +5803,13 @@ impl ShimState {
                         "inbound": value.get("inbound").cloned().unwrap_or_else(|| json!([])),
                         "unread": value.get("unread").cloned().unwrap_or(json!(0)),
                     });
+                    // The host sends the fresh reply and unread count with the event so the sidebar
+                    // row updates live instead of rebuilding from the connect-time cache.
+                    for key in ["lastReply", "lastReplyAt", "unreadReplies"] {
+                        if let Some(fresh) = value.get(key) {
+                            status[key] = fresh.clone();
+                        }
+                    }
                 }
                 if let Some(status) = self.dori_status.clone() {
                     let bot = build_dori_bot(&status, self);
@@ -5778,6 +5843,8 @@ impl ShimState {
                         thread.running =
                             summary.get("status").and_then(Value::as_str) == Some("running");
                         thread.archived_ms = summary.get("archivedAt").and_then(Value::as_u64);
+                        thread.last_visited_ms =
+                            summary.get("lastVisitedAt").and_then(Value::as_u64);
                         thread.forked_from_thread_id = summary
                             .get("forkedFromThreadId")
                             .and_then(Value::as_str)
@@ -6354,6 +6421,7 @@ impl ShimState {
             "latestRunRequestedAt": last_run.map(|run| iso(run.request_ms)),
             "latestRunStartedAt": last_run.and_then(|run| run.start_ms.map(iso)),
             "latestRunCompletedAt": last_run.and_then(|run| run.end_ms.map(iso)),
+            "lastVisitedAt": thread.last_visited_ms.map(iso),
             "activeRunId": if thread.running { active.map(|run| run.id.clone()) } else { None },
             "activityRunStartedAt": if thread.running { active.and_then(|run| run.start_ms.map(iso)) } else { None },
             "activityRunStatus": if thread.running { Some("running") } else { None },
@@ -6736,6 +6804,58 @@ fn utf16_len(text: &str) -> usize {
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+}
+
+/// Reads a wire timestamp: either unix milliseconds or an ISO `YYYY-MM-DDTHH:MM:SS(.fff)?Z` text.
+fn wire_ms(value: &Value) -> Option<u64> {
+    match value {
+        Value::Number(number) => number.as_u64(),
+        Value::String(text) => parse_iso_ms(text),
+        _ => None,
+    }
+}
+
+/// Parses an ISO UTC timestamp to unix milliseconds.
+fn parse_iso_ms(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let bytes = text.as_bytes();
+    if bytes.len() < 20 || bytes[4] != b'-' || bytes[7] != b'-' || bytes[10] != b'T' {
+        return None;
+    }
+    let num = |range: std::ops::Range<usize>| -> Option<i64> { text.get(range)?.parse().ok() };
+    let (year, month, day) = (num(0..4)?, num(5..7)?, num(8..10)?);
+    let (hour, minute, second) = (num(11..13)?, num(14..16)?, num(17..19)?);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) {
+        return None;
+    }
+    let mut rest = &text[19..];
+    let mut millis = 0i64;
+    if let Some(fraction) = rest.strip_prefix('.') {
+        let digits: String = fraction.chars().take_while(|c| c.is_ascii_digit()).collect();
+        if !digits.is_empty() {
+            millis = format!("{digits:0<3}").get(..3)?.parse().ok()?;
+            rest = &fraction[digits.len()..];
+        }
+    }
+    rest = rest.strip_suffix('Z').or_else(|| rest.strip_suffix('z'))?;
+    if !rest.is_empty() {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    let total = days.checked_mul(86_400_000)?
+        + hour.checked_mul(3_600_000)?
+        + minute.checked_mul(60_000)?
+        + second.checked_mul(1_000)?
+        + millis;
+    u64::try_from(total).ok()
+}
+
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = year.div_euclid(400);
+    let of_era = year.rem_euclid(400);
+    let of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    era * 146_097 + of_era * 365 + of_era / 4 - of_era / 100 + of_year - 719_468
 }
 
 fn iso(ms: u64) -> String {
@@ -7510,5 +7630,122 @@ mod tests {
         assert_eq!(detail["viewerPermissions"]["setState"], false);
         assert_eq!(detail["comments"][0]["body"], "Confirmed");
         assert_eq!(build_issues_comments(&detail_reply)["comments"][0]["author"]["login"], "bob");
+    }
+
+    #[test]
+    fn hydrated_history_keeps_host_message_times_and_reply_end_times() {
+        let mut thread = ThreadState::from_summary(
+            &json!({"id":"bot-dori","title":"Dori","status":"idle","updatedAt": 5_000u64, "lastVisitedAt": 4_000u64}),
+            9_000,
+        );
+        thread.hydrate_from(&[
+            json!({"role":"assistant","text":"Dori status\nLead active","inputIntent":null,"at": 1_000u64}),
+            json!({"role":"user","text":"hello","inputIntent":"turn_start","at": 2_000u64}),
+            json!({"role":"assistant","text":"hi back","inputIntent":null,"at": 3_000u64}),
+        ]);
+        let user = thread.messages.iter().find(|m| m.role == "user").unwrap();
+        assert_eq!(user.at, 2_000, "hydrated user message keeps the host time");
+        let reply = thread.messages.iter().find(|m| m.text == "hi back").unwrap();
+        assert_eq!(reply.at, 3_000, "hydrated reply keeps the host time");
+        let run = thread.runs.last().expect("a run for the exchange");
+        assert_eq!(run.start_ms, Some(2_000));
+        assert_eq!(run.end_ms, Some(3_000), "the run ends at the reply time");
+        let state = state_with_thread(thread);
+        let record = state.thread_record(state.threads.get("bot-dori").unwrap());
+        assert_eq!(record["lastVisitedAt"], iso(4_000));
+        assert_eq!(record["latestRunCompletedAt"], iso(3_000));
+    }
+
+    #[test]
+    fn inbound_changed_refreshes_last_reply_and_dori_unread_without_restart() {
+        let hello = json!({
+            "project": {"name":"workspace","root":"."},
+            "model": "m",
+            "engine": "omo",
+            "threads": []
+        });
+        let mut state = ShimState::new(&hello, "t");
+        state.dori_status = Some(json!({
+            "type": "dori_status",
+            "threadId": "bot-dori",
+            "updatedAt": 100u64,
+            "lastReply": "old reply",
+            "lastReplyAt": 100u64,
+            "unreadReplies": 0u64,
+            "dori": {"available": true},
+            "inbound": {"unread": 0, "inbound": [
+                {"id":"inb-1","source":"helmr","status":"seen","receivedAt":50u64}
+            ]}
+        }));
+        state.on_host_push(&json!({
+            "type": "inbound_changed",
+            "unread": 0,
+            "unreadReplies": 1u64,
+            "lastReply": "fresh reply",
+            "lastReplyAt": 200u64,
+            "inbound": [{
+                "id":"inb-1","source":"helmr","status":"answered",
+                "reply":"fresh reply","receivedAt":50u64,"repliedAt":200u64
+            }]
+        }));
+        let bot = state.pending_bots.take().expect("live inbound change re-pushes the Dori bot");
+        assert_eq!(bot["lastReply"]["text"], "fresh reply");
+        assert_eq!(bot["lastReply"]["at"], iso(200));
+        assert_eq!(bot["doriStatus"]["unread"], 1);
+        assert_eq!(bot["doriStatus"]["bridge"], "idle");
+    }
+
+    #[test]
+    fn wire_timestamps_parse_iso_and_numbers() {
+        assert_eq!(parse_iso_ms("1970-01-01T00:00:00.000Z"), Some(0));
+        assert_eq!(parse_iso_ms("1970-01-01T00:00:01.500Z"), Some(1_500));
+        assert_eq!(wire_ms(&json!(1_790_000_000_000u64)), Some(1_790_000_000_000));
+        assert_eq!(wire_ms(&json!(iso(1_790_000_000_123))), Some(1_790_000_000_123));
+        assert_eq!(parse_iso_ms("not a date"), None);
+        assert_eq!(wire_ms(&Value::Null), None);
+    }
+
+    #[test]
+    fn thread_visit_moves_the_read_marker_forward_only() {
+        let thread = ThreadState::from_summary(
+            &json!({"id":"bot-dori","title":"Dori","status":"idle","updatedAt": 1, "lastVisitedAt": 2_000u64}),
+            1,
+        );
+        let state = state_with_thread(thread);
+        let record = state.thread_record(state.threads.get("bot-dori").unwrap());
+        assert_eq!(record["lastVisitedAt"], iso(2_000));
+        let mut moved = ThreadState::from_summary(
+            &json!({"id":"bot-dori","title":"Dori","status":"idle","updatedAt": 1}),
+            1,
+        );
+        moved.note_visited(3_000);
+        assert_eq!(moved.last_visited_ms, Some(3_000));
+        moved.note_visited(2_500);
+        assert_eq!(moved.last_visited_ms, Some(3_000), "the read marker never moves backward");
+    }
+
+    #[test]
+    fn dori_bot_record_uses_reply_time_and_host_unread() {
+        let hello = json!({
+            "project": {"name":"workspace","root":"."},
+            "model": "m",
+            "engine": "omo",
+            "threads": []
+        });
+        let state = ShimState::new(&hello, "t");
+        let reply = json!({
+            "type": "dori_status",
+            "threadId": "bot-dori",
+            "updatedAt": 500u64,
+            "lastReply": "hello there",
+            "lastReplyAt": 400u64,
+            "unreadReplies": 2u64,
+            "dori": {"available": true},
+            "inbound": {"unread": 0, "inbound": []}
+        });
+        let bot = build_dori_bot(&reply, &state);
+        assert_eq!(bot["lastReply"]["text"], "hello there");
+        assert_eq!(bot["lastReply"]["at"], iso(400));
+        assert_eq!(bot["doriStatus"]["unread"], 2);
     }
 }

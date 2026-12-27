@@ -145,8 +145,7 @@ fn bot_row(app: &App, at: &BotRef, bot: &Bot, open: bool) -> El {
     let needs_you = status == BotStatus::NeedsYou;
     let sessions = sessions_of(app, at, bot);
     let running = sessions.iter().filter(|it| it.status == SessionStatus::Working).count();
-    // The HelmR Dori adapter reports its bridge state and real last reply; the T3 unread badge
-    // would count its status bootstrap as a reply, so the Dori row uses the small bridge label.
+    // The HelmR Dori adapter reports its bridge state, real last reply and own reply count.
     let dori_bridge =
         helmr_dori.then(|| bot.dori_status.as_ref().map(|status| &*status.bridge)).flatten();
     let dori_label = bot
@@ -160,7 +159,7 @@ fn bot_row(app: &App, at: &BotRef, bot: &Bot, open: bool) -> El {
     });
     let label = if helmr_dori && status != BotStatus::Offline { dori_label } else { status_label };
     let machine = has_namesake(app, at, bot).then(|| copy::machine(app, at)).flatten();
-    let unread = if helmr_dori { 0 } else { rules::unread_of(app, at, bot) };
+    let unread = rules::unread_of(app, at, bot);
     let new = || t(app, "{count} new", &[("count", Arg::from(unread as i64))]);
     let spoken = [Some(bot.name.clone()), machine.clone(), label.clone(), (unread > 0).then(new)];
     let spoken = spoken.into_iter().flatten().collect::<Vec<_>>().join(", ");

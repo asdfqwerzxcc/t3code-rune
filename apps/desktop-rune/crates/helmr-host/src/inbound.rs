@@ -55,6 +55,7 @@ pub struct AppliedReply {
     pub reply_id: String,
     pub inbound_id: String,
     pub text: String,
+    pub at: u64,
     pub row: Option<Value>,
 }
 
@@ -530,17 +531,29 @@ impl BotStore {
         if self.state.replies.iter().any(|id| id == &reply_id) {
             return Ok(None);
         }
+        let index = self
+            .state
+            .inbound
+            .iter()
+            .position(|row| row.get("id").and_then(Value::as_str) == Some(inbound_id));
+        // First reply wins: an inbound that is already answered or ignored keeps its state and
+        // its chat bubble even when a helper run sends another entry with a fresh replyId.
+        let already_settled = index.is_some_and(|index| {
+            matches!(
+                self.state.inbound[index].get("status").and_then(Value::as_str),
+                Some("answered" | "ignored")
+            )
+        });
         self.state.replies.push(reply_id.clone());
         if self.state.replies.len() > 2000 {
             let overflow = self.state.replies.len() - 2000;
             self.state.replies.drain(0..overflow);
         }
-        let updated = match self
-            .state
-            .inbound
-            .iter()
-            .position(|row| row.get("id").and_then(Value::as_str) == Some(inbound_id))
-        {
+        if already_settled {
+            self.save();
+            return Ok(None);
+        }
+        let updated = match index {
             Some(index) => {
                 let row = &mut self.state.inbound[index];
                 row["status"] = json!("answered");
@@ -554,7 +567,13 @@ impl BotStore {
             None => None,
         };
         self.save();
-        Ok(Some(AppliedReply { reply_id, inbound_id: inbound_id.to_string(), text, row: updated }))
+        Ok(Some(AppliedReply {
+            reply_id,
+            inbound_id: inbound_id.to_string(),
+            text,
+            at,
+            row: updated,
+        }))
     }
 
     /// Marks an item seen (`new -> seen`); an answered/ignored item keeps its status.
@@ -1584,6 +1603,62 @@ mod tests {
         // A second restart still remembers the processed reply id.
         let mut third = BotStore::new(&dir, dori, "dori".into(), Some("lead".into()));
         assert!(third.apply_reply_entry(&entries[0]).unwrap().is_none());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn second_helper_reply_with_a_new_reply_id_keeps_the_first_reply() {
+        let dir = temp("answered-once");
+        let dori = dir.join("dori-home");
+        fs::create_dir_all(dori.join("state/inbound")).unwrap();
+        fs::write(dori.join("roles.json"), r#"{"lead":"hc:t1"}"#).unwrap();
+        let mut store = BotStore::new(&dir, dori.clone(), "dori".into(), Some("lead".into()));
+        let (row, _) = store.add_helmr_chat("One question", Some("m-once")).unwrap();
+        let id = row["id"].as_str().unwrap().to_string();
+        let first = json!({
+            "replyId": "reply-first",
+            "inboundId": id,
+            "text": "First answer",
+            "at": 1_790_000_000_000u64,
+        });
+        let second = json!({
+            "replyId": "reply-second",
+            "inboundId": id,
+            "text": "Second answer",
+            "at": 1_790_000_000_500u64,
+        });
+        let applied = store.apply_reply_entry(&first).unwrap().expect("first reply applies");
+        assert_eq!(applied.row.unwrap()["reply"], "First answer");
+        assert!(
+            store.apply_reply_entry(&second).unwrap().is_none(),
+            "a fresh replyId for an already-answered inbound is ignored"
+        );
+        let stored = store.get(&id).unwrap();
+        assert_eq!(stored["status"], "answered");
+        assert_eq!(stored["reply"], "First answer");
+        assert_eq!(stored["repliedAt"], 1_790_000_000_000u64);
+        // The ignored reply id is remembered too, so a replay after restart stays a no-op.
+        let mut reopened = BotStore::new(&dir, dori.clone(), "dori".into(), Some("lead".into()));
+        assert!(reopened.apply_reply_entry(&second).unwrap().is_none());
+        assert_eq!(reopened.get(&id).unwrap()["reply"], "First answer");
+
+        // An ignored inbound keeps its status and gets no helper reply either.
+        let (row2, _) = store.add_helmr_chat("Ignore me", Some("m-ignored")).unwrap();
+        let ignored_id = row2["id"].as_str().unwrap().to_string();
+        store.mark_ignored(&ignored_id).unwrap();
+        let late = json!({
+            "replyId": "reply-ignored",
+            "inboundId": ignored_id,
+            "text": "Should not stick",
+            "at": 1_790_000_000_900u64,
+        });
+        assert!(
+            store.apply_reply_entry(&late).unwrap().is_none(),
+            "an ignored inbound accepts no helper reply"
+        );
+        let stored_ignored = store.get(&ignored_id).unwrap();
+        assert_eq!(stored_ignored["status"], "ignored");
+        assert!(stored_ignored["reply"].is_null());
         let _ = fs::remove_dir_all(&dir);
     }
 }

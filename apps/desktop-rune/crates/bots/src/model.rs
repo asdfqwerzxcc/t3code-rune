@@ -72,6 +72,8 @@ records! {
         bridge: Id,
         bridge_error: Option<String>,
         backlog_items: Vec<DoriBacklogItem>,
+        /// Dori replies the host has not seen read yet.
+        unread: u64,
     }
     DoriBacklogItem {
         id: Id,

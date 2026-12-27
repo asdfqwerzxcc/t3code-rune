@@ -197,6 +197,13 @@ pub fn register(app: &mut App) {
         read_what_ended(app, tx, &changed.0);
         crate::details::run_changed(app, &changed.0);
     });
+    app.on::<t3_store::ShellChanged>(|app, tx, _| {
+        // Some servers report a finished run on the shell row after the detail update, so the open
+        // chat checks again here; a run that ended in front of the user is read.
+        if let Some(thread) = bots(app).chat.as_ref().map(|chat| chat.thread.clone()) {
+            read_what_ended(app, tx, &thread);
+        }
+    });
 }
 
 fn selected(app: &App) -> Option<BotRef> {

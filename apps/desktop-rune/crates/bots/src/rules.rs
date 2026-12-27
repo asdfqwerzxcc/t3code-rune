@@ -262,7 +262,17 @@ pub fn unread(bot: &Bot, thread: Option<&Thread>) -> usize {
 }
 
 pub fn unread_of(app: &App, at: &BotRef, bot: &Bot) -> usize {
-    unread(bot, app.get::<Store>().thread(&thread_of(at, bot)).map(|it| &**it))
+    let thread = app.get::<Store>().thread(&thread_of(at, bot));
+    unread_for(bot, thread.map(|it| &**it))
+}
+
+/// How many replies the user has not seen. The HelmR Dori adapter keeps that count from the
+/// host's persisted replies and read marker; other bots follow the T3 run rule above.
+pub fn unread_for(bot: &Bot, thread: Option<&Thread>) -> usize {
+    match bot.dori_status.as_ref() {
+        Some(dori) => dori.unread as usize,
+        None => unread(bot, thread),
+    }
 }
 
 /// Bots as the list shows them: who needs the user, has news, works, and then by last reply.
@@ -477,6 +487,27 @@ mod tests {
         assert_eq!(tool_step("MultiEdit", &none), Step::Editing);
         let wait = tool_step("t3_thread_wait", &json!({ "threadId": "a" }));
         assert_eq!(wait, Step::Waiting { name: None, thread: Some("a".into()) });
+    }
+
+    #[test]
+    fn helmr_dori_unread_comes_from_the_host_reply_count() {
+        let mut bot = crate::model::read::<Bot>(json!({
+            "doriStatus": {"available": true, "unread": 2}
+        }))
+        .expect("the Dori bot is readable");
+        let thread = Thread {
+            last_visited_at: Some(Timestamp(10)),
+            updated_at: Timestamp(40),
+            status: Status::Completed,
+            latest_run_id: Some("own".into()),
+            latest_run_completed_at: Some(Timestamp(35)),
+            ..Default::default()
+        };
+        assert_eq!(unread_for(&bot, Some(&thread)), 2, "Dori unread is the host reply count");
+        bot.dori_status = Some(crate::model::DoriStatus::default());
+        assert_eq!(unread_for(&bot, Some(&thread)), 0, "no unseen replies means no badge");
+        bot.dori_status = None;
+        assert_eq!(unread_for(&bot, Some(&thread)), 1, "other bots keep the T3 run rule");
     }
 
     #[test]

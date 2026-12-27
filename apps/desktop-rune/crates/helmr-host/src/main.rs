@@ -143,6 +143,9 @@ struct Message {
     text: String,
     #[serde(default)]
     input_intent: Option<String>,
+    /// When the message was written, in unix milliseconds (0 for files from older builds).
+    #[serde(default)]
+    at: u64,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -220,6 +223,9 @@ struct Thread {
     base_ref: Option<String>,
     #[serde(default)]
     queued: Vec<QueuedTurn>,
+    /// When the user last read this thread, in unix milliseconds.
+    #[serde(default)]
+    last_visited_at: Option<u64>,
 }
 
 impl Thread {
@@ -237,6 +243,7 @@ impl Thread {
             "status": if self.running { "running" } else { "idle" },
             "preview": preview,
             "updatedAt": self.updated_at,
+            "lastVisitedAt": self.last_visited_at,
             "archivedAt": self.archived_at,
             "forkedFromThreadId": self.forked_from_thread_id,
             "forkedFromRunId": self.forked_from_run_id,
@@ -256,6 +263,7 @@ impl Thread {
             "title": self.title,
             "status": if self.running { "running" } else { "idle" },
             "updatedAt": self.updated_at,
+            "lastVisitedAt": self.last_visited_at,
             "archivedAt": self.archived_at,
             "forkedFromThreadId": self.forked_from_thread_id,
             "forkedFromRunId": self.forked_from_run_id,
@@ -270,6 +278,7 @@ impl Thread {
                 "role": message.role,
                 "text": message.text,
                 "inputIntent": message.input_intent,
+                "at": message.at,
             })).collect::<Vec<_>>(),
         })
     }
@@ -589,9 +598,57 @@ impl Core {
                 message.role == "assistant" && !message.text.starts_with("Dori status")
             })
         {
-            return (message.text.clone(), thread.updated_at);
+            let at = if message.at > 0 { message.at } else { thread.updated_at };
+            return (message.text.clone(), at);
         }
         (String::new(), self.dori_thread().map_or_else(now_ms, |thread| thread.updated_at))
+    }
+
+    /// Dori replies the user has not seen yet: every real assistant reply newer than the last
+    /// recorded visit of the Dori thread.
+    fn dori_unread(&self) -> u64 {
+        let Some(thread) = self.dori_thread() else { return 0 };
+        let read_at = thread.last_visited_at.unwrap_or(0);
+        thread
+            .messages
+            .iter()
+            .filter(|message| {
+                message.role == "assistant"
+                    && !message.text.starts_with("Dori status")
+                    && message.at > read_at
+            })
+            .count() as u64
+    }
+
+    /// Records that the user opened or read a thread. The marker only ever moves forward and
+    /// lives in threads.json so it survives a host or app restart.
+    fn mark_thread_visited(&mut self, thread_id: &str, visited_at: u64) -> bool {
+        let Some(index) = self.thread_index(thread_id) else { return false };
+        let thread = &mut self.threads[index];
+        let next = thread.last_visited_at.map_or(visited_at, |old| old.max(visited_at));
+        if thread.last_visited_at == Some(next) {
+            return true;
+        }
+        thread.last_visited_at = Some(next);
+        self.persist();
+        true
+    }
+
+    /// The `dori_status` reply plus the Dori chat's live sidebar fields: the latest reply and its
+    /// time, and how many replies arrived after the thread was last read.
+    fn dori_status_reply(&mut self) -> Value {
+        self.ensure_dori_bot_thread();
+        let mut value = self.inbound.dori_status();
+        let (last_reply, last_reply_at) = self.dori_last_reply();
+        let updated_at = self.dori_thread().map_or_else(now_ms, |thread| thread.updated_at);
+        let unread = self.dori_unread();
+        if let Some(object) = value.as_object_mut() {
+            object.insert("lastReply".into(), json!(last_reply));
+            object.insert("lastReplyAt".into(), json!(last_reply_at));
+            object.insert("updatedAt".into(), json!(updated_at));
+            object.insert("unreadReplies".into(), json!(unread));
+        }
+        value
     }
 
     /// Ensures the Dori bot's own chat thread exists and keeps its first status message on the
@@ -613,7 +670,12 @@ impl Core {
             } else {
                 thread.messages.insert(
                     0,
-                    Message { role: "assistant".into(), text: summary, input_intent: None },
+                    Message {
+                        role: "assistant".into(),
+                        text: summary,
+                        input_intent: None,
+                        at: now,
+                    },
                 );
                 changed = true;
             }
@@ -628,7 +690,12 @@ impl Core {
             id: inbound::DORI_BOT_THREAD.into(),
             title: "Dori".into(),
             updated_at: now,
-            messages: vec![Message { role: "assistant".into(), text: summary, input_intent: None }],
+            messages: vec![Message {
+                role: "assistant".into(),
+                text: summary,
+                input_intent: None,
+                at: now,
+            }],
             running: false,
             archived_at: None,
             forked_from_thread_id: None,
@@ -642,6 +709,7 @@ impl Core {
             worktree_path: None,
             base_ref: None,
             queued: Vec::new(),
+            last_visited_at: None,
         });
         self.persist();
         self.broadcast_threads();
@@ -650,7 +718,14 @@ impl Core {
 
     fn broadcast_inbound(&mut self) {
         let snapshot = self.inbound.snapshot();
-        let mut event = json!({ "type": "inbound_changed" });
+        let (last_reply, last_reply_at) = self.dori_last_reply();
+        let unread_replies = self.dori_unread();
+        let mut event = json!({
+            "type": "inbound_changed",
+            "lastReply": last_reply,
+            "lastReplyAt": last_reply_at,
+            "unreadReplies": unread_replies,
+        });
         if let (Some(target), Some(source)) = (event.as_object_mut(), snapshot.as_object()) {
             for (key, value) in source {
                 target.insert(key.clone(), value.clone());
@@ -809,6 +884,7 @@ impl Core {
                 role: "user".into(),
                 text: text.clone(),
                 input_intent: Some("turn_start".into()),
+                at: now,
             });
             thread.running = true;
             thread.updated_at = now;
@@ -914,6 +990,7 @@ impl Core {
                             role: "assistant".into(),
                             text: text.clone(),
                             input_intent: None,
+                            at: out.at,
                         });
                         thread.running = true;
                         thread.updated_at = now_ms();
@@ -1320,6 +1397,7 @@ impl Core {
             worktree_path: None,
             base_ref: None,
             queued: Vec::new(),
+            last_visited_at: None,
         });
         self.persist();
     }
@@ -1419,18 +1497,20 @@ impl Core {
     }
 
     fn apply_user_message(&mut self, index: usize, text: &str) {
+        let at = now_ms();
         let thread = &mut self.threads[index];
         thread.messages.push(Message {
             role: "user".into(),
             text: text.to_string(),
             input_intent: Some("turn_start".into()),
+            at,
         });
         if thread.title == "New thread" || thread.title.trim().is_empty() {
             let words = collapse_ws(text);
             thread.title =
                 if words.is_empty() { "New thread".into() } else { truncate_chars(&words, 44) };
         }
-        thread.updated_at = now_ms();
+        thread.updated_at = at;
         thread.running = true;
     }
 
@@ -1439,18 +1519,20 @@ impl Core {
         let Some(index) = self.thread_index(&thread_id) else { return };
         let thread = &mut self.threads[index];
         let last_is_assistant = thread.messages.last().is_some_and(|m| m.role == "assistant");
+        let at = now_ms();
         if !self.current_assistant || !last_is_assistant {
             thread.messages.push(Message {
                 role: "assistant".into(),
                 text: String::new(),
                 input_intent: None,
+                at,
             });
             self.current_assistant = true;
         }
         if let Some(last) = thread.messages.last_mut() {
             last.text.push_str(delta);
         }
-        thread.updated_at = now_ms();
+        thread.updated_at = at;
         self.broadcast_event(&thread_id, json!({ "type": "text_delta", "delta": delta }));
     }
 
@@ -1469,6 +1551,7 @@ impl Core {
                     role: "assistant".into(),
                     text: text.to_string(),
                     input_intent: None,
+                    at: now_ms(),
                 });
             }
             thread.updated_at = now_ms();
@@ -2314,6 +2397,7 @@ impl Core {
                 role: "user".into(),
                 text: text.to_string(),
                 input_intent: Some(intent.into()),
+                at: now_ms(),
             });
             thread.updated_at = now_ms();
         }
@@ -3603,6 +3687,7 @@ fn dispatch(shared: &Arc<Shared>, request: &Value) -> Option<Value> {
                 worktree_path,
                 base_ref,
                 queued: Vec::new(),
+                last_visited_at: None,
             };
             let detail = thread.detail();
             eprintln!(
@@ -3628,14 +3713,30 @@ fn dispatch(shared: &Arc<Shared>, request: &Value) -> Option<Value> {
         }
         "dori_status" => {
             let mut core = shared.lock();
-            core.ensure_dori_bot_thread();
-            let mut value = core.inbound.dori_status();
-            if let Some(object) = value.as_object_mut() {
-                let (last_reply, updated_at) = core.dori_last_reply();
-                object.insert("lastReply".into(), json!(last_reply));
-                object.insert("updatedAt".into(), json!(updated_at));
+            core.dori_status_reply()
+        }
+        "thread_visit" => {
+            let thread_id = request.get("threadId").and_then(Value::as_str).unwrap_or("");
+            let visited_at =
+                request.get("visitedAt").and_then(Value::as_u64).unwrap_or_else(now_ms);
+            let mut core = shared.lock();
+            if core.mark_thread_visited(thread_id, visited_at) {
+                let last_visited = core
+                    .thread_index(thread_id)
+                    .and_then(|index| core.threads[index].last_visited_at);
+                json!({
+                    "type": "thread_visit",
+                    "ok": true,
+                    "threadId": thread_id,
+                    "lastVisitedAt": last_visited,
+                })
+            } else {
+                json!({
+                    "type": "thread_visit",
+                    "ok": false,
+                    "error": format!("unknown thread: {thread_id}"),
+                })
             }
-            value
         }
         "usage_summary" => {
             let sessions = shared.lock().opts.state_dir.join("sessions");
@@ -4463,6 +4564,7 @@ fn dispatch(shared: &Arc<Shared>, request: &Value) -> Option<Value> {
                 worktree_path: source.worktree_path.clone(),
                 base_ref: source.base_ref.clone(),
                 queued: Vec::new(),
+                last_visited_at: None,
             };
             let detail = thread.detail();
             core.threads.push(thread);
@@ -5207,6 +5309,162 @@ mod tests {
             "junk outbox lines add no bubble"
         );
         assert_eq!(core.inbound.get(&inbound_id).unwrap()["status"], "seen");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dori_thread_persists_message_times_in_order_across_restart() {
+        let base = std::env::temp_dir().join(format!(
+            "helmr-host-dori-history-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let state_dir = base.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let make_options = || {
+            let mut opts = test_options("dori-history");
+            opts.state_dir = state_dir.clone();
+            opts.dori_home = base.join("missing-dori-home");
+            opts.dori_bridge_target = None;
+            opts
+        };
+        let mut core = Core::new(make_options());
+        let sent = core.dori_chat_send("First question", Some("msg-history-1")).unwrap();
+        let inbound_id = sent["inboundId"].as_str().unwrap().to_string();
+        let reply_at = now_ms().max(2);
+        let entry = json!({
+            "replyId": "reply-history-1",
+            "inboundId": inbound_id,
+            "text": "First answer",
+            "at": reply_at,
+        });
+        std::fs::write(
+            core.inbound.reply_outbox_path(),
+            format!("{}\n", serde_json::to_string(&entry).unwrap()),
+        )
+        .unwrap();
+        assert_eq!(core.poll_dori_replies(), 1);
+
+        let on_disk: Value =
+            serde_json::from_slice(&std::fs::read(state_dir.join("threads.json")).unwrap())
+                .unwrap();
+        let disk_thread =
+            on_disk.as_array().unwrap().iter().find(|thread| thread["id"] == "bot-dori").unwrap();
+        let disk_messages = disk_thread["messages"].as_array().unwrap();
+        assert_eq!(disk_messages.len(), 3, "seed + one user + one reply");
+        assert_eq!(disk_messages[1]["role"], "user");
+        assert_eq!(disk_messages[1]["text"], "First question");
+        assert_eq!(disk_messages[2]["role"], "assistant");
+        assert_eq!(disk_messages[2]["text"], "First answer");
+        let seed_at = disk_messages[0]["at"].as_u64().expect("seed message carries its time");
+        let user_at = disk_messages[1]["at"].as_u64().expect("user message carries its time");
+        let reply_on_disk = disk_messages[2]["at"].as_u64().expect("reply carries its time");
+        assert!(seed_at > 0 && user_at >= seed_at, "seed and user times are real");
+        assert!(reply_on_disk >= user_at, "reply time follows the user's message");
+
+        // Restart: the same ordered messages and times load from threads.json.
+        let reopened = Core::new(make_options());
+        let thread = reopened.dori_thread().expect("bot-dori survives restart");
+        let roles: Vec<(&str, &str)> =
+            thread.messages.iter().map(|m| (m.role.as_str(), m.text.as_str())).collect();
+        assert_eq!(
+            roles,
+            [
+                ("assistant", thread.messages[0].text.as_str()),
+                ("user", "First question"),
+                ("assistant", "First answer")
+            ]
+        );
+        assert!(thread.messages[0].text.starts_with("Dori status"));
+        let reloaded: Value =
+            serde_json::from_slice(&std::fs::read(state_dir.join("threads.json")).unwrap())
+                .unwrap();
+        let reloaded_thread =
+            reloaded.as_array().unwrap().iter().find(|thread| thread["id"] == "bot-dori").unwrap();
+        assert_eq!(reloaded_thread["messages"][1]["at"].as_u64(), Some(user_at));
+        assert_eq!(reloaded_thread["messages"][2]["at"].as_u64(), Some(reply_on_disk));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dori_unread_counts_real_replies_until_thread_visit_and_persists() {
+        let base = std::env::temp_dir().join(format!(
+            "helmr-host-dori-unread-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let state_dir = base.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let make_options = || {
+            let mut opts = test_options("dori-unread");
+            opts.state_dir = state_dir.clone();
+            opts.dori_home = base.join("missing-dori-home");
+            opts.dori_bridge_target = None;
+            opts
+        };
+        let mut core = Core::new(make_options());
+        let send_and_reply = |core: &mut Core, text: &str, msg: &str, reply: &str, at: u64| {
+            let sent = core.dori_chat_send(text, Some(msg)).unwrap();
+            let inbound_id = sent["inboundId"].as_str().unwrap().to_string();
+            let entry = json!({"replyId": format!("reply-{msg}"), "inboundId": inbound_id, "text": reply, "at": at});
+            let path = core.inbound.reply_outbox_path();
+            let mut body = std::fs::read_to_string(&path).unwrap_or_default();
+            body.push_str(&serde_json::to_string(&entry).unwrap());
+            body.push('\n');
+            std::fs::write(&path, body).unwrap();
+            assert_eq!(core.poll_dori_replies(), 1, "one new reply applied for {msg}");
+        };
+        let first_at = now_ms().max(1);
+        send_and_reply(&mut core, "Ping", "msg-unread-1", "Pong", first_at);
+        let status = core.dori_status_reply();
+        assert_eq!(status["lastReply"], "Pong");
+        assert_eq!(status["lastReplyAt"], first_at);
+        assert_eq!(status["unreadReplies"], 1, "a reply nobody read yet is unread");
+
+        // Sending a new message does not by itself create unread replies.
+        let second_sent = core.dori_chat_send("Ping two", Some("msg-unread-2")).unwrap();
+        assert_eq!(core.dori_status_reply()["unreadReplies"], 1);
+        let second_inbound = second_sent["inboundId"].as_str().unwrap().to_string();
+        let second_at = (first_at + 1).max(now_ms());
+        let second_entry = json!({"replyId":"reply-msg-unread-2","inboundId": second_inbound, "text":"Pong two", "at": second_at});
+        let path = core.inbound.reply_outbox_path();
+        let mut body = std::fs::read_to_string(&path).unwrap_or_default();
+        body.push_str(&serde_json::to_string(&second_entry).unwrap());
+        body.push('\n');
+        std::fs::write(&path, body).unwrap();
+        assert_eq!(core.poll_dori_replies(), 1);
+        let status = core.dori_status_reply();
+        assert_eq!(status["lastReply"], "Pong two");
+        assert_eq!(status["lastReplyAt"], second_at);
+        assert_eq!(status["unreadReplies"], 2, "both unseen replies count");
+
+        // Opening the thread records the visit; the marker never moves backwards.
+        let visit_at = second_at.max(now_ms());
+        assert!(core.mark_thread_visited("bot-dori", visit_at));
+        assert_eq!(core.dori_status_reply()["unreadReplies"], 0);
+        assert!(core.mark_thread_visited("bot-dori", 1));
+        assert_eq!(core.dori_status_reply()["unreadReplies"], 0);
+        assert!(!core.mark_thread_visited("thr-missing", visit_at));
+
+        // Restart: history, reply time and the read marker all persist.
+        let mut reopened = Core::new(make_options());
+        let status = reopened.dori_status_reply();
+        assert_eq!(status["unreadReplies"], 0, "read state survives a restart");
+        assert_eq!(status["lastReply"], "Pong two");
+        assert_eq!(status["lastReplyAt"], second_at);
+        let disk: Value =
+            serde_json::from_slice(&std::fs::read(state_dir.join("threads.json")).unwrap())
+                .unwrap();
+        let disk_thread =
+            disk.as_array().unwrap().iter().find(|thread| thread["id"] == "bot-dori").unwrap();
+        assert_eq!(disk_thread["last_visited_at"].as_u64(), Some(visit_at));
+
+        // A reply arriving after the visit counts again, from the persisted marker.
+        let third_at = (second_at + 2).max(now_ms());
+        send_and_reply(&mut reopened, "Ping three", "msg-unread-3", "Pong three", third_at);
+        let status = reopened.dori_status_reply();
+        assert_eq!(status["unreadReplies"], 1);
+        assert_eq!(status["lastReply"], "Pong three");
         let _ = std::fs::remove_dir_all(&base);
     }
 }
