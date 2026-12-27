@@ -315,6 +315,12 @@ fn selected_projects(projects: &[Project], request: &Value) -> Vec<Project> {
         .filter(|id| !id.is_empty())
         .map(str::to_string);
     let excluded = string_list(request.get("excludeProjectIds"));
+    let host_filter = request
+        .get("host")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|host| !host.is_empty())
+        .map(str::to_ascii_lowercase);
     projects
         .iter()
         .filter(|project| project.archived_at.is_none())
@@ -326,6 +332,13 @@ fn selected_projects(projects: &[Project], request: &Value) -> Vec<Project> {
             } else {
                 !excluded.iter().any(|id| id == &project.id)
             }
+        })
+        .filter(|project| match &host_filter {
+            Some(wanted) => {
+                *wanted == "github.com"
+                    && matches!(github_remote_for(&project.root_path()), Ok(Some(_)))
+            }
+            None => true,
         })
         .cloned()
         .collect()
@@ -1214,5 +1227,37 @@ mod tests {
         assert_eq!(contents["ok"], false);
         assert_eq!(contents["reason"], "no-github-remote");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn selected_projects_keeps_only_github_projects_for_the_github_host_filter() {
+        let gh_dir = scratch("host-gh");
+        git(&gh_dir, &["init"]);
+        git(&gh_dir, &["remote", "add", "origin", "https://github.com/acme/atlas.git"]);
+        let gl_dir = scratch("host-gl");
+        git(&gl_dir, &["init"]);
+        git(&gl_dir, &["remote", "add", "origin", "https://gitlab.example.com/acme/atlas.git"]);
+        let make = |id: &str, root: &Path| Project {
+            id: id.into(),
+            title: id.into(),
+            workspace_root: root.display().to_string(),
+            created_at: 0,
+            updated_at: 0,
+            archived_at: None,
+            default_thread_env_mode: None,
+            default_provider: None,
+            default_model: None,
+            default_runtime_mode: None,
+        };
+        let projects = vec![make("gh", &gh_dir), make("gl", &gl_dir)];
+        let selected = selected_projects(&projects, &json!({ "host": "github.com" }));
+        assert_eq!(
+            selected.iter().map(|project| project.id.as_str()).collect::<Vec<_>>(),
+            vec!["gh"]
+        );
+        let none = selected_projects(&projects, &json!({ "host": "gitlab.example.com" }));
+        assert!(none.is_empty());
+        let _ = std::fs::remove_dir_all(&gh_dir);
+        let _ = std::fs::remove_dir_all(&gl_dir);
     }
 }

@@ -9,7 +9,6 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use crate::git_support;
 use crate::github;
 use crate::gitlab;
 use crate::projects::Project;
@@ -20,54 +19,47 @@ pub enum Forge {
     GitLab(gitlab::GitLabRemote),
 }
 
-fn remote_urls(root: &Path) -> Result<Vec<(String, String)>, String> {
-    if !root.is_dir() {
-        return Ok(Vec::new());
-    }
-    let (ok, raw) =
-        git_support::run_git(root, &["config", "--get-regexp", r"^remote\..*\.url$"], true)?;
-    if !ok || raw.trim().is_empty() {
-        return Ok(Vec::new());
-    }
-    let mut remotes = Vec::new();
-    for line in raw.lines() {
-        let Some((key, value)) = line.trim().split_once(' ') else { continue };
-        let Some(name) = key.strip_prefix("remote.").and_then(|rest| rest.strip_suffix(".url"))
-        else {
-            continue;
-        };
-        remotes.push((name.to_string(), value.to_string()));
-    }
-    Ok(remotes)
-}
-
 /// The provider for a checkout: its `origin` when that remote is recognized, otherwise the first
-/// GitHub remote (the behavior HelmR already had), otherwise the first GitLab remote.
+/// GitHub remote (the behavior HelmR already had), otherwise the first GitLab remote. Unlabelled
+/// hosts count as GitLab only when `glab auth status` reports a login for them.
 pub fn resolve(root: &Path) -> Result<Option<Forge>, String> {
-    let remotes = remote_urls(root)?;
-    let parsed: Vec<(String, Option<Forge>)> = remotes
-        .into_iter()
-        .map(|(name, url)| {
-            let forge = github::parse_github_remote(&url)
-                .map(|repository| {
-                    Forge::GitHub(github::GitHubRemote { name: name.clone(), repository })
-                })
-                .or_else(|| gitlab::parse_gitlab_remote(&url).map(Forge::GitLab));
-            (name, forge)
-        })
-        .collect();
-    if let Some(origin) = parsed.iter().find(|(name, _)| name == "origin")
+    let remotes = gitlab::git_remotes(root)?;
+    let mut parsed: Vec<(String, Option<Forge>, Option<gitlab::RemoteCandidate>)> = Vec::new();
+    for (name, url) in remotes {
+        let github = github::parse_github_remote(&url).map(|repository| {
+            Forge::GitHub(github::GitHubRemote { name: name.clone(), repository })
+        });
+        let labelled = gitlab::parse_gitlab_remote(&url).map(Forge::GitLab);
+        let candidate = if github.is_none() && labelled.is_none() {
+            gitlab::parse_remote_candidate(&url)
+        } else {
+            None
+        };
+        parsed.push((name, github.or(labelled), candidate));
+    }
+    if parsed.iter().any(|(_, _, candidate)| candidate.is_some()) {
+        let authenticated = gitlab::authenticated_hosts();
+        for (_, forge, candidate) in parsed.iter_mut() {
+            if forge.is_none()
+                && let Some(candidate) = candidate
+                && let Some(remote) = gitlab::refine_unknown_remote(candidate, &authenticated)
+            {
+                *forge = Some(Forge::GitLab(remote));
+            }
+        }
+    }
+    if let Some(origin) = parsed.iter().find(|(name, _, _)| name == "origin")
         && origin.1.is_some()
     {
         return Ok(origin.1.clone());
     }
-    if let Some(github) = parsed.iter().find_map(|(_, forge)| match forge {
+    if let Some(github) = parsed.iter().find_map(|(_, forge, _)| match forge {
         Some(Forge::GitHub(remote)) => Some(Forge::GitHub(remote.clone())),
         _ => None,
     }) {
         return Ok(Some(github));
     }
-    Ok(parsed.into_iter().find_map(|(_, forge)| forge))
+    Ok(parsed.into_iter().find_map(|(_, forge, _)| forge))
 }
 
 pub fn repository_identity_for(root: &Path) -> Option<Value> {
@@ -178,13 +170,10 @@ pub fn handle(projects: &[Project], request: &Value) -> Value {
     let kind = request.get("type").and_then(Value::as_str).unwrap_or("");
     let is_list = matches!(kind, "github_pr_list" | "github_issue_list");
     if is_list {
+        let host_filtered =
+            request.get("host").and_then(Value::as_str).is_some_and(|host| !host.trim().is_empty());
         let selected = selected_projects(projects, request);
-        if selected.is_empty()
-            && request
-                .get("host")
-                .and_then(Value::as_str)
-                .is_some_and(|host| !host.trim().is_empty())
-        {
+        if selected.is_empty() && host_filtered {
             return json!({ "ok": true, "type": "forge_result", "results": [], "errors": [] });
         }
         let gitlab_ids: Vec<Value> = selected
@@ -197,8 +186,11 @@ pub fn handle(projects: &[Project], request: &Value) -> Value {
             .filter(|project| !is_gitlab(project))
             .map(|project| json!(project.id))
             .collect();
-        if gitlab_ids.is_empty() {
+        if gitlab_ids.is_empty() && !host_filtered {
             return github::handle(projects, request);
+        }
+        if github_ids.is_empty() && gitlab_ids.is_empty() {
+            return json!({ "ok": true, "type": "forge_result", "results": [], "errors": [] });
         }
         if github_ids.is_empty() {
             return gitlab::handle(projects, &gitlab_request(request));
@@ -207,6 +199,9 @@ pub fn handle(projects: &[Project], request: &Value) -> Value {
         github_req["projectIds"] = Value::Array(github_ids);
         if let Some(object) = github_req.as_object_mut() {
             object.remove("projectId");
+        }
+        if gitlab_ids.is_empty() {
+            return github::handle(projects, &github_req);
         }
         let mut gitlab_req = gitlab_request(request);
         gitlab_req["projectIds"] = Value::Array(gitlab_ids);
@@ -227,6 +222,7 @@ pub fn handle(projects: &[Project], request: &Value) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::git_support;
     use std::path::PathBuf;
 
     fn scratch(name: &str) -> PathBuf {
@@ -332,5 +328,43 @@ mod tests {
         assert_eq!(only["provider"], "gitlab");
         let _ = std::fs::remove_dir_all(&gh_dir);
         let _ = std::fs::remove_dir_all(&gl_dir);
+    }
+
+    #[test]
+    fn github_host_filter_excludes_gitlab_and_local_projects() {
+        let (gh_dir, gh_project) = repo("host-gh", Some("https://github.com/acme/atlas.git"));
+        let (gl_dir, gl_project) =
+            repo("host-gl", Some("https://gitlab.example.com/acme/atlas.git"));
+        let (local_dir, local_project) = repo("host-local", None);
+        let previous = std::env::var("HELMR_GH_BIN").ok();
+        unsafe { std::env::set_var("HELMR_GH_BIN", "helmr-gh-definitely-missing") };
+        let reply = handle(
+            &[gh_project.clone(), gl_project.clone(), local_project.clone()],
+            &json!({"type": "github_pr_list", "state": "open", "host": "github.com"}),
+        );
+        match previous {
+            Some(value) => unsafe { std::env::set_var("HELMR_GH_BIN", value) },
+            None => unsafe { std::env::remove_var("HELMR_GH_BIN") },
+        }
+        assert_eq!(reply["ok"], true, "{reply}");
+        let errors = reply["errors"].as_array().unwrap();
+        assert!(
+            errors.iter().all(|error| error["projectId"] == "host-gh"),
+            "only the github project may be attempted: {reply}"
+        );
+        assert_eq!(errors[0]["reason"], "cli-missing");
+        assert!(errors.iter().all(|error| error["reason"] != "no-github-remote"));
+        assert_eq!(reply["results"].as_array().unwrap().len(), 0);
+
+        let empty = handle(
+            &[gh_project, gl_project, local_project],
+            &json!({"type": "github_issue_list", "host": "gitlab.example.org"}),
+        );
+        assert_eq!(empty["ok"], true);
+        assert_eq!(empty["results"], json!([]));
+        assert_eq!(empty["errors"], json!([]));
+        let _ = std::fs::remove_dir_all(&gh_dir);
+        let _ = std::fs::remove_dir_all(&gl_dir);
+        let _ = std::fs::remove_dir_all(&local_dir);
     }
 }

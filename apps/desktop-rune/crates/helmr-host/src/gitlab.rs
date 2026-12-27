@@ -2,15 +2,18 @@
 //!
 //! Ported from T3 Code's `packages/source-control-gitlab` server provider (GitLabCli /
 //! GitLabPullRequestCli / GitLabIssueTracker): the same `glab api` endpoints and query parameters,
-//! reduced to the read-only surface HelmR exposes. Only GET requests are ever built, and no token
-//! is read or stored here: `glab` uses its own existing authentication for the project's host.
+//! reduced to the read-only surface HelmR exposes. Only read requests are built (GET endpoints
+//! plus the read-only GraphQL list-state query), and no token is read or stored here: `glab` uses
+//! its own existing authentication for the project's host.
 //!
-//! Every process is run with direct argv (no shell), a deadline, and bounded stdout/stderr. Error
-//! text from glab is classified into honest categories and redacted before it reaches the UI.
+//! Every process is run with direct argv (no shell), a pinned target host, a deadline, and bounded
+//! stdout/stderr. Error text from glab is classified into honest categories and redacted before it
+//! reaches the UI.
 
-use std::io::Read;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
 use serde_json::{Value, json};
@@ -27,6 +30,8 @@ const MAX_MESSAGE: usize = 1200;
 const MAX_PR_FILE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_NOTES: usize = 100;
 const MAX_PAGES: usize = 5;
+const MAX_GRAPHQL_IIDS: usize = 100;
+const AUTH_CACHE_TTL: Duration = Duration::from_secs(30);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GitLabRemote {
@@ -84,8 +89,8 @@ fn encode_project_path(path: &str) -> String {
     percent_encode(path.trim().trim_matches('/'))
 }
 
-/// GitLab hosts: com, its altssh alias, or any host with a `gitlab` label (self-managed GitLab
-/// runs on any hostname, which is why the label rule is the same one T3 uses).
+/// GitLab hosts: gitlab.com, its altssh alias, or any host with a `gitlab` label. Other
+/// self-managed hosts are claimed only when `glab auth status` names them as signed in.
 fn is_gitlab_hostname(hostname: &str) -> bool {
     let host = hostname.trim_end_matches('.').to_ascii_lowercase();
     host == "gitlab.com"
@@ -93,93 +98,249 @@ fn is_gitlab_hostname(hostname: &str) -> bool {
         || host.split('.').any(|label| label == "gitlab")
 }
 
-/// Splits a git remote URL into `(host[:port], path)` without any provider decision.
+fn hostname_of(host: &str) -> &str {
+    host.split(':').next().unwrap_or(host)
+}
+
+fn normalize_host(value: &str) -> String {
+    let trimmed = value.trim().to_ascii_lowercase();
+    let rest = trimmed.split_once("://").map(|(_, rest)| rest).unwrap_or(&trimmed);
+    let rest = rest.split(['/', '?', '#']).next().unwrap_or("");
+    let host = rest.rsplit('@').next().unwrap_or("").trim();
+    host.to_string()
+}
+
+/// Splits a git remote URL into `(host[:port], path)`. SSH/git transports drop their port: an
+/// SSH port such as 2222 is not the web/API port. http(s) keeps its port.
 fn split_remote_url(url: &str) -> Option<(String, String)> {
     let url = url.trim();
     if url.is_empty() {
         return None;
     }
-    let (authority, path) = if let Some(rest) = url
-        .strip_prefix("ssh://")
-        .or_else(|| url.strip_prefix("git://"))
-        .or_else(|| url.strip_prefix("https://"))
-        .or_else(|| url.strip_prefix("http://"))
+    let (authority, path, keep_port) = if let Some(rest) =
+        url.strip_prefix("https://").or_else(|| url.strip_prefix("http://"))
     {
         let rest = rest.split(['?', '#']).next()?;
         let (authority, path) = rest.split_once('/')?;
-        (authority.to_string(), path.to_string())
+        (authority.to_string(), path.to_string(), true)
+    } else if let Some(rest) = url.strip_prefix("ssh://").or_else(|| url.strip_prefix("git://")) {
+        let rest = rest.split(['?', '#']).next()?;
+        let (authority, path) = rest.split_once('/')?;
+        (authority.to_string(), path.to_string(), false)
     } else {
         let rest = url.strip_prefix("git@")?;
         let (host, path) = rest.split_once(':')?;
-        (host.to_string(), path.to_string())
+        (host.to_string(), path.to_string(), false)
     };
-    let authority = authority.rsplit('@').next()?.trim().trim_end_matches(':').to_ascii_lowercase();
-    if authority.is_empty() || authority.chars().any(char::is_whitespace) {
+    let mut host = authority.rsplit('@').next()?.trim().trim_end_matches(':').to_ascii_lowercase();
+    if !keep_port {
+        host = hostname_of(&host).to_string();
+    }
+    if host.is_empty() || host.chars().any(char::is_whitespace) {
         return None;
     }
     let path = path.split(['?', '#']).next()?.trim().trim_matches('/').to_string();
-    Some((authority, path))
+    Some((host, path))
 }
 
-fn hostname_of(host: &str) -> &str {
-    host.split(':').next().unwrap_or(host)
-}
-
-/// Recognizes `https://`, `http://`, `ssh://`, `git://` and `git@host:path` GitLab remotes.
-/// Returns the explicit host and full project path, or None for a non-GitLab or malformed remote.
-pub fn parse_gitlab_remote(url: &str) -> Option<GitLabRemote> {
-    let (mut host, path) = split_remote_url(url)?;
-    let hostname = hostname_of(&host).to_string();
-    if !is_gitlab_hostname(&hostname) {
-        return None;
-    }
-    if hostname == "altssh.gitlab.com" {
-        host = "gitlab.com".into();
-    }
-    let project = path.strip_suffix(".git").unwrap_or(&path).trim_matches('/').to_string();
+fn cleaned_project(path: &str) -> Option<String> {
+    let project = path.strip_suffix(".git").unwrap_or(path).trim_matches('/');
     let segments: Vec<&str> = project.split('/').filter(|part| !part.is_empty()).collect();
     if segments.len() < 2 {
         return None;
     }
     let valid = segments.iter().all(|segment| {
-        !segment.is_empty()
-            && *segment != "."
+        *segment != "."
             && *segment != ".."
             && segment
                 .chars()
                 .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~'))
     });
-    if !valid {
-        return None;
-    }
-    Some(GitLabRemote { host, project: segments.join("/") })
+    valid.then(|| segments.join("/"))
 }
 
-/// The project's GitLab remote from its git config, preferring `origin`.
-pub fn gitlab_remote_for(root: &Path) -> Result<Option<GitLabRemote>, String> {
+/// Any git remote whose URL names a host and a nested project path, before provider recognition.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RemoteCandidate {
+    pub host: String,
+    pub project: String,
+}
+
+pub fn parse_remote_candidate(url: &str) -> Option<RemoteCandidate> {
+    let (host, path) = split_remote_url(url)?;
+    let project = cleaned_project(&path)?;
+    Some(RemoteCandidate { host, project })
+}
+
+/// Recognizes labelled GitLab remotes (`gitlab.com`, `altssh.gitlab.com`, or any `gitlab` label).
+pub fn parse_gitlab_remote(url: &str) -> Option<GitLabRemote> {
+    let candidate = parse_remote_candidate(url)?;
+    if !is_gitlab_hostname(hostname_of(&candidate.host)) {
+        return None;
+    }
+    let host = if hostname_of(&candidate.host) == "altssh.gitlab.com" {
+        "gitlab.com".into()
+    } else {
+        candidate.host
+    };
+    Some(GitLabRemote { host, project: candidate.project })
+}
+
+/// Hostnames `glab auth status` reports as signed in, used only to refine an unlabelled remote.
+pub fn parse_auth_status_hosts(text: &str) -> Vec<String> {
+    fn flush(current: &mut Option<String>, logged_in: &mut bool, hosts: &mut Vec<String>) {
+        if let Some(host) = current.take()
+            && *logged_in
+            && !hosts.contains(&host)
+        {
+            hosts.push(host);
+        }
+        *logged_in = false;
+    }
+    let mut hosts: Vec<String> = Vec::new();
+    let mut current: Option<String> = None;
+    let mut logged_in = false;
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let unindented = raw.len() == raw.trim_start().len();
+        let looks_host = unindented
+            && !line.contains(|c: char| c.is_whitespace() || c == '/')
+            && (line.contains('.') || line.contains(':'))
+            && line
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | ':' | '[' | ']'));
+        if looks_host {
+            flush(&mut current, &mut logged_in, &mut hosts);
+            current = Some(line.to_ascii_lowercase());
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if current.is_some() {
+            if lower.contains("logged in to")
+                && lower.contains(" as ")
+                && !lower.contains("not logged")
+            {
+                logged_in = true;
+            }
+        } else if let Some((_, rest)) = lower.split_once("logged in to ")
+            && let Some((host, _)) = rest.split_once(" as ")
+        {
+            let host = normalize_host(host);
+            if !host.is_empty() && !hosts.contains(&host) {
+                hosts.push(host);
+            }
+        }
+    }
+    flush(&mut current, &mut logged_in, &mut hosts);
+    hosts
+}
+
+static AUTH_HOSTS_CACHE: Mutex<Option<(Instant, Vec<String>)>> = Mutex::new(None);
+
+fn auth_status_hosts(bin: &str) -> Vec<String> {
+    let cleared: Vec<(String, String)> =
+        ["GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN", "CI_JOB_TOKEN"]
+            .into_iter()
+            .map(|name| (name.to_string(), String::new()))
+            .collect();
+    for args in [vec!["auth", "status", "--all"], vec!["auth", "status"]] {
+        let args: Vec<String> = args.into_iter().map(str::to_string).collect();
+        let Ok((_, stdout, stderr)) =
+            glab_process(bin, Path::new("."), &args, &cleared, None, true)
+        else {
+            return Vec::new();
+        };
+        let hosts = parse_auth_status_hosts(&format!("{stdout}\n{stderr}"));
+        if !hosts.is_empty() {
+            return hosts;
+        }
+    }
+    Vec::new()
+}
+
+/// Authenticated GitLab hosts according to `glab auth status`, cached briefly.
+pub(crate) fn authenticated_hosts() -> Vec<String> {
+    let mut guard = AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some((at, hosts)) = guard.as_ref()
+        && at.elapsed() < AUTH_CACHE_TTL
+    {
+        return hosts.clone();
+    }
+    let hosts = auth_status_hosts(&glab_bin());
+    *guard = Some((Instant::now(), hosts.clone()));
+    hosts
+}
+
+/// An unlabelled remote whose host `glab auth status` reports as signed in becomes GitLab.
+pub fn refine_unknown_remote(
+    candidate: &RemoteCandidate,
+    authenticated: &[String],
+) -> Option<GitLabRemote> {
+    if is_gitlab_hostname(hostname_of(&candidate.host)) {
+        return None;
+    }
+    let hostname = hostname_of(&candidate.host);
+    let known = authenticated.iter().any(|entry| {
+        entry.eq_ignore_ascii_case(&candidate.host) || entry.eq_ignore_ascii_case(hostname)
+    });
+    known.then(|| GitLabRemote { host: candidate.host.clone(), project: candidate.project.clone() })
+}
+
+/// The configured remotes of a checkout as `(name, url)` pairs.
+pub fn git_remotes(root: &Path) -> Result<Vec<(String, String)>, String> {
     if !root.is_dir() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
     let (ok, raw) =
         git_support::run_git(root, &["config", "--get-regexp", r"^remote\..*\.url$"], true)?;
     if !ok || raw.trim().is_empty() {
-        return Ok(None);
+        return Ok(Vec::new());
     }
-    let mut remotes: Vec<(String, GitLabRemote)> = Vec::new();
+    let mut remotes = Vec::new();
     for line in raw.lines() {
         let Some((key, value)) = line.trim().split_once(' ') else { continue };
         let Some(name) = key.strip_prefix("remote.").and_then(|rest| rest.strip_suffix(".url"))
         else {
             continue;
         };
-        if let Some(remote) = parse_gitlab_remote(value) {
-            remotes.push((name.to_string(), remote));
+        remotes.push((name.to_string(), value.to_string()));
+    }
+    Ok(remotes)
+}
+
+/// The project's GitLab remote (labelled, or refined by `glab auth status`), preferring `origin`.
+pub fn gitlab_remote_for(root: &Path) -> Result<Option<GitLabRemote>, String> {
+    let remotes = git_remotes(root)?;
+    if remotes.is_empty() {
+        return Ok(None);
+    }
+    let mut found: Vec<(String, GitLabRemote)> = Vec::new();
+    let mut unknown: Vec<(String, RemoteCandidate)> = Vec::new();
+    for (name, url) in &remotes {
+        if crate::github::parse_github_remote(url).is_some() {
+            continue;
+        }
+        if let Some(remote) = parse_gitlab_remote(url) {
+            found.push((name.clone(), remote));
+        } else if let Some(candidate) = parse_remote_candidate(url) {
+            unknown.push((name.clone(), candidate));
         }
     }
-    if let Some(origin) = remotes.iter().find(|(name, _)| name == "origin") {
+    if !unknown.is_empty() {
+        let authenticated = authenticated_hosts();
+        for (name, candidate) in unknown {
+            if let Some(remote) = refine_unknown_remote(&candidate, &authenticated) {
+                found.push((name, remote));
+            }
+        }
+    }
+    if let Some(origin) = found.iter().find(|(name, _)| name == "origin") {
         return Ok(Some(origin.1.clone()));
     }
-    Ok(remotes.into_iter().next().map(|(_, remote)| remote))
+    Ok(found.into_iter().next().map(|(_, remote)| remote))
 }
 
 /// A repository identity for a GitLab remote, in the shape the T3 UI reads. The canonical key is
@@ -206,66 +367,60 @@ fn glab_bin() -> String {
 }
 
 /// Redacts credential-looking material from CLI text before it can become an error message.
+/// Character-safe: non-ASCII text at any offset is preserved without slicing inside a character.
 fn redact(text: &str) -> String {
+    const TOKEN_PREFIXES: &[&str] = &[
+        "glpat-",
+        "gldt-",
+        "glft-",
+        "gloas-",
+        "glrt-",
+        "glcbt-",
+        "glptt-",
+        "glsoat-",
+        "glab_",
+        "gr1348941",
+    ];
     let mut out = String::with_capacity(text.len());
     let chars: Vec<char> = text.chars().collect();
     let mut at = 0;
     while at < chars.len() {
-        let rest: String = chars[at..chars.len().min(at + 16)].iter().collect();
-        let mut skipped = 0;
-        for prefix in [
-            "glpat-",
-            "gldt-",
-            "glft-",
-            "gloas-",
-            "glrt-",
-            "glcbt-",
-            "glptt-",
-            "glsoat-",
-            "glab_",
-            "GR1348941",
-        ] {
-            if rest.len() >= prefix.len() && rest[..prefix.len()].eq_ignore_ascii_case(prefix) {
-                out.push_str("[redacted]");
-                at += prefix.chars().count();
-                while at < chars.len()
-                    && !chars[at].is_whitespace()
-                    && !matches!(chars[at], '"' | '\'' | ',' | ')' | ']' | '}')
-                {
-                    at += 1;
-                }
-                skipped = 1;
-                break;
+        let head: String = chars[at..chars.len().min(at + 16)].iter().collect();
+        let head_lower = head.to_ascii_lowercase();
+        if let Some(prefix) = TOKEN_PREFIXES.iter().find(|prefix| head_lower.starts_with(**prefix))
+        {
+            out.push_str("[redacted]");
+            at += prefix.chars().count();
+            while at < chars.len()
+                && !chars[at].is_whitespace()
+                && !matches!(chars[at], '"' | '\'' | ',' | ')' | ']' | '}')
+            {
+                at += 1;
             }
-        }
-        if skipped == 1 {
             continue;
         }
-        // `scheme://user:password@host` -> `scheme://[redacted]@host`
-        let tail: String = chars[at..chars.len().min(at + 8)].iter().collect();
-        if tail.starts_with("://") {
-            let window: String = chars[at..chars.len().min(at + 200)].iter().collect();
-            let after = &window[3..];
+        if head.starts_with("://") {
+            let after: String = chars[at + 3..chars.len().min(at + 3 + 200)].iter().collect();
             let end = after.find(|c: char| c.is_whitespace() || c == '/').unwrap_or(after.len());
-            if let Some((_, host)) = after[..end].split_once('@') {
-                out.push_str("://");
-                out.push_str("[redacted]@");
+            let authority = &after[..end];
+            if let Some((_, host)) = authority.split_once('@') {
+                out.push_str("://[redacted]@");
                 out.push_str(host);
-                at += 3 + end;
+                at += 3 + authority.chars().count();
                 continue;
             }
         }
-        let lower_rest: String = chars[at..chars.len().min(at + 12)].iter().collect();
-        let lower = lower_rest.to_ascii_lowercase();
-        if lower.starts_with("bearer ")
-            || lower.starts_with("token=")
-            || lower.starts_with("token:")
+        if head_lower.starts_with("bearer ")
+            || head_lower.starts_with("token=")
+            || head_lower.starts_with("token:")
         {
-            let end = lower.find([' ', '=', ':']).unwrap_or(0);
-            let prefix_len = end + 1;
-            out.push_str(&chars[at..at + prefix_len].iter().collect::<String>());
+            let keep = chars[at..]
+                .iter()
+                .position(|c| matches!(c, ' ' | '=' | ':'))
+                .map_or(0, |at| at + 1);
+            out.extend(chars[at..at + keep].iter());
             out.push_str("[redacted]");
-            at += prefix_len;
+            at += keep;
             while at < chars.len() && !chars[at].is_whitespace() {
                 at += 1;
             }
@@ -287,6 +442,7 @@ fn classify_glab_failure(stderr: &str, stdout: &str) -> GlabFailure {
         || lower.contains("unauthorized")
         || lower.contains("bad credentials")
         || lower.contains("invalid token")
+        || lower.contains("invalid_grant")
         || lower.contains("http 401")
         || lower.contains("401 unauthorized")
     {
@@ -347,11 +503,13 @@ fn classify_glab_failure(stderr: &str, stdout: &str) -> GlabFailure {
     GlabFailure::new("operation-failed", &format!("The GitLab CLI command failed: {cleaned}"))
 }
 
-/// The `glab api` argv for a host-pinned read. The path is always a GET (no `--method`), and the
-/// host is explicit so a request never falls through to a different configured host.
+/// The `glab api` argv for one host-pinned read. `--hostname` is always explicit for a bare
+/// hostname, including `gitlab.com`; a host with a port is pinned through `GITLAB_HOST` because
+/// glab rejects ports in `--hostname`. Only GET is used unless a read-only GraphQL POST asks for
+/// `--method POST` with its query on stdin.
 pub fn api_argv(host: &str, path: &str) -> Vec<String> {
     let mut args = vec!["api".to_string()];
-    if !host.contains(':') && !host.eq_ignore_ascii_case("gitlab.com") {
+    if !host.contains(':') {
         args.push("--hostname".into());
         args.push(host.to_ascii_lowercase());
     }
@@ -359,13 +517,42 @@ pub fn api_argv(host: &str, path: &str) -> Vec<String> {
     args
 }
 
-fn run_glab_with(bin: &str, cwd: &Path, host: &str, path: &str) -> Result<String, GlabFailure> {
-    let args = api_argv(host, path);
+fn default_glab_host(get: &dyn Fn(&str) -> Option<String>) -> String {
+    get("GITLAB_HOST")
+        .map(|value| normalize_host(&value))
+        .filter(|value| !value.is_empty())
+        .unwrap_or_else(|| "gitlab.com".into())
+}
+
+/// Environment overrides for one glab call: the target host is pinned via `GITLAB_HOST`, and the
+/// process-wide token variables (which glab applies to its default host) are cleared whenever the
+/// target host is not that default, so one host's environment token never reaches another host.
+fn glab_child_env(host: &str, get: &dyn Fn(&str) -> Option<String>) -> Vec<(String, String)> {
+    let target = normalize_host(host);
+    let default = default_glab_host(get);
+    let mut envs = vec![("GITLAB_HOST".to_string(), target.clone())];
+    if target != default {
+        for name in ["GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN", "CI_JOB_TOKEN"] {
+            envs.push((name.to_string(), String::new()));
+        }
+        envs.push(("GLAB_ENABLE_CI_AUTOLOGIN".into(), "false".into()));
+    }
+    envs
+}
+
+fn run_glab_command(
+    bin: &str,
+    cwd: &Path,
+    args: &[String],
+    envs: &[(String, String)],
+    stdin_text: Option<&str>,
+    allow_nonzero: bool,
+) -> Result<(bool, String, String), GlabFailure> {
     let mut command = Command::new(bin);
     command
-        .args(&args)
+        .args(args)
         .current_dir(if cwd.is_dir() { cwd } else { Path::new(".") })
-        .stdin(Stdio::null())
+        .stdin(if stdin_text.is_some() { Stdio::piped() } else { Stdio::null() })
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .env("NO_COLOR", "1")
@@ -373,9 +560,8 @@ fn run_glab_with(bin: &str, cwd: &Path, host: &str, path: &str) -> Result<String
         .env("LC_ALL", "C")
         .env("GIT_TERMINAL_PROMPT", "0")
         .env("GLAB_CHECK_UPDATE", "false");
-    if host.contains(':') {
-        // glab accepts a port in GITLAB_HOST but not in --hostname.
-        command.env("GITLAB_HOST", format!("https://{host}"));
+    for (key, value) in envs {
+        command.env(key, value);
     }
     let mut child = command.spawn().map_err(|error| {
         if error.kind() == std::io::ErrorKind::NotFound {
@@ -387,6 +573,11 @@ fn run_glab_with(bin: &str, cwd: &Path, host: &str, path: &str) -> Result<String
             GlabFailure::new("operation-failed", &format!("Could not run glab: {error}"))
         }
     })?;
+    if let Some(text) = stdin_text
+        && let Some(mut stdin) = child.stdin.take()
+    {
+        let _ = stdin.write_all(text.as_bytes());
+    }
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
     let out_rx = std::thread::spawn(move || {
@@ -457,16 +648,71 @@ fn run_glab_with(bin: &str, cwd: &Path, host: &str, path: &str) -> Result<String
     }
     let out = String::from_utf8_lossy(&stdout).into_owned();
     let err = String::from_utf8_lossy(&stderr).into_owned();
-    if !status.success() {
+    if !status.success() && !allow_nonzero {
         return Err(classify_glab_failure(&err, &out));
     }
-    Ok(out)
+    Ok((status.success(), out, err))
 }
 
-type Runner<'a> = dyn Fn(&Path, &str, &str) -> Result<String, GlabFailure> + 'a;
+/// One read request to `glab api`: path, optional method (used only for the read-only GraphQL
+/// list-state query), and optional JSON body for stdin.
+struct GlabRequest<'a> {
+    path: &'a str,
+    method: Option<&'a str>,
+    stdin: Option<&'a str>,
+}
 
-fn run_glab(root: &Path, host: &str, path: &str) -> Result<String, GlabFailure> {
-    run_glab_with(&glab_bin(), root, host, path)
+impl<'a> GlabRequest<'a> {
+    fn get(path: &'a str) -> Self {
+        Self { path, method: None, stdin: None }
+    }
+}
+
+fn api_request_args(host: &str, request: &GlabRequest) -> Vec<String> {
+    let mut args = api_argv(host, request.path);
+    if let Some(method) = request.method {
+        args.push("--method".into());
+        args.push(method.into());
+    }
+    if request.stdin.is_some() {
+        args.push("--input".into());
+        args.push("-".into());
+        args.push("--header".into());
+        args.push("Content-Type: application/json".into());
+    }
+    args
+}
+
+fn run_glab_with(
+    bin: &str,
+    cwd: &Path,
+    host: &str,
+    request: &GlabRequest,
+) -> Result<String, GlabFailure> {
+    let args = api_request_args(host, request);
+    let envs = glab_child_env(host, &|key| std::env::var(key).ok());
+    let (ok, stdout, stderr) = run_glab_command(bin, cwd, &args, &envs, request.stdin, false)?;
+    if !ok {
+        return Err(classify_glab_failure(&stderr, &stdout));
+    }
+    Ok(stdout)
+}
+
+fn glab_process(
+    bin: &str,
+    cwd: &Path,
+    args: &[String],
+    envs: &[(String, String)],
+    stdin_text: Option<&str>,
+    allow_nonzero: bool,
+) -> Result<(bool, String, String), GlabFailure> {
+    run_glab_command(bin, cwd, args, envs, stdin_text, allow_nonzero)
+}
+
+type Runner<'a> = dyn Fn(&Path, &str, &GlabRequest) -> Result<String, GlabFailure> + 'a;
+
+fn run_glab(root: &Path, host: &str, request: &GlabRequest) -> Result<String, GlabFailure> {
+    run_glab_with(&glab_bin(), root, host, request)
 }
 
 fn parse_json(raw: &str, what: &str) -> Result<Value, GlabFailure> {
@@ -785,7 +1031,7 @@ fn pr_matches_filters(item: &Value, filters: &Value) -> bool {
     if let Some(author) = filters.get("author").and_then(Value::as_str) {
         let login =
             item.get("author").and_then(|a| a.get("login")).and_then(Value::as_str).unwrap_or("");
-        if !login.eq_ignore_ascii_case(author) && !author.eq_ignore_ascii_case("@me") {
+        if !login.eq_ignore_ascii_case(author) {
             return false;
         }
     }
@@ -856,7 +1102,7 @@ fn pr_matches_filters(item: &Value, filters: &Value) -> bool {
 }
 
 fn viewer_username(run: &Runner, root: &Path, host: &str) -> Result<String, GlabFailure> {
-    let raw = run(root, host, "user")?;
+    let raw = run(root, host, &GlabRequest::get("user"))?;
     let value = parse_json(&raw, "user")?;
     value
         .get("username")
@@ -864,6 +1110,103 @@ fn viewer_username(run: &Runner, root: &Path, host: &str) -> Result<String, Glab
         .filter(|name| !name.is_empty())
         .map(str::to_string)
         .ok_or_else(|| GlabFailure::new("operation-failed", "GitLab returned no username."))
+}
+
+const LIST_STATES_GRAPHQL_QUERY: &str = r#"query($fullPath: ID!, $iids: [String!]) {
+  metadata { enterprise }
+  project(fullPath: $fullPath) {
+    mergeRequests(iids: $iids, first: 100) {
+      nodes {
+        iid
+        approved
+        approvedBy(first: 1) { nodes { username } }
+        reviewers(first: 20) { nodes { username mergeRequestInteraction { reviewState } } }
+      }
+    }
+  }
+}"#;
+
+fn review_decision_from_list_state(node: &Value, enterprise: Option<bool>) -> Option<&'static str> {
+    let changes_requested = node
+        .get("reviewers")
+        .and_then(|reviewers| reviewers.get("nodes"))
+        .and_then(Value::as_array)
+        .is_some_and(|reviewers| {
+            reviewers.iter().any(|reviewer| {
+                reviewer
+                    .get("mergeRequestInteraction")
+                    .and_then(|interaction| interaction.get("reviewState"))
+                    .and_then(Value::as_str)
+                    == Some("REQUESTED_CHANGES")
+            })
+        });
+    if changes_requested {
+        return Some("CHANGES_REQUESTED");
+    }
+    let approved = node.get("approved").and_then(Value::as_bool);
+    let approvals = node
+        .get("approvedBy")
+        .and_then(|list| list.get("nodes"))
+        .and_then(Value::as_array)
+        .map_or(0, Vec::len);
+    if approved.is_none() || (approved == Some(false) && approvals == 0 && enterprise.is_none()) {
+        return None;
+    }
+    if approved == Some(false) && (enterprise == Some(true) || approvals > 0) {
+        return Some("REVIEW_REQUIRED");
+    }
+    (approvals > 0).then_some("APPROVED")
+}
+
+/// One read-only GraphQL request per up-to-100 merge requests, mirroring T3's list-state query.
+/// Only runs when a review filter needs a verdict.
+fn fetch_list_review_decisions(
+    run: &Runner,
+    root: &Path,
+    host: &str,
+    project: &str,
+    numbers: &[u64],
+) -> Result<Vec<(u64, Option<&'static str>)>, GlabFailure> {
+    let mut decisions = Vec::new();
+    for chunk in numbers.chunks(MAX_GRAPHQL_IIDS) {
+        let variables = json!({
+            "fullPath": project,
+            "iids": chunk.iter().map(u64::to_string).collect::<Vec<_>>(),
+        });
+        let body =
+            json!({ "query": LIST_STATES_GRAPHQL_QUERY, "variables": variables }).to_string();
+        let request =
+            GlabRequest { path: "graphql", method: Some("POST"), stdin: Some(body.as_str()) };
+        let raw = run(root, host, &request)?;
+        let value = parse_json(&raw, "list states")?;
+        if value.get("errors").and_then(Value::as_array).is_some_and(|errors| !errors.is_empty()) {
+            return Err(GlabFailure::new(
+                "operation-failed",
+                "GitLab could not answer the merge request review state query.",
+            ));
+        }
+        let data = value.get("data").filter(|data| data.is_object()).ok_or_else(|| {
+            GlabFailure::new(
+                "operation-failed",
+                "GitLab returned no data for the merge request review state query.",
+            )
+        })?;
+        let enterprise =
+            data.get("metadata").and_then(|meta| meta.get("enterprise")).and_then(Value::as_bool);
+        let nodes = data
+            .get("project")
+            .and_then(|project| project.get("mergeRequests"))
+            .and_then(|list| list.get("nodes"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for node in &nodes {
+            if let Some(iid) = node.get("iid").and_then(Value::as_u64) {
+                decisions.push((iid, review_decision_from_list_state(node, enterprise)));
+            }
+        }
+    }
+    Ok(decisions)
 }
 
 fn handle_pr_list(projects: &[Project], request: &Value, run: &Runner) -> Value {
@@ -882,11 +1225,22 @@ fn handle_pr_list(projects: &[Project], request: &Value, run: &Runner) -> Value 
         .map(str::to_string);
     let involvement = request.get("involvement").and_then(Value::as_str).unwrap_or("all");
     let filters = request.get("filters").cloned().unwrap_or_else(|| json!({}));
+    let author_filter = filters
+        .get("author")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|author| !author.is_empty())
+        .map(str::to_string);
+    let author_is_me = author_filter.as_deref().is_some_and(|author| {
+        author.eq_ignore_ascii_case("me") || author.eq_ignore_ascii_case("@me")
+    });
+    let review_filter = filters.get("review").and_then(Value::as_str).is_some();
     let mut results = Vec::new();
     for project in resolved {
         let host = project.remote.host.clone();
         let encoded = encode_project_path(&project.remote.project);
-        let viewer = if involvement == "authored" || involvement == "reviewing" {
+        let needs_viewer = involvement == "authored" || involvement == "reviewing" || author_is_me;
+        let viewer = if needs_viewer {
             match viewer_username(run, &project.root, &host) {
                 Ok(name) => Some(name),
                 Err(error) => {
@@ -902,6 +1256,11 @@ fn handle_pr_list(projects: &[Project], request: &Value, run: &Runner) -> Value 
         } else {
             None
         };
+        let effective_author = if author_is_me { viewer.clone() } else { author_filter.clone() };
+        let mut match_filters = filters.clone();
+        if let Some(author) = &effective_author {
+            match_filters["author"] = json!(author);
+        }
         let state_param = match state.as_str() {
             "open" => "opened",
             other => other,
@@ -912,18 +1271,17 @@ fn handle_pr_list(projects: &[Project], request: &Value, run: &Runner) -> Value 
             ("sort".into(), "desc".into()),
             ("with_labels_details".into(), "true".into()),
         ];
-        match involvement {
-            "authored" => {
-                if let Some(viewer) = &viewer {
-                    base_params.push(("author_username".into(), viewer.clone()));
-                }
-            }
-            "reviewing" => {
-                if let Some(viewer) = &viewer {
-                    base_params.push(("reviewer_username".into(), viewer.clone()));
-                }
-            }
-            _ => {}
+        if let Some(author) = &effective_author {
+            base_params.push(("author_username".into(), author.clone()));
+        } else if involvement == "authored"
+            && let Some(name) = &viewer
+        {
+            base_params.push(("author_username".into(), name.clone()));
+        }
+        if involvement == "reviewing"
+            && let Some(name) = &viewer
+        {
+            base_params.push(("reviewer_username".into(), name.clone()));
         }
         if let Some(text) = &query {
             base_params.push(("search".into(), text.clone()));
@@ -979,34 +1337,11 @@ fn handle_pr_list(projects: &[Project], request: &Value, run: &Runner) -> Value 
                 .collect::<Vec<_>>()
                 .join("&");
             let path = format!("projects/{encoded}/merge_requests?{qs}");
-            match run(&project.root, &host, &path) {
+            match run(&project.root, &host, &GlabRequest::get(&path)) {
                 Ok(raw) => match parse_json(&raw, "merge_requests") {
                     Ok(Value::Array(items)) => {
                         let raw_count = items.len();
-                        let mut page_items: Vec<Value> =
-                            items.iter().map(normalize_pr_item).collect();
-                        if filters.get("review").and_then(Value::as_str).is_some() {
-                            for item in &mut page_items {
-                                let number = item["number"].as_u64().unwrap_or(0);
-                                let approvals_path =
-                                    format!("projects/{encoded}/merge_requests/{number}/approvals");
-                                if let Ok(raw) = run(&project.root, &host, &approvals_path)
-                                    && let Ok(approvals) = parse_json(&raw, "approvals")
-                                {
-                                    let approved = approvals
-                                        .get("approved_by")
-                                        .and_then(Value::as_array)
-                                        .is_some_and(|list| !list.is_empty())
-                                        || approvals
-                                            .get("approved")
-                                            .and_then(Value::as_bool)
-                                            .unwrap_or(false);
-                                    item["reviewDecision"] =
-                                        if approved { json!("APPROVED") } else { Value::Null };
-                                }
-                            }
-                        }
-                        collected.extend(page_items);
+                        collected.extend(items.iter().map(normalize_pr_item));
                         if raw_count < per_page || collected.len() > limit || page >= MAX_PAGES {
                             more_pages = raw_count >= per_page;
                             break;
@@ -1027,6 +1362,32 @@ fn handle_pr_list(projects: &[Project], request: &Value, run: &Runner) -> Value 
                 }
             }
         }
+        if failed.is_none() && review_filter {
+            let numbers: Vec<u64> =
+                collected.iter().filter_map(|item| item["number"].as_u64()).collect();
+            if !numbers.is_empty() {
+                match fetch_list_review_decisions(
+                    run,
+                    &project.root,
+                    &host,
+                    &project.remote.project,
+                    &numbers,
+                ) {
+                    Ok(decisions) => {
+                        for item in &mut collected {
+                            if let Some(number) = item["number"].as_u64()
+                                && let Some((_, decision)) =
+                                    decisions.iter().find(|(iid, _)| *iid == number)
+                            {
+                                item["reviewDecision"] =
+                                    decision.map(|value| json!(value)).unwrap_or(Value::Null);
+                            }
+                        }
+                    }
+                    Err(error) => failed = Some(error),
+                }
+            }
+        }
         if let Some(error) = failed {
             let mut entry = error.value();
             entry["projectId"] = json!(project.project.id);
@@ -1037,7 +1398,7 @@ fn handle_pr_list(projects: &[Project], request: &Value, run: &Runner) -> Value 
             continue;
         }
         let filtered: Vec<Value> =
-            collected.into_iter().filter(|item| pr_matches_filters(item, &filters)).collect();
+            collected.into_iter().filter(|item| pr_matches_filters(item, &match_filters)).collect();
         let truncated = more_pages || filtered.len() > limit;
         let page_items: Vec<Value> = filtered.into_iter().take(limit).collect();
         let mut payload = project_payload(&project);
@@ -1154,10 +1515,16 @@ fn merge_request_approvals(
     host: &str,
     encoded: &str,
     number: u64,
-) -> (Option<&'static str>, Vec<Value>) {
+) -> Result<(Option<&'static str>, Vec<Value>), GlabFailure> {
     let path = format!("projects/{encoded}/merge_requests/{number}/approvals");
-    let Ok(raw) = run(root, host, &path) else { return (None, Vec::new()) };
-    let Ok(value) = parse_json(&raw, "approvals") else { return (None, Vec::new()) };
+    let raw = run(root, host, &GlabRequest::get(&path))?;
+    let value = parse_json(&raw, "approvals")?;
+    if !value.is_object() {
+        return Err(GlabFailure::new(
+            "operation-failed",
+            "glab approvals returned a response that was not a JSON object.",
+        ));
+    }
     let approvers: Vec<Value> = value
         .get("approved_by")
         .and_then(Value::as_array)
@@ -1175,7 +1542,7 @@ fn merge_request_approvals(
         .unwrap_or_default();
     let approved =
         !approvers.is_empty() || value.get("approved").and_then(Value::as_bool).unwrap_or(false);
-    (Some(if approved { "APPROVED" } else { "" }), approvers)
+    Ok((Some(if approved { "APPROVED" } else { "" }), approvers))
 }
 
 fn change_stats(changes: &Value) -> (u64, u64) {
@@ -1207,8 +1574,8 @@ fn handle_pr_view(projects: &[Project], request: &Value, run: &Runner) -> Value 
     };
     let host = target.remote.host.clone();
     let encoded = encode_project_path(&target.remote.project);
-    let raw = match run(&target.root, &host, &format!("projects/{encoded}/merge_requests/{number}"))
-    {
+    let view_path = format!("projects/{encoded}/merge_requests/{number}");
+    let raw = match run(&target.root, &host, &GlabRequest::get(&view_path)) {
         Ok(raw) => raw,
         Err(error) => return failure_response(error),
     };
@@ -1233,16 +1600,28 @@ fn handle_pr_view(projects: &[Project], request: &Value, run: &Runner) -> Value 
     let discussions_path = format!(
         "projects/{encoded}/merge_requests/{number}/discussions?per_page={MAX_NOTES}&page=1"
     );
-    let (comments, review_comments, mut approvers) =
-        match run(&target.root, &host, &discussions_path) {
-            Ok(raw) => match parse_json(&raw, "discussions") {
-                Ok(discussions) => normalize_discussions(&discussions, &url),
-                Err(_) => (Vec::new(), Vec::new(), Vec::new()),
-            },
-            Err(_) => (Vec::new(), Vec::new(), Vec::new()),
-        };
+    let discussions_raw = match run(&target.root, &host, &GlabRequest::get(&discussions_path)) {
+        Ok(raw) => raw,
+        Err(error) => return failure_response(error),
+    };
+    let discussions = match parse_json(&discussions_raw, "discussions") {
+        Ok(value) if value.is_array() => value,
+        _ => {
+            return failure_response(GlabFailure::new(
+                "operation-failed",
+                "glab discussions returned invalid JSON.",
+            ));
+        }
+    };
+    let (comments, review_comments, mut approvers) = normalize_discussions(&discussions, &url);
+    // GitLab CE may not serve the approvals endpoint (404); that is reported as "no verdict",
+    // while denied, offline, rate-limited or malformed answers stay real failures.
     let (review_decision, approval_list) =
-        merge_request_approvals(run, &target.root, &host, &encoded, number);
+        match merge_request_approvals(run, &target.root, &host, &encoded, number) {
+            Ok(answer) => answer,
+            Err(error) if error.reason == "not-found" => (None, Vec::new()),
+            Err(error) => return failure_response(error),
+        };
     for approver in approval_list {
         if !approvers.iter().any(|known| known == &approver) {
             approvers.push(approver);
@@ -1250,30 +1629,43 @@ fn handle_pr_view(projects: &[Project], request: &Value, run: &Runner) -> Value 
     }
     let commits_path =
         format!("projects/{encoded}/merge_requests/{number}/commits?per_page={MAX_NOTES}&page=1");
-    let commits: Vec<Value> = match run(&target.root, &host, &commits_path) {
-        Ok(raw) => match parse_json(&raw, "commits") {
-            Ok(Value::Array(items)) => items
-                .iter()
-                .map(|commit| {
-                    json!({
-                        "oid": commit.get("id").and_then(Value::as_str).unwrap_or(""),
-                        "messageHeadline": commit.get("title").and_then(Value::as_str).unwrap_or(""),
-                        "committedDate": commit.get("created_at").and_then(Value::as_str).unwrap_or(""),
-                    })
+    let commits_raw = match run(&target.root, &host, &GlabRequest::get(&commits_path)) {
+        Ok(raw) => raw,
+        Err(error) => return failure_response(error),
+    };
+    let commits: Vec<Value> = match parse_json(&commits_raw, "commits") {
+        Ok(Value::Array(items)) => items
+            .iter()
+            .map(|commit| {
+                json!({
+                    "oid": commit.get("id").and_then(Value::as_str).unwrap_or(""),
+                    "messageHeadline": commit.get("title").and_then(Value::as_str).unwrap_or(""),
+                    "committedDate": commit.get("created_at").and_then(Value::as_str).unwrap_or(""),
                 })
-                .collect(),
-            _ => Vec::new(),
-        },
-        Err(_) => Vec::new(),
+            })
+            .collect(),
+        _ => {
+            return failure_response(GlabFailure::new(
+                "operation-failed",
+                "glab commits returned invalid JSON.",
+            ));
+        }
     };
-    let (additions, deletions) = match run(
-        &target.root,
-        &host,
-        &format!("projects/{encoded}/merge_requests/{number}/changes"),
-    ) {
-        Ok(raw) => parse_json(&raw, "changes").map(|value| change_stats(&value)).unwrap_or((0, 0)),
-        Err(_) => (0, 0),
+    let changes_path = format!("projects/{encoded}/merge_requests/{number}/changes");
+    let changes_raw = match run(&target.root, &host, &GlabRequest::get(&changes_path)) {
+        Ok(raw) => raw,
+        Err(error) => return failure_response(error),
     };
+    let changes = match parse_json(&changes_raw, "changes") {
+        Ok(value) if value.is_object() => value,
+        _ => {
+            return failure_response(GlabFailure::new(
+                "operation-failed",
+                "glab changes returned invalid JSON.",
+            ));
+        }
+    };
+    let (additions, deletions) = change_stats(&changes);
     let changed_files: u64 = mr
         .get("changes_count")
         .and_then(|value| {
@@ -1418,7 +1810,7 @@ fn handle_pr_diff(projects: &[Project], request: &Value, run: &Runner) -> Value 
     };
     let encoded = encode_project_path(&target.remote.project);
     let path = format!("projects/{encoded}/merge_requests/{number}/changes");
-    match run(&target.root, &target.remote.host, &path) {
+    match run(&target.root, &target.remote.host, &GlabRequest::get(&path)) {
         Ok(raw) => match parse_json(&raw, "changes") {
             Ok(changes) => {
                 let full = build_patch(&changes);
@@ -1470,11 +1862,8 @@ fn handle_pr_file_contents(projects: &[Project], request: &Value, run: &Runner) 
     {
         Some(commit) => commit.to_string(),
         None => {
-            let raw = match run(
-                &target.root,
-                &host,
-                &format!("projects/{encoded}/merge_requests/{number}"),
-            ) {
+            let head_path = format!("projects/{encoded}/merge_requests/{number}");
+            let raw = match run(&target.root, &host, &GlabRequest::get(&head_path)) {
                 Ok(raw) => raw,
                 Err(error) => return failure_response(error),
             };
@@ -1500,7 +1889,7 @@ fn handle_pr_file_contents(projects: &[Project], request: &Value, run: &Runner) 
         "projects/{encoded}/repository/files/{encoded_path}/raw?ref={}",
         percent_encode(&commit)
     );
-    let text = match run(&target.root, &host, &file_path) {
+    let text = match run(&target.root, &host, &GlabRequest::get(&file_path)) {
         Ok(text) => text,
         Err(error) => return failure_response(error),
     };
@@ -1661,7 +2050,7 @@ fn handle_issue_list(projects: &[Project], request: &Value, run: &Runner) -> Val
             .collect::<Vec<_>>()
             .join("&");
         let path = format!("projects/{encoded}/issues?{qs}");
-        match run(&project.root, &host, &path) {
+        match run(&project.root, &host, &GlabRequest::get(&path)) {
             Ok(raw) => match parse_json(&raw, "issues") {
                 Ok(Value::Array(items)) => {
                     let raw_count = items.len();
@@ -1729,7 +2118,8 @@ fn handle_issue_detail(projects: &[Project], request: &Value, run: &Runner) -> V
     };
     let host = target.remote.host.clone();
     let encoded = encode_project_path(&target.remote.project);
-    let raw = match run(&target.root, &host, &format!("projects/{encoded}/issues/{number}")) {
+    let issue_path = format!("projects/{encoded}/issues/{number}");
+    let raw = match run(&target.root, &host, &GlabRequest::get(&issue_path)) {
         Ok(raw) => raw,
         Err(error) => return failure_response(error),
     };
@@ -1746,26 +2136,32 @@ fn handle_issue_detail(projects: &[Project], request: &Value, run: &Runner) -> V
     let notes_path = format!(
         "projects/{encoded}/issues/{number}/notes?per_page={MAX_NOTES}&page=1&order_by=created_at&sort=asc&activity_filter=only_comments"
     );
-    let comments: Vec<Value> = match run(&target.root, &host, &notes_path) {
-        Ok(raw) => match parse_json(&raw, "issue notes") {
-            Ok(Value::Array(notes)) => notes
-                .iter()
-                .filter(|note| note.get("system").and_then(Value::as_bool) != Some(true))
-                .map(|note| {
-                    let id = note.get("id").and_then(Value::as_u64).unwrap_or(0);
-                    json!({
-                        "id": format!("note-{id}"),
-                        "author": note_author(note),
-                        "body": note.get("body").and_then(Value::as_str).unwrap_or(""),
-                        "createdAt": note.get("created_at").and_then(Value::as_str).unwrap_or(""),
-                        "url": note_url(url, id),
-                        "reactions": Value::Null,
-                    })
+    let notes_raw = match run(&target.root, &host, &GlabRequest::get(&notes_path)) {
+        Ok(raw) => raw,
+        Err(error) => return failure_response(error),
+    };
+    let comments: Vec<Value> = match parse_json(&notes_raw, "issue notes") {
+        Ok(Value::Array(notes)) => notes
+            .iter()
+            .filter(|note| note.get("system").and_then(Value::as_bool) != Some(true))
+            .map(|note| {
+                let id = note.get("id").and_then(Value::as_u64).unwrap_or(0);
+                json!({
+                    "id": format!("note-{id}"),
+                    "author": note_author(note),
+                    "body": note.get("body").and_then(Value::as_str).unwrap_or(""),
+                    "createdAt": note.get("created_at").and_then(Value::as_str).unwrap_or(""),
+                    "url": note_url(url, id),
+                    "reactions": Value::Null,
                 })
-                .collect(),
-            _ => Vec::new(),
-        },
-        Err(_) => Vec::new(),
+            })
+            .collect(),
+        _ => {
+            return failure_response(GlabFailure::new(
+                "operation-failed",
+                "glab issue notes returned invalid JSON.",
+            ));
+        }
     };
     let mut data = normalize_issue_list_item(&issue);
     data["body"] = json!(issue.get("description").and_then(Value::as_str).unwrap_or(""));
@@ -1846,7 +2242,10 @@ mod tests {
         assert_eq!(remote.host, "gitlab.example.com");
         assert_eq!(remote.project, "team/app");
         let remote = parse_gitlab_remote("ssh://git@code.gitlab.test:2222/team/deep/app").unwrap();
-        assert_eq!(remote.host, "code.gitlab.test:2222");
+        assert_eq!(remote.host, "code.gitlab.test");
+        assert_eq!(remote.project, "team/deep/app");
+        let remote = parse_gitlab_remote("https://code.gitlab.test:8443/team/deep/app").unwrap();
+        assert_eq!(remote.host, "code.gitlab.test:8443");
         // `internal` is not a GitLab host label, so this is not claimed.
         assert_eq!(parse_gitlab_remote("ssh://git@git.internal:2222/team/deep/app"), None);
         let remote = parse_gitlab_remote("https://code.gitlab.company.test/a/b/c").unwrap();
@@ -1907,10 +2306,10 @@ mod tests {
     }
 
     #[test]
-    fn api_argv_is_direct_get_and_pins_the_host() {
+    fn api_argv_pins_every_host() {
         assert_eq!(
             api_argv("gitlab.com", "projects/acme%2Fapp/merge_requests"),
-            vec!["api", "projects/acme%2Fapp/merge_requests"]
+            vec!["api", "--hostname", "gitlab.com", "projects/acme%2Fapp/merge_requests"]
         );
         assert_eq!(
             api_argv("gitlab.example.com", "projects/acme%2Fapp/issues"),
@@ -1928,8 +2327,13 @@ mod tests {
     #[test]
     fn missing_glab_reports_cli_missing_and_never_shells_out() {
         let dir = scratch("missing-glab");
-        let error =
-            run_glab_with("helmr-glab-definitely-missing", &dir, "gitlab.com", "user").unwrap_err();
+        let error = run_glab_with(
+            "helmr-glab-definitely-missing",
+            &dir,
+            "gitlab.com",
+            &GlabRequest::get("user"),
+        )
+        .unwrap_err();
         assert_eq!(error.reason, "cli-missing");
         assert!(error.message.contains("glab"));
         let _ = std::fs::remove_dir_all(&dir);
@@ -1979,7 +2383,11 @@ mod tests {
            "labels": [{"name": "ui", "color": "ff0000"}],
            "head_pipeline": {"id": 42, "status": "success", "web_url": "https://gitlab.example.com/acme/platform/api/-/pipelines/42"}}
         ]"#;
-        let run = move |_root: &Path, host: &str, path: &str| -> Result<String, GlabFailure> {
+        let run = move |_root: &Path,
+                        host: &str,
+                        req: &GlabRequest|
+              -> Result<String, GlabFailure> {
+            let path = req.path;
             assert_eq!(host, "gitlab.example.com");
             assert!(path.starts_with("projects/acme%2Fplatform%2Fapi/merge_requests?"), "{path}");
             assert!(path.contains("state=opened"));
@@ -2019,22 +2427,24 @@ mod tests {
         let commits =
             r#"[{"id": "abc123", "title": "Fix it", "created_at": "2026-01-01T01:00:00Z"}]"#;
         let changes = r#"{"changes": [{"old_path": "src/lib.rs", "new_path": "src/lib.rs", "new_file": false, "deleted_file": false, "renamed_file": false, "too_large": false, "diff": "@@ -1,2 +1,3 @@\n a\n-b\n+c\n+d\n"}, {"old_path": "b.txt", "new_path": "b.txt", "new_file": true, "deleted_file": false, "renamed_file": false, "too_large": false, "diff": "@@ -0,0 +1 @@\n+new\n"}]}"#;
-        let run = move |_root: &Path, _host: &str, path: &str| -> Result<String, GlabFailure> {
-            let body = if path.ends_with("/merge_requests/3") {
-                mr
-            } else if path.contains("/merge_requests/3/discussions") {
-                discussions
-            } else if path.contains("/merge_requests/3/approvals") {
-                approvals
-            } else if path.contains("/merge_requests/3/commits") {
-                commits
-            } else if path.contains("/merge_requests/3/changes") {
-                changes
-            } else {
-                return Err(GlabFailure::new("not-found", "fixture has no answer"));
+        let run =
+            move |_root: &Path, _host: &str, req: &GlabRequest| -> Result<String, GlabFailure> {
+                let path = req.path;
+                let body = if path.ends_with("/merge_requests/3") {
+                    mr
+                } else if path.contains("/merge_requests/3/discussions") {
+                    discussions
+                } else if path.contains("/merge_requests/3/approvals") {
+                    approvals
+                } else if path.contains("/merge_requests/3/commits") {
+                    commits
+                } else if path.contains("/merge_requests/3/changes") {
+                    changes
+                } else {
+                    return Err(GlabFailure::new("not-found", "fixture has no answer"));
+                };
+                Ok(body.to_string())
             };
-            Ok(body.to_string())
-        };
         let reply = handle_with(
             std::slice::from_ref(&project),
             &json!({"type": "github_pr_view", "projectId": "p1", "number": 3}),
@@ -2085,18 +2495,20 @@ mod tests {
             "state": "opened", "author": {"username": "ada", "name": "Ada"}, "labels": [], "assignees": [],
             "user_notes_count": 1, "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-02T00:00:00Z", "closed_at": null}"#;
         let notes = r#"[{"id": 21, "system": false, "body": "Confirmed", "author": {"username": "bob"}, "created_at": "2026-01-02T00:00:00Z"}]"#;
-        let run = move |_root: &Path, _host: &str, path: &str| -> Result<String, GlabFailure> {
-            let body = if path.ends_with("/issues/5") {
-                detail
-            } else if path.contains("/issues/5/notes") {
-                notes
-            } else if path.contains("/issues?") {
-                issues
-            } else {
-                return Err(GlabFailure::new("not-found", "fixture has no answer"));
+        let run =
+            move |_root: &Path, _host: &str, req: &GlabRequest| -> Result<String, GlabFailure> {
+                let path = req.path;
+                let body = if path.ends_with("/issues/5") {
+                    detail
+                } else if path.contains("/issues/5/notes") {
+                    notes
+                } else if path.contains("/issues?") {
+                    issues
+                } else {
+                    return Err(GlabFailure::new("not-found", "fixture has no answer"));
+                };
+                Ok(body.to_string())
             };
-            Ok(body.to_string())
-        };
         let list = handle_with(
             std::slice::from_ref(&project),
             &json!({"type": "github_issue_list", "state": "open", "limit": 10}),
@@ -2129,7 +2541,7 @@ mod tests {
         let dir = scratch("no-remote");
         git(&dir, &["init"]);
         let project = project("p-local", &dir);
-        let run = |_: &Path, _: &str, _: &str| -> Result<String, GlabFailure> {
+        let run = |_: &Path, _: &str, _: &GlabRequest| -> Result<String, GlabFailure> {
             panic!("no glab call may run for a project without a GitLab remote")
         };
         let reply =
@@ -2139,6 +2551,238 @@ mod tests {
         let errors = reply["errors"].as_array().unwrap();
         assert_eq!(errors[0]["reason"], "no-gitlab-remote");
         assert_eq!(errors[0]["provider"], "gitlab");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn child_env_pins_target_and_isolates_default_host_tokens() {
+        let inherited = |key: &str| match key {
+            "GITLAB_HOST" => Some("gitlab.corp".into()),
+            "GITLAB_TOKEN" | "GITLAB_ACCESS_TOKEN" | "OAUTH_TOKEN" => Some("secret".into()),
+            _ => None,
+        };
+        let same = glab_child_env("gitlab.corp", &inherited);
+        assert!(same.contains(&("GITLAB_HOST".into(), "gitlab.corp".into())));
+        assert!(!same.iter().any(|(key, _)| key == "GITLAB_TOKEN"));
+        let other = glab_child_env("gitlab.com", &inherited);
+        assert!(other.contains(&("GITLAB_HOST".into(), "gitlab.com".into())));
+        for cleared in ["GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN", "CI_JOB_TOKEN"] {
+            assert!(other.contains(&(cleared.into(), String::new())), "{cleared} must be cleared");
+        }
+        let none = |_: &str| None;
+        assert!(
+            glab_child_env("gitlab.example.com", &none)
+                .iter()
+                .any(|(key, value)| key == "GITLAB_TOKEN" && value.is_empty())
+        );
+        assert!(!glab_child_env("gitlab.com", &none).iter().any(|(key, _)| key == "GITLAB_TOKEN"));
+        let port = glab_child_env("gitlab.example.com:8443", &inherited);
+        assert!(port.contains(&("GITLAB_HOST".into(), "gitlab.example.com:8443".into())));
+        assert!(port.iter().any(|(key, value)| key == "GITLAB_TOKEN" && value.is_empty()));
+    }
+
+    #[test]
+    fn redaction_is_character_safe_around_non_ascii_text() {
+        for text in [
+            "€€€ secret",
+            "abc€ glpat-SECRET123",
+            "ü€é Bearer SECRET123",
+            "日本語 token=SECRET123",
+            "€€€https://user:pass@host/x",
+        ] {
+            let redacted = redact(text);
+            assert!(!redacted.contains("SECRET123"), "{redacted}");
+            assert!(!redacted.contains("pass"), "{redacted}");
+        }
+        let redacted = redact("éé€glpat-SECRET123 ok");
+        assert!(redacted.contains("[redacted]"), "{redacted}");
+        assert!(!redacted.contains("SECRET123"), "{redacted}");
+        assert!(redacted.contains("ok"));
+        assert_eq!(redact("é€ plain"), "é€ plain");
+    }
+
+    fn view_runner(
+        inject: Option<(&'static str, u8)>,
+    ) -> impl Fn(&Path, &str, &GlabRequest) -> Result<String, GlabFailure> {
+        move |_root: &Path, _host: &str, req: &GlabRequest| -> Result<String, GlabFailure> {
+            let path = req.path;
+            let mr = r#"{"iid": 3, "title": "Fix", "web_url": "https://gitlab.example.com/acme/api/-/merge_requests/3", "state": "opened", "sha": "abc"}"#;
+            let (key, body) = if path.ends_with("/merge_requests/3") {
+                ("main", mr)
+            } else if path.contains("/discussions") {
+                ("discussions", "[]")
+            } else if path.contains("/approvals") {
+                ("approvals", r#"{"approved": false, "approved_by": []}"#)
+            } else if path.contains("/commits") {
+                ("commits", "[]")
+            } else if path.contains("/changes") {
+                ("changes", r#"{"changes": []}"#)
+            } else {
+                return Err(GlabFailure::new("not-found", "fixture has no answer"));
+            };
+            if let Some((target, mode)) = inject
+                && key == target
+            {
+                return match mode {
+                    1 => Err(classify_glab_failure("HTTP 403 Forbidden", "")),
+                    2 => Ok("not json".to_string()),
+                    3 => Err(classify_glab_failure("404 Not Found", "")),
+                    _ => Ok(body.to_string()),
+                };
+            }
+            Ok(body.to_string())
+        }
+    }
+
+    #[test]
+    fn secondary_endpoint_failures_are_reported_instead_of_empty_sections() {
+        let (dir, project) = gitlab_repo("secondary", "https://gitlab.example.com/acme/api.git");
+        let view = |run: &dyn Fn(&Path, &str, &GlabRequest) -> Result<String, GlabFailure>| {
+            handle_with(
+                std::slice::from_ref(&project),
+                &json!({"type": "github_pr_view", "projectId": "p1", "number": 3}),
+                run,
+            )
+        };
+        for key in ["discussions", "approvals", "commits", "changes"] {
+            let denied = view_runner(Some((key, 1)));
+            let reply = view(&denied);
+            assert_eq!(reply["ok"], false, "{key} denied must not look empty: {reply}");
+            assert_eq!(reply["reason"], "denied", "{key}");
+            let malformed = view_runner(Some((key, 2)));
+            let reply = view(&malformed);
+            assert_eq!(reply["ok"], false, "{key} malformed JSON must fail: {reply}");
+            assert_eq!(reply["reason"], "operation-failed", "{key}");
+        }
+        // A CE host that does not serve approvals (404) reports no verdict, not a fake empty one.
+        let unsupported = view_runner(Some(("approvals", 3)));
+        let reply = view(&unsupported);
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["data"]["reviewDecision"], Value::Null);
+        assert_eq!(reply["data"]["reviews"], json!([]));
+
+        let notes_run = |_: &Path, _host: &str, req: &GlabRequest| -> Result<String, GlabFailure> {
+            let path = req.path;
+            if path.contains("/issues/5/notes") {
+                return Err(classify_glab_failure("HTTP 403 Forbidden", ""));
+            }
+            if path.ends_with("/issues/5") {
+                return Ok(r#"{"iid": 5, "title": "Broken", "web_url": "https://gitlab.example.com/acme/api/-/issues/5", "state": "opened"}"#.to_string());
+            }
+            Err(GlabFailure::new("not-found", "no fixture"))
+        };
+        let reply = handle_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_issue_detail", "projectId": "p1", "key": "5"}),
+            &notes_run,
+        );
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["reason"], "denied");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn pr_list_resolves_me_and_uses_batched_review_verdicts() {
+        let (dir, project) = gitlab_repo("filters", "https://gitlab.example.com/acme/api.git");
+        let mrs = r#"[
+          {"iid": 1, "title": "Approved", "author": {"username": "ada"}, "state": "opened", "web_url": "u1", "updated_at": "2026-01-05T00:00:00Z"},
+          {"iid": 2, "title": "Mine", "author": {"username": "ada"}, "state": "opened", "web_url": "u2", "updated_at": "2026-01-04T00:00:00Z"},
+          {"iid": 3, "title": "Changes", "author": {"username": "bob"}, "state": "opened", "web_url": "u3", "updated_at": "2026-01-03T00:00:00Z"},
+          {"iid": 4, "title": "Needs review", "author": {"username": "bob"}, "state": "opened", "web_url": "u4", "updated_at": "2026-01-02T00:00:00Z"},
+          {"iid": 5, "title": "No verdict", "author": {"username": "bob"}, "state": "opened", "web_url": "u5", "updated_at": "2026-01-01T00:00:00Z"}
+        ]"#;
+        let graphql = r#"{"data": {"metadata": {"enterprise": true}, "project": {"mergeRequests": {"nodes": [
+            {"iid": 1, "approved": true, "approvedBy": {"nodes": [{"username": "carol"}]}, "reviewers": {"nodes": []}},
+            {"iid": 2, "approved": null, "approvedBy": {"nodes": []}, "reviewers": {"nodes": []}},
+            {"iid": 3, "approved": false, "approvedBy": {"nodes": []}, "reviewers": {"nodes": [{"username": "dana", "mergeRequestInteraction": {"reviewState": "REQUESTED_CHANGES"}}]}},
+            {"iid": 4, "approved": false, "approvedBy": {"nodes": []}, "reviewers": {"nodes": []}},
+            {"iid": 5, "approved": null, "approvedBy": {"nodes": []}, "reviewers": {"nodes": []}}
+        ]}}}}"#;
+        let calls = std::cell::RefCell::new(Vec::<String>::new());
+        let run = |_root: &Path, _host: &str, req: &GlabRequest| -> Result<String, GlabFailure> {
+            match req.path {
+                "user" => {
+                    calls.borrow_mut().push("user".into());
+                    Ok(r#"{"username": "ada"}"#.into())
+                }
+                "graphql" => {
+                    calls.borrow_mut().push("graphql".into());
+                    assert_eq!(req.method, Some("POST"));
+                    let body: Value =
+                        serde_json::from_str(req.stdin.unwrap_or("")).map_err(|_| {
+                            GlabFailure::new("operation-failed", "graphql body was not JSON")
+                        })?;
+                    assert_eq!(body["query"], LIST_STATES_GRAPHQL_QUERY);
+                    assert_eq!(body["variables"]["fullPath"], "acme/api");
+                    assert_eq!(body["variables"]["iids"].as_array().map(Vec::len), Some(5));
+                    Ok(graphql.to_string())
+                }
+                path => {
+                    calls.borrow_mut().push(path.to_string());
+                    if path.starts_with("projects/acme%2Fapi/merge_requests?") {
+                        Ok(mrs.to_string())
+                    } else {
+                        Err(GlabFailure::new("not-found", "no fixture"))
+                    }
+                }
+            }
+        };
+        let list = |filters: Value| {
+            handle_with(
+                std::slice::from_ref(&project),
+                &json!({"type": "github_pr_list", "state": "open", "limit": 10, "filters": filters}),
+                &run,
+            )
+        };
+        let numbers = |reply: &Value| -> Vec<u64> {
+            reply["results"][0]["items"]
+                .as_array()
+                .map(|items| {
+                    items.iter().filter_map(|item| item["number"].as_u64()).collect::<Vec<_>>()
+                })
+                .unwrap_or_default()
+        };
+        for author in ["me", "@me"] {
+            calls.borrow_mut().clear();
+            let reply = list(json!({ "author": author }));
+            assert_eq!(reply["ok"], true, "{reply}");
+            assert_eq!(numbers(&reply), vec![1, 2], "author {author}");
+            assert!(calls.borrow().iter().any(|call| call.contains("author_username=ada")));
+            assert_eq!(reply["results"][0]["items"][0]["author"]["login"], "ada");
+        }
+        calls.borrow_mut().clear();
+        let approved = list(json!({ "review": "approved" }));
+        assert_eq!(numbers(&approved), vec![1]);
+        let graphql_calls = calls.borrow().iter().filter(|call| *call == "graphql").count();
+        assert_eq!(graphql_calls, 1, "verdicts must be one batched GraphQL call");
+        assert!(!calls.borrow().iter().any(|call| call.contains("/approvals")));
+        assert_eq!(numbers(&list(json!({ "review": "changes-requested" }))), vec![3]);
+        assert_eq!(numbers(&list(json!({ "review": "review-required" }))), vec![4]);
+        assert_eq!(numbers(&list(json!({ "review": "none" }))), vec![2, 5]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unlabelled_hosts_need_glab_auth_confirmation() {
+        let status = "git.acme.dev\n  ✓ Logged in to git.acme.dev as alice (token)\n  ✓ Git operations for git.acme.dev configured to use ssh protocol.\nother.example.com\n  ✗ Not logged in to other.example.com\n";
+        let hosts = parse_auth_status_hosts(status);
+        assert_eq!(hosts, vec!["git.acme.dev".to_string()]);
+        assert!(parse_auth_status_hosts("You are not logged into any GitLab hosts.").is_empty());
+
+        let candidate = parse_remote_candidate("https://git.acme.dev/acme/tool.git").unwrap();
+        assert_eq!(candidate.host, "git.acme.dev");
+        assert!(parse_gitlab_remote("https://git.acme.dev/acme/tool.git").is_none());
+        let refined = refine_unknown_remote(&candidate, &hosts).unwrap();
+        assert_eq!(refined.host, "git.acme.dev");
+        assert_eq!(refined.project, "acme/tool");
+        assert!(refine_unknown_remote(&candidate, &[]).is_none());
+        assert!(refine_unknown_remote(&candidate, &["other.example.com".to_string()]).is_none());
+
+        let dir = scratch("unlabelled");
+        git(&dir, &["init"]);
+        git(&dir, &["remote", "add", "origin", "https://git.acme.invalid/acme/tool.git"]);
+        // No glab login exists for this unlabelled host, so it stays unclaimed.
+        assert!(gitlab_remote_for(&dir).unwrap().is_none());
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

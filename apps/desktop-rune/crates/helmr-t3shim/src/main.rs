@@ -1905,11 +1905,36 @@ fn build_issue_summary(project: &Value, item: &Value) -> Value {
     })
 }
 
+fn push_issue_tracker(trackers: &mut Vec<(String, String, Vec<String>)>, project: &Value) {
+    if project["repository"].as_str().is_none_or(str::is_empty) {
+        return;
+    }
+    let project_id = project["projectId"].as_str().unwrap_or("");
+    let host = project["host"].as_str().unwrap_or("github.com");
+    if project_id.is_empty() || host.is_empty() {
+        return;
+    }
+    let tracker = project["provider"].as_str().unwrap_or("github");
+    match trackers
+        .iter_mut()
+        .find(|(known_tracker, known_host, _)| known_tracker == tracker && known_host == host)
+    {
+        Some((_, _, ids)) => {
+            if !ids.iter().any(|known| known == project_id) {
+                ids.push(project_id.to_string());
+            }
+        }
+        None => {
+            trackers.push((tracker.to_string(), host.to_string(), vec![project_id.to_string()]))
+        }
+    }
+}
+
 fn build_issue_list(reply: &Value) -> Value {
     let mut entries = Vec::new();
     let mut scopes = Vec::new();
     let mut seen_scopes: Vec<(String, String, String)> = Vec::new();
-    let mut trackers: Vec<(String, String, u64)> = Vec::new();
+    let mut trackers: Vec<(String, String, Vec<String>)> = Vec::new();
     let mut next_cursors = serde_json::Map::new();
     let push_scope =
         |project: &Value, scopes: &mut Vec<Value>, seen: &mut Vec<(String, String, String)>| {
@@ -1936,13 +1961,9 @@ fn build_issue_list(reply: &Value) -> Value {
         for result in results {
             let project_id = result["projectId"].as_str().unwrap_or("");
             let repository = result["repository"].as_str().unwrap_or("");
-            let tracker = result["provider"].as_str().unwrap_or("github").to_string();
-            let host = result["host"].as_str().unwrap_or("github.com").to_string();
+            let host = result["host"].as_str().unwrap_or("github.com");
             push_scope(result, &mut scopes, &mut seen_scopes);
-            match trackers.iter_mut().find(|(t, h, _)| *t == tracker && *h == host) {
-                Some((_, _, count)) => *count += 1,
-                None => trackers.push((tracker, host.clone(), 1)),
-            }
+            push_issue_tracker(&mut trackers, result);
             if let Some(cursor) = result["nextCursor"].as_str().filter(|cursor| !cursor.is_empty())
             {
                 next_cursors.insert(format!("{host} {repository}"), json!(cursor));
@@ -1962,6 +1983,7 @@ fn build_issue_list(reply: &Value) -> Value {
     if let Some(list) = reply["errors"].as_array() {
         for error in list {
             push_scope(error, &mut scopes, &mut seen_scopes);
+            push_issue_tracker(&mut trackers, error);
             errors.push(json!({
                 "projectId": error["projectId"],
                 "projectTitle": error["projectTitle"].as_str().unwrap_or("workspace"),
@@ -1971,11 +1993,11 @@ fn build_issue_list(reply: &Value) -> Value {
     }
     let trackers: Vec<Value> = trackers
         .into_iter()
-        .map(|(tracker, host, project_count)| {
+        .map(|(tracker, host, project_ids)| {
             json!({
                 "tracker": tracker,
                 "host": host,
-                "projectCount": project_count,
+                "projectCount": project_ids.len(),
                 "capabilities": {
                     "create": false,
                     "edit": false,
@@ -9029,5 +9051,60 @@ mod tests {
         assert_eq!(detail["capabilities"]["edit"], false);
         assert_eq!(detail["comments"][0]["body"], "Confirmed");
         assert_eq!(build_issues_comments(&detail_reply)["comments"][0]["author"]["login"], "bob");
+    }
+
+    #[test]
+    fn issue_trackers_include_failed_providers_deduplicated_with_results() {
+        let error_only_github = build_issue_list(&json!({
+            "results": [],
+            "errors": [{
+                "projectId": "p1", "projectTitle": "GH", "repository": "acme/shop",
+                "provider": "github", "host": "github.com", "reason": "cli-unauthenticated",
+                "message": "not signed in"
+            }]
+        }));
+        let trackers = error_only_github["trackers"].as_array().unwrap();
+        assert_eq!(trackers.len(), 1);
+        assert_eq!(trackers[0]["tracker"], "github");
+        assert_eq!(trackers[0]["host"], "github.com");
+        assert_eq!(trackers[0]["projectCount"], 1);
+        assert_eq!(error_only_github["errors"][0]["message"], "not signed in");
+        assert_eq!(error_only_github["scopes"][0]["tracker"], "github");
+
+        let error_only_gitlab = build_issue_list(&json!({
+            "results": [],
+            "errors": [{
+                "projectId": "p2", "projectTitle": "GL", "repository": "acme/platform/api",
+                "provider": "gitlab", "host": "gitlab.example.com", "reason": "denied",
+                "message": "denied"
+            }]
+        }));
+        let trackers = error_only_gitlab["trackers"].as_array().unwrap();
+        assert_eq!(trackers.len(), 1);
+        assert_eq!(trackers[0]["tracker"], "gitlab");
+        assert_eq!(trackers[0]["host"], "gitlab.example.com");
+        assert_eq!(trackers[0]["projectCount"], 1);
+        assert_eq!(error_only_gitlab["scopes"][0]["host"], "gitlab.example.com");
+        assert_eq!(error_only_gitlab["entries"], json!([]));
+
+        let mixed = build_issue_list(&json!({
+            "results": [{
+                "projectId": "p1", "projectTitle": "GH", "repository": "acme/shop",
+                "provider": "github", "host": "github.com", "items": [], "nextCursor": null
+            }],
+            "errors": [
+                { "projectId": "p1", "projectTitle": "GH", "repository": "acme/shop", "provider": "github", "host": "github.com", "reason": "offline", "message": "offline" },
+                { "projectId": "p2", "projectTitle": "GL", "repository": "acme/platform/api", "provider": "gitlab", "host": "gitlab.example.com", "reason": "cli-missing", "message": "missing" }
+            ]
+        }));
+        let trackers = mixed["trackers"].as_array().unwrap();
+        assert_eq!(trackers.len(), 2);
+        assert_eq!(trackers[0]["tracker"], "github");
+        assert_eq!(trackers[0]["projectCount"], 1, "duplicate projectId must not be counted twice");
+        assert_eq!(trackers[1]["tracker"], "gitlab");
+        assert_eq!(trackers[1]["host"], "gitlab.example.com");
+        assert_eq!(trackers[1]["projectCount"], 1);
+        assert_eq!(mixed["errors"].as_array().unwrap().len(), 2);
+        assert_eq!(mixed["entries"], json!([]));
     }
 }
