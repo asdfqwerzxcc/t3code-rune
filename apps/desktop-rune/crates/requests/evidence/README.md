@@ -218,11 +218,14 @@ showing the empty composer) and removed as uninformative; `capture-submit-light.
    green. Shot thumbnails in `review-flow` first showed `Image unavailable` because the fixture
    used relative URLs; switched to attachment ids like the existing timeline fixture, recaptured.
 8. Pre-fix failing evidence (`failing-first.log`): each new regression group was run against the
-   `5b3ce1a` production code before the fix (tests kept). Failures observed: shim `{}` answer
-   returned `Ok(Some("v2"))`; answer notes were sent for unpicked choices; single-select review
-   cards had no `none-of-these`; stale two-question header/footer lacked `1/2` and `Next question`;
+   `5b3ce1a` production code with the fix commit's tests/fixtures present. For requests/Rune the
+   committed tests were run directly; for host/shim (whose production APIs gained helpers) an
+   equivalent probe with the same assertions was appended to the pre-fix file. Observed failures:
+   shim `{}` answer returned `Ok(Some("v2"))` (`an empty answer map must be refused`); answer notes
+   were sent for unpicked choices (`B was never picked` included); single-select review cards had
+   no `none-of-these`; stale two-question header/footer lacked `1/2` and `Next question`;
    thumbnail label was `Preview A desktop` instead of the alt text; cancelled host decide wrote a
-   `review_history` entry; host review history vanished after a restart.
+   `review_history` entry with `answers: null`; host review history vanished after a restart.
 
 ## Unverified / limits
 
