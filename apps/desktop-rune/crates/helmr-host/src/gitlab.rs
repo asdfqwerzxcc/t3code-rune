@@ -14,6 +14,7 @@ use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -244,6 +245,7 @@ pub fn parse_auth_status_hosts(text: &str) -> Vec<String> {
 }
 
 static AUTH_HOSTS_CACHE: Mutex<Option<(Instant, Vec<String>)>> = Mutex::new(None);
+static AUTH_REFRESH_IN_FLIGHT: AtomicBool = AtomicBool::new(false);
 
 fn auth_status_hosts(bin: &str) -> Vec<String> {
     let cleared: Vec<(String, String)> =
@@ -266,7 +268,8 @@ fn auth_status_hosts(bin: &str) -> Vec<String> {
     Vec::new()
 }
 
-/// Authenticated GitLab hosts according to `glab auth status`, cached briefly.
+/// Authenticated GitLab hosts according to `glab auth status`, cached briefly. Only explicit
+/// forge requests (off the host connection loop and outside the core lock) may block on this.
 pub(crate) fn authenticated_hosts() -> Vec<String> {
     let mut guard = AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
     if let Some((at, hosts)) = guard.as_ref()
@@ -276,6 +279,27 @@ pub(crate) fn authenticated_hosts() -> Vec<String> {
     }
     let hosts = auth_status_hosts(&glab_bin());
     *guard = Some((Instant::now(), hosts.clone()));
+    hosts
+}
+
+/// Non-blocking variant for hot paths (project summaries, local Git status): returns the cached
+/// hosts (possibly stale/empty) and starts one background refresh when the cache is cold or old.
+pub(crate) fn cached_authenticated_hosts() -> Vec<String> {
+    let (hosts, fresh) = {
+        let guard = AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        match guard.as_ref() {
+            Some((at, hosts)) => (hosts.clone(), at.elapsed() < AUTH_CACHE_TTL),
+            None => (Vec::new(), false),
+        }
+    };
+    if !fresh && !AUTH_REFRESH_IN_FLIGHT.swap(true, Ordering::SeqCst) {
+        std::thread::spawn(|| {
+            let hosts = auth_status_hosts(&glab_bin());
+            *AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner) =
+                Some((Instant::now(), hosts));
+            AUTH_REFRESH_IN_FLIGHT.store(false, Ordering::SeqCst);
+        });
+    }
     hosts
 }
 
@@ -391,7 +415,7 @@ pub fn provider_for_remote_url(url: &str) -> Option<Value> {
         return None;
     }
     let candidate = parse_remote_candidate(url)?;
-    let remote = refine_unknown_remote(&candidate, &authenticated_hosts())?;
+    let remote = refine_unknown_remote(&candidate, &cached_authenticated_hosts())?;
     Some(provider_info(&remote))
 }
 
@@ -599,6 +623,29 @@ fn glab_child_env(host: &str, get: &dyn Fn(&str) -> Option<String>) -> Vec<(Stri
     envs
 }
 
+/// Reads a pipe to EOF, keeping at most `cap` bytes and reporting whether more arrived. The
+/// rest is drained so the child never dies on a broken pipe (which would hide the cap hit).
+fn read_capped(reader: &mut dyn Read, cap: usize) -> (Vec<u8>, bool) {
+    let mut buf = Vec::new();
+    let mut overflow = false;
+    let mut chunk = [0u8; 8192];
+    loop {
+        match reader.read(&mut chunk) {
+            Ok(0) | Err(_) => break,
+            Ok(n) => {
+                let room = cap.saturating_sub(buf.len());
+                if n > room {
+                    overflow = true;
+                }
+                if room > 0 {
+                    buf.extend_from_slice(&chunk[..n.min(room)]);
+                }
+            }
+        }
+    }
+    (buf, overflow)
+}
+
 fn run_glab_command(
     bin: &str,
     cwd: &Path,
@@ -642,37 +689,16 @@ fn run_glab_command(
     let stderr = child.stderr.take();
     let out_rx = std::thread::spawn(move || {
         let mut buf = Vec::new();
+        let mut overflow = false;
         if let Some(mut stream) = stdout {
-            let mut chunk = [0u8; 8192];
-            loop {
-                match stream.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        buf.extend_from_slice(&chunk[..n]);
-                        if buf.len() > MAX_GLAB_STDOUT {
-                            break;
-                        }
-                    }
-                }
-            }
+            (buf, overflow) = read_capped(&mut stream, MAX_GLAB_STDOUT);
         }
-        buf
+        (buf, overflow)
     });
     let err_rx = std::thread::spawn(move || {
         let mut buf = Vec::new();
         if let Some(mut stream) = stderr {
-            let mut chunk = [0u8; 4096];
-            loop {
-                match stream.read(&mut chunk) {
-                    Ok(0) | Err(_) => break,
-                    Ok(n) => {
-                        buf.extend_from_slice(&chunk[..n]);
-                        if buf.len() > MAX_GLAB_STDERR {
-                            break;
-                        }
-                    }
-                }
-            }
+            (buf, _) = read_capped(&mut stream, MAX_GLAB_STDERR);
         }
         buf
     });
@@ -698,9 +724,21 @@ fn run_glab_command(
             }
         }
     };
-    let stdout = out_rx.join().unwrap_or_default();
+    let (stdout, stdout_overflow) = out_rx.join().unwrap_or_default();
     let stderr = err_rx.join().unwrap_or_default();
-    if stdout.len() > MAX_GLAB_STDOUT {
+    finish_glab_output(status.success(), stdout, stdout_overflow, stderr, allow_nonzero)
+}
+
+/// Applies the output cap before any exit-status classification: a child that died because its
+/// pipe filled is still an oversized answer, not an ordinary command failure.
+fn finish_glab_output(
+    success: bool,
+    stdout: Vec<u8>,
+    stdout_overflow: bool,
+    stderr: Vec<u8>,
+    allow_nonzero: bool,
+) -> Result<(bool, String, String), GlabFailure> {
+    if stdout_overflow || stdout.len() > MAX_GLAB_STDOUT {
         return Err(GlabFailure::new(
             "output-too-large",
             "The GitLab CLI answer exceeded the 8 MiB limit.",
@@ -708,10 +746,10 @@ fn run_glab_command(
     }
     let out = String::from_utf8_lossy(&stdout).into_owned();
     let err = String::from_utf8_lossy(&stderr).into_owned();
-    if !status.success() && !allow_nonzero {
+    if !success && !allow_nonzero {
         return Err(classify_glab_failure(&err, &out));
     }
-    Ok((status.success(), out, err))
+    Ok((success, out, err))
 }
 
 /// One read request to `glab api`: path, optional method (used only for the read-only GraphQL
@@ -721,13 +759,15 @@ struct GlabRequest<'a> {
     path: &'a str,
     method: Option<&'a str>,
     stdin: Option<&'a str>,
+    /// Ask `glab api` to include HTTP status/headers before the body (`--include`).
+    include_headers: bool,
     /// Time left in the current forge operation; the process runner never outlives it.
     remaining: Option<Duration>,
 }
 
 impl<'a> GlabRequest<'a> {
     fn get(path: &'a str) -> Self {
-        Self { path, method: None, stdin: None, remaining: None }
+        Self { path, method: None, stdin: None, include_headers: false, remaining: None }
     }
 }
 
@@ -742,6 +782,9 @@ fn api_request_args(host: &str, request: &GlabRequest) -> Vec<String> {
         args.push("-".into());
         args.push("--header".into());
         args.push("Content-Type: application/json".into());
+    }
+    if request.include_headers {
+        args.push("--include".into());
     }
     args
 }
@@ -1306,6 +1349,7 @@ fn fetch_list_states(
             path: "graphql",
             method: Some("POST"),
             stdin: Some(body.as_str()),
+            include_headers: false,
             remaining: None,
         };
         let raw = ctx.call(root, host, &request)?;
@@ -1342,27 +1386,36 @@ fn fetch_list_states(
 
 /// Applies list-state verdicts to a page and, while reviewing, drops merge requests the viewer has
 /// already answered (GitLab's reviewer_username filter alone still returns those).
+/// Returns whether verdicts were available. When `strict` (a review filter or the reviewing
+/// queue depends on them) a failed read propagates; otherwise it is optional and surfaces as
+/// `statesUnavailable` on the project payload.
+struct ListStateOptions<'a> {
+    viewer: Option<&'a str>,
+    reviewing: bool,
+    strict: bool,
+}
+
 fn apply_list_states(
     ctx: &ForgeCtx,
     root: &Path,
     host: &str,
     project: &str,
     items: &mut Vec<Value>,
-    viewer: Option<&str>,
-    involvement: &str,
-) {
+    options: &ListStateOptions,
+) -> Result<bool, GlabFailure> {
     let numbers: Vec<u64> = items.iter().filter_map(|item| item["number"].as_u64()).collect();
     if numbers.is_empty() {
-        return;
+        return Ok(true);
     }
-    // Supplementary verdicts: an unanswered state read leaves them unknown, never fails the list.
     let states = match fetch_list_states(ctx, root, host, project, &numbers) {
         Ok(states) => states,
+        Err(error) if options.strict => return Err(error),
         Err(error) => {
             eprintln!("helmr-host: gitlab list states unavailable: {}", error.message);
             HashMap::new()
         }
     };
+    let available = !states.is_empty();
     for item in items.iter_mut() {
         if let Some(number) = item["number"].as_u64()
             && let Some(state) = states.get(&number)
@@ -1371,8 +1424,8 @@ fn apply_list_states(
                 state.review_decision.map(|value| json!(value)).unwrap_or(Value::Null);
         }
     }
-    if involvement == "reviewing"
-        && let Some(viewer) = viewer
+    if options.reviewing
+        && let Some(viewer) = options.viewer
     {
         items.retain(|item| {
             item["number"].as_u64().and_then(|number| states.get(&number)).is_none_or(|state| {
@@ -1380,6 +1433,7 @@ fn apply_list_states(
             })
         });
     }
+    Ok(available)
 }
 
 fn handle_pr_list(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Value {
@@ -1410,6 +1464,7 @@ fn handle_pr_list(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Valu
     let review_filter = filters.get("review").and_then(Value::as_str);
     let has_client_filter =
         filters.as_object().is_some_and(|object| !object.is_empty()) || involvement == "reviewing";
+    let strict_states = review_filter.is_some() || involvement == "reviewing";
     let mut results = Vec::new();
     for project in resolved {
         let host = project.remote.host.clone();
@@ -1506,6 +1561,7 @@ fn handle_pr_list(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Valu
         let mut survivors: Vec<Value> = Vec::new();
         let mut page = 1usize;
         let mut more_pages = false;
+        let mut states_unavailable = false;
         let mut failed: Option<GlabFailure> = None;
         loop {
             let mut params = base_params.clone();
@@ -1536,15 +1592,28 @@ fn handle_pr_list(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Valu
             };
             let raw_count = items.len();
             let mut page_items: Vec<Value> = items.iter().map(normalize_pr_item).collect();
-            apply_list_states(
+            match apply_list_states(
                 ctx,
                 &project.root,
                 &host,
                 &project.remote.project,
                 &mut page_items,
-                viewer.as_deref(),
-                involvement,
-            );
+                &ListStateOptions {
+                    viewer: viewer.as_deref(),
+                    reviewing: involvement == "reviewing",
+                    strict: strict_states,
+                },
+            ) {
+                Ok(available) => {
+                    if !available {
+                        states_unavailable = true;
+                    }
+                }
+                Err(error) => {
+                    failed = Some(error);
+                    break;
+                }
+            }
             survivors.extend(
                 page_items.into_iter().filter(|item| pr_matches_filters(item, &match_filters)),
             );
@@ -1575,6 +1644,9 @@ fn handle_pr_list(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Valu
         let mut payload = project_payload(&project);
         payload["items"] = Value::Array(page_items);
         payload["truncated"] = json!(truncated);
+        if states_unavailable {
+            payload["statesUnavailable"] = json!(true);
+        }
         results.push(payload);
     }
     json!({
@@ -2109,6 +2181,84 @@ fn build_patch_entries(entries: &[Value]) -> PatchSlice {
 
 const DIFF_PAGE_SIZE: usize = 30;
 
+/// Accumulates pages of diff entries under a 10-page read window, stopping at page boundaries
+/// before the 2 MiB patch budget would be exceeded. The cursor always names the first page not
+/// returned, so a byte-capped or window-capped read never drops already-fetched pages.
+fn accumulate_diff_pages(
+    ctx: &ForgeCtx,
+    root: &Path,
+    host: &str,
+    page_path: &dyn Fn(usize) -> String,
+    start_page: usize,
+) -> Result<(PatchSlice, Option<String>), GlabFailure> {
+    let mut patch = String::new();
+    let mut truncated = false;
+    let mut withheld_paths: Vec<String> = Vec::new();
+    let mut page = start_page.max(1);
+    let last_page = page.saturating_add(MAX_PAGES - 1);
+    loop {
+        let path = page_path(page);
+        let raw = ctx.get(root, host, &path)?;
+        let value = parse_json(&raw, "diffs")?;
+        let entries = match value {
+            Value::Array(entries) => entries,
+            _ => {
+                return Err(GlabFailure::new(
+                    "operation-failed",
+                    "glab diffs returned a response that was not a JSON array.",
+                ));
+            }
+        };
+        let raw_count = entries.len();
+        let slice = build_patch_entries(&entries);
+        let fits = patch.len() + slice.patch.len() <= MAX_GLAB_PATCH;
+        if !fits {
+            if patch.is_empty() {
+                // One page larger than the budget: return as much of it as fits, marked truncated.
+                for withheld in slice.withheld_paths {
+                    if !withheld_paths.contains(&withheld) {
+                        withheld_paths.push(withheld);
+                    }
+                }
+                let next =
+                    if raw_count < DIFF_PAGE_SIZE { None } else { Some((page + 1).to_string()) };
+                return Ok((
+                    PatchSlice {
+                        patch: cap_text(&slice.patch, MAX_GLAB_PATCH),
+                        truncated: true,
+                        withheld_paths,
+                    },
+                    next,
+                ));
+            }
+            // Stop before this page; the cursor points at the first unreturned page.
+            return Ok((
+                PatchSlice { patch, truncated: true, withheld_paths },
+                Some(page.to_string()),
+            ));
+        }
+        if !slice.patch.is_empty() {
+            patch.push_str(&slice.patch);
+        }
+        truncated |= slice.truncated;
+        for withheld in slice.withheld_paths {
+            if !withheld_paths.contains(&withheld) {
+                withheld_paths.push(withheld);
+            }
+        }
+        if raw_count < DIFF_PAGE_SIZE {
+            return Ok((PatchSlice { patch, truncated, withheld_paths }, None));
+        }
+        if page >= last_page {
+            return Ok((
+                PatchSlice { patch, truncated: true, withheld_paths },
+                Some((page + 1).to_string()),
+            ));
+        }
+        page += 1;
+    }
+}
+
 /// Reads a merge request's diff from GitLab's paged `/diffs` endpoint (GitLab 15.7+), falling back
 /// to the legacy single-slice `/changes?access_raw_diffs=true` on a 404. Truncation from
 /// GitLab-side withholding, `overflow`, `changes_count` ending in `+`, and unread pages is kept.
@@ -2120,82 +2270,61 @@ fn fetch_mr_diff(
     number: u64,
     start_page: usize,
 ) -> Result<(PatchSlice, Option<String>), GlabFailure> {
-    let mut patch = String::new();
-    let mut truncated = false;
-    let mut withheld_paths: Vec<String> = Vec::new();
-    let mut page = start_page.max(1);
-    let last_page = page.saturating_add(MAX_PAGES - 1);
-    loop {
-        let path = format!(
+    let page_path = |page: usize| {
+        format!(
             "projects/{encoded}/merge_requests/{number}/diffs?per_page={DIFF_PAGE_SIZE}&page={page}"
-        );
-        match ctx.get(root, host, &path) {
-            Ok(raw) => {
-                let value = parse_json(&raw, "diffs")?;
-                let entries = match value {
-                    Value::Array(entries) => entries,
-                    _ => {
-                        return Err(GlabFailure::new(
-                            "operation-failed",
-                            "glab diffs returned a response that was not a JSON array.",
-                        ));
-                    }
-                };
-                let raw_count = entries.len();
-                let slice = build_patch_entries(&entries);
-                if !slice.patch.is_empty() {
-                    patch.push_str(&slice.patch);
-                }
-                truncated |= slice.truncated;
-                for path in slice.withheld_paths {
-                    if !withheld_paths.contains(&path) {
-                        withheld_paths.push(path);
-                    }
-                }
-                if raw_count < DIFF_PAGE_SIZE {
-                    return Ok((PatchSlice { patch, truncated, withheld_paths }, None));
-                }
-                if page >= last_page {
-                    return Ok((
-                        PatchSlice { patch, truncated: true, withheld_paths },
-                        Some((page + 1).to_string()),
-                    ));
-                }
-                page += 1;
-            }
-            Err(error) if error.reason == "not-found" && page == 1 => {
-                let legacy = format!(
-                    "projects/{encoded}/merge_requests/{number}/changes?access_raw_diffs=true"
-                );
-                let raw = ctx.get(root, host, &legacy)?;
-                let value = parse_json(&raw, "changes")?;
-                if !value.is_object() {
-                    return Err(GlabFailure::new(
-                        "operation-failed",
-                        "glab changes returned a response that was not a JSON object.",
-                    ));
-                }
-                let entries =
-                    value.get("changes").and_then(Value::as_array).cloned().unwrap_or_default();
-                let slice = build_patch_entries(&entries);
-                let overflow = value.get("overflow").and_then(Value::as_bool) == Some(true);
-                let count_plus = value
-                    .get("changes_count")
-                    .and_then(Value::as_str)
-                    .is_some_and(|count| count.trim_end().ends_with('+'));
-                let truncated = slice.truncated || overflow || count_plus;
-                return Ok((
-                    PatchSlice {
-                        patch: slice.patch,
-                        truncated,
-                        withheld_paths: slice.withheld_paths,
-                    },
-                    None,
+        )
+    };
+    match accumulate_diff_pages(ctx, root, host, &page_path, start_page) {
+        Ok(result) => Ok(result),
+        Err(error) if error.reason == "not-found" && start_page <= 1 => {
+            let legacy =
+                format!("projects/{encoded}/merge_requests/{number}/changes?access_raw_diffs=true");
+            let raw = ctx.get(root, host, &legacy)?;
+            let value = parse_json(&raw, "changes")?;
+            if !value.is_object() {
+                return Err(GlabFailure::new(
+                    "operation-failed",
+                    "glab changes returned a response that was not a JSON object.",
                 ));
             }
-            Err(error) => return Err(error),
+            let entries =
+                value.get("changes").and_then(Value::as_array).cloned().unwrap_or_default();
+            let slice = build_patch_entries(&entries);
+            let overflow = value.get("overflow").and_then(Value::as_bool) == Some(true);
+            let count_plus = value
+                .get("changes_count")
+                .and_then(Value::as_str)
+                .is_some_and(|count| count.trim_end().ends_with('+'));
+            let oversized = slice.patch.len() > MAX_GLAB_PATCH;
+            let patch =
+                if oversized { cap_text(&slice.patch, MAX_GLAB_PATCH) } else { slice.patch };
+            let truncated = slice.truncated || overflow || count_plus || oversized;
+            Ok((PatchSlice { patch, truncated, withheld_paths: slice.withheld_paths }, None))
         }
+        Err(error) => Err(error),
     }
+}
+
+fn valid_commit_sha(value: &str) -> bool {
+    (7..=64).contains(&value.len()) && value.chars().all(|c| c.is_ascii_hexdigit())
+}
+
+/// Diff for one commit (the Code tab's commit selection), from `repository/commits/:sha/diff`.
+fn fetch_commit_diff(
+    ctx: &ForgeCtx,
+    root: &Path,
+    host: &str,
+    encoded: &str,
+    commit: &str,
+    start_page: usize,
+) -> Result<(PatchSlice, Option<String>), GlabFailure> {
+    let page_path = |page: usize| {
+        format!(
+            "projects/{encoded}/repository/commits/{commit}/diff?per_page={DIFF_PAGE_SIZE}&page={page}"
+        )
+    };
+    accumulate_diff_pages(ctx, root, host, &page_path, start_page)
 }
 
 fn handle_pr_diff(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Value {
@@ -2212,8 +2341,21 @@ fn handle_pr_diff(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Valu
             }
         },
     };
+    let commit = match request.get("commit").and_then(Value::as_str).map(str::trim) {
+        None | Some("") => None,
+        Some(commit) if valid_commit_sha(commit) => Some(commit.to_string()),
+        Some(_) => {
+            return target_failure("invalid-request", "The commit must be a hexadecimal SHA.");
+        }
+    };
     let encoded = encode_project_path(&target.remote.project);
-    match fetch_mr_diff(ctx, &target.root, &target.remote.host, &encoded, number, start_page) {
+    let result = match &commit {
+        Some(commit) => {
+            fetch_commit_diff(ctx, &target.root, &target.remote.host, &encoded, commit, start_page)
+        }
+        None => fetch_mr_diff(ctx, &target.root, &target.remote.host, &encoded, number, start_page),
+    };
+    match result {
         Ok((slice, next_cursor)) => {
             let size_truncated = slice.patch.len() > MAX_GLAB_PATCH;
             let patch =
@@ -2515,6 +2657,33 @@ fn handle_issue_list(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> V
     })
 }
 
+/// Splits `glab api --include` output into its body and GitLab's `X-Next-Page` header.
+/// `None` means the header was absent (fallback to the full-page heuristic); `Some(None)` means
+/// GitLab said there is no next page; `Some(Some(page))` names the page that follows.
+fn split_paged_response(raw: &str) -> (&str, Option<Option<u64>>) {
+    if !raw.starts_with("HTTP/") {
+        return (raw, None);
+    }
+    let (headers, body) = match raw.find("\r\n\r\n") {
+        Some(at) => (&raw[..at], &raw[at + 4..]),
+        None => match raw.find("\n\n") {
+            Some(at) => (&raw[..at], &raw[at + 2..]),
+            None => ("", ""),
+        },
+    };
+    let mut header_next: Option<Option<u64>> = None;
+    for line in headers.lines() {
+        let line = line.trim_end_matches('\r');
+        if let Some((name, value)) = line.split_once(':')
+            && name.trim().eq_ignore_ascii_case("x-next-page")
+        {
+            let value = value.trim();
+            header_next = Some(value.parse::<u64>().ok().filter(|page| *page >= 1));
+        }
+    }
+    (body, header_next)
+}
+
 fn handle_issue_detail(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Value {
     let (target, number) = match find_target(projects, request) {
         Ok(found) => found,
@@ -2553,11 +2722,13 @@ fn handle_issue_detail(projects: &[Project], request: &Value, ctx: &ForgeCtx) ->
     let notes_path = format!(
         "projects/{encoded}/issues/{number}/notes?per_page={MAX_NOTES}&page={page}&order_by=created_at&sort=desc&activity_filter=only_comments"
     );
-    let notes_raw = match ctx.get(&target.root, &host, &notes_path) {
+    let notes_request = GlabRequest { include_headers: true, ..GlabRequest::get(&notes_path) };
+    let notes_raw = match ctx.call(&target.root, &host, &notes_request) {
         Ok(raw) => raw,
         Err(error) => return failure_response(error),
     };
-    let (comments, next_cursor) = match parse_json(&notes_raw, "issue notes") {
+    let (notes_body, header_next) = split_paged_response(&notes_raw);
+    let (comments, next_cursor) = match parse_json(notes_body, "issue notes") {
         Ok(Value::Array(notes)) => {
             let raw_count = notes.len();
             let mut comments: Vec<Value> = notes
@@ -2576,8 +2747,11 @@ fn handle_issue_detail(projects: &[Project], request: &Value, ctx: &ForgeCtx) ->
                 })
                 .collect();
             comments.reverse();
-            let next = (raw_count >= MAX_NOTES).then(|| (page + 1).to_string());
-            (comments, next)
+            let next = match header_next {
+                Some(next_page) => next_page,
+                None => (raw_count >= MAX_NOTES).then_some((page + 1) as u64),
+            };
+            (comments, next.map(|next_page| next_page.to_string()))
         }
         _ => {
             return failure_response(GlabFailure::new(
@@ -3642,6 +3816,10 @@ mod tests {
         );
         assert_eq!(unknown["results"][0]["items"].as_array().map(Vec::len), Some(1));
         assert_eq!(unknown["results"][0]["items"][0]["reviewDecision"], Value::Null);
+        assert_eq!(
+            unknown["results"][0]["statesUnavailable"], true,
+            "optional failure is surfaced"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -3954,5 +4132,233 @@ mod tests {
             "head_pipeline": {"id": 5, "status": "manual", "web_url": "p"}
         }));
         assert_eq!(item["statusCheckRollup"][0]["state"], "NEUTRAL");
+    }
+
+    #[test]
+    fn commit_scoped_diff_uses_commit_endpoint_and_rejects_bad_shas() {
+        let (dir, project) = gitlab_repo("commit-diff", "https://gitlab.example.com/acme/api.git");
+        let calls = std::sync::Mutex::new(Vec::<String>::new());
+        let run = |_root: &Path, _host: &str, req: &GlabRequest| -> Result<String, GlabFailure> {
+            calls.lock().unwrap().push(req.path.to_string());
+            assert!(
+                !req.path.contains("/merge_requests/"),
+                "a commit request must never read the MR diff: {}",
+                req.path
+            );
+            if req.path.contains("repository/commits/abcdef1234567890/diff") {
+                if req.path.contains("&page=2") {
+                    return Ok(r#"[{"old_path": "tail.txt", "new_path": "tail.txt", "new_file": false, "deleted_file": false, "renamed_file": false, "diff": "@@ -1 +1 @@\n-a\n+b\n"}]"#.to_string());
+                }
+                return Ok(r#"[{"old_path": "first.txt", "new_path": "first.txt", "new_file": false, "deleted_file": false, "renamed_file": false, "diff": "@@ -1 +1 @@\n-a\n+b\n"}]"#.to_string());
+            }
+            Err(GlabFailure::new("not-found", "no fixture"))
+        };
+        let reply = handle_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_pr_diff", "projectId": "p1", "number": 3, "commit": "abcdef1234567890"}),
+            &run,
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        let patch = reply["patch"].as_str().unwrap();
+        assert!(patch.contains("diff --git a/first.txt b/first.txt"), "{patch}");
+        assert!(!patch.contains("merge_requests"));
+        let second = handle_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_pr_diff", "projectId": "p1", "number": 3, "commit": "abcdef1234567890", "cursor": "2"}),
+            &run,
+        );
+        assert_eq!(second["ok"], true, "{second}");
+        assert!(second["patch"].as_str().unwrap().contains("diff --git a/tail.txt b/tail.txt"));
+        for bad in ["not-a-sha", "abc", "abcdef1234567890xyz"] {
+            let invalid = handle_with(
+                std::slice::from_ref(&project),
+                &json!({"type": "github_pr_diff", "projectId": "p1", "number": 3, "commit": bad}),
+                &run,
+            );
+            assert_eq!(invalid["ok"], false, "{bad}");
+            assert_eq!(invalid["reason"], "invalid-request", "{bad}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn state_read_failure_is_an_error_for_review_filters_and_reviewing() {
+        let (dir, project) =
+            gitlab_repo("states-strict", "https://gitlab.example.com/acme/api.git");
+        let mrs = r#"[{"iid": 1, "title": "One", "author": {"username": "ada"}, "state": "opened", "web_url": "u1"}]"#;
+        let run = |_root: &Path, _host: &str, req: &GlabRequest| -> Result<String, GlabFailure> {
+            match req.path {
+                "graphql" => Err(classify_glab_failure("HTTP 403 Forbidden", "")),
+                "user" => Ok(r#"{"username": "ada"}"#.to_string()),
+                path if path.starts_with("projects/acme%2Fapi/merge_requests?") => {
+                    Ok(mrs.to_string())
+                }
+                _ => Err(GlabFailure::new("not-found", "no fixture")),
+            }
+        };
+        for request in [
+            json!({"type": "github_pr_list", "state": "open", "filters": {"review": "approved"}}),
+            json!({"type": "github_pr_list", "state": "open", "filters": {"review": "changes-requested"}}),
+            json!({"type": "github_pr_list", "state": "open", "involvement": "reviewing"}),
+        ] {
+            let reply = handle_with(std::slice::from_ref(&project), &request, &run);
+            assert_eq!(reply["ok"], true, "{reply}");
+            assert_eq!(reply["results"].as_array().map(Vec::len), Some(0), "no false empty list");
+            let errors = reply["errors"].as_array().unwrap();
+            assert_eq!(errors.len(), 1, "{reply}");
+            assert_eq!(errors[0]["projectId"], "p1");
+            assert_eq!(errors[0]["provider"], "gitlab");
+            assert_eq!(errors[0]["host"], "gitlab.example.com");
+            assert_eq!(errors[0]["reason"], "denied");
+            assert!(errors[0]["message"].as_str().unwrap_or("").contains("403"));
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn issue_notes_use_x_next_page_headers_on_short_pages() {
+        let (dir, project) =
+            gitlab_repo("notes-headers", "https://gitlab.example.com/acme/api.git");
+        let run = |_root: &Path, _host: &str, req: &GlabRequest| -> Result<String, GlabFailure> {
+            if req.path.ends_with("/issues/5") {
+                return Ok(r#"{"iid": 5, "title": "Broken", "web_url": "https://gitlab.example.com/acme/api/-/issues/5", "state": "opened"}"#.to_string());
+            }
+            if req.path.contains("/issues/5/notes") {
+                assert!(req.include_headers, "--include must be requested for notes pages");
+                if req.path.contains("page=3") {
+                    return Ok("HTTP/2 200\r\nX-Next-Page: \r\n\r\n[{\"id\": 1, \"system\": false, \"body\": \"oldest\", \"author\": {\"username\": \"ada\"}}]".to_string());
+                }
+                return Ok("HTTP/2 200\r\nContent-Type: application/json\r\nX-Next-Page: 3\r\n\r\n[{\"id\": 3, \"system\": false, \"body\": \"newest\", \"author\": {\"username\": \"bob\"}}, {\"id\": 2, \"system\": false, \"body\": \"older\", \"author\": {\"username\": \"bob\"}}]".to_string());
+            }
+            Err(GlabFailure::new("not-found", "no fixture"))
+        };
+        let first = handle_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_issue_detail", "projectId": "p1", "key": "5"}),
+            &run,
+        );
+        assert_eq!(first["ok"], true, "{first}");
+        let comments = first["data"]["comments"].as_array().unwrap();
+        assert_eq!(comments.len(), 2, "a short page is still a page, not the end");
+        assert_eq!(comments[0]["body"], "older");
+        assert_eq!(comments[1]["body"], "newest");
+        assert_eq!(first["data"]["commentsNextCursor"], "3");
+        assert_eq!(first["data"]["commentsTruncated"], true);
+
+        let last = handle_with(
+            &[project],
+            &json!({"type": "github_issue_detail", "projectId": "p1", "key": "5", "cursor": "3"}),
+            &run,
+        );
+        assert_eq!(last["ok"], true, "{last}");
+        assert_eq!(
+            last["data"]["commentsNextCursor"],
+            Value::Null,
+            "empty X-Next-Page ends the thread"
+        );
+        assert_eq!(last["data"]["commentsTruncated"], false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diff_byte_budget_stops_at_a_page_boundary_and_returns_its_cursor() {
+        let (dir, project) = gitlab_repo("diff-budget", "https://gitlab.example.com/acme/api.git");
+        let line = format!("+{}\\n", "x".repeat(70));
+        let big_entry = |name: &str| {
+            format!(
+                r#"{{"old_path": "{name}", "new_path": "{name}", "new_file": false, "deleted_file": false, "renamed_file": false, "diff": "@@ -1,600 +1,600 @@\n{line}"}}"#,
+                line = line.repeat(600)
+            )
+        };
+        let page_entries = |prefix: &str| -> String {
+            (1..=30)
+                .map(|at| big_entry(&format!("{prefix}_{at}.txt")))
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let page1 = page_entries("p1");
+        let page2 = page_entries("p2");
+        let run = move |_root: &Path,
+                        _host: &str,
+                        req: &GlabRequest|
+              -> Result<String, GlabFailure> {
+            if req.path.contains("&page=1") {
+                return Ok(format!("[{page1}]"));
+            }
+            if req.path.contains("&page=2") {
+                return Ok(format!("[{page2}]"));
+            }
+            if req.path.contains("&page=3") {
+                return Ok(r#"[{"old_path": "p3.txt", "new_path": "p3.txt", "new_file": false, "deleted_file": false, "renamed_file": false, "diff": "@@ -1 +1 @@\n-a\n+b\n"}]"#.to_string());
+            }
+            Err(GlabFailure::new("not-found", "no fixture"))
+        };
+        let first = handle_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_pr_diff", "projectId": "p1", "number": 3}),
+            &run,
+        );
+        assert_eq!(first["ok"], true, "{first}");
+        assert!(first["patch"].as_str().unwrap().len() <= MAX_GLAB_PATCH);
+        assert_eq!(first["truncated"], true);
+        assert_eq!(first["nextCursor"], "2", "page 2 was not returned and is the cursor");
+        assert!(!first["patch"].as_str().unwrap().contains("p2_1.txt"));
+
+        let second = handle_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_pr_diff", "projectId": "p1", "number": 3, "cursor": "2"}),
+            &run,
+        );
+        assert_eq!(second["ok"], true, "{second}");
+        assert!(second["patch"].as_str().unwrap().contains("p2_1.txt"));
+        assert_eq!(second["nextCursor"], Value::Null);
+        assert_eq!(second["truncated"], false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn output_cap_is_classified_before_exit_status_and_drains_the_pipe() {
+        let mut source = std::io::Cursor::new(vec![b'a'; 4096]);
+        let (buf, overflow) = read_capped(&mut source, 1000);
+        assert_eq!(buf.len(), 1000);
+        assert!(overflow);
+        assert_eq!(
+            source.position(),
+            4096,
+            "the reader drains the pipe so the child is not killed"
+        );
+
+        let mut small = std::io::Cursor::new(vec![b'b'; 10]);
+        let (buf, overflow) = read_capped(&mut small, 1000);
+        assert_eq!(buf.len(), 10);
+        assert!(!overflow);
+
+        let huge = vec![b'x'; 64];
+        let error = finish_glab_output(false, huge, true, b"HTTP 401 Unauthorized".to_vec(), false)
+            .unwrap_err();
+        assert_eq!(error.reason, "output-too-large", "cap wins over a nonzero exit");
+        let auth = finish_glab_output(
+            false,
+            b"{}".to_vec(),
+            false,
+            b"HTTP 401 Unauthorized".to_vec(),
+            false,
+        )
+        .unwrap_err();
+        assert_eq!(auth.reason, "cli-unauthenticated");
+    }
+
+    #[test]
+    fn hot_cached_auth_never_blocks_on_a_cli_probe() {
+        let started = Instant::now();
+        let _ = cached_authenticated_hosts();
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "cached auth must return immediately even with a cold cache"
+        );
+        let cached = |_: &str| Some("git.acme.dev".to_string());
+        let candidate = parse_remote_candidate("https://git.acme.dev/acme/tool.git").unwrap();
+        let remote = refine_unknown_remote(&candidate, &[cached("").unwrap()]).unwrap();
+        assert_eq!(remote.host, "git.acme.dev");
     }
 }

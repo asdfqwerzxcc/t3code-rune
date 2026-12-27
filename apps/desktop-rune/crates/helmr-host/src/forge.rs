@@ -76,8 +76,12 @@ pub fn resolve(root: &Path) -> Result<Option<Forge>, String> {
     Ok(resolve_remotes(gitlab::git_remotes(root)?, &gitlab::authenticated_hosts))
 }
 
+/// Hot-path identity: local remotes plus cached auth state only. It never runs `glab` itself;
+/// an unlabelled host is refined once the background auth refresh fills the cache.
 pub fn repository_identity_for(root: &Path) -> Option<Value> {
-    match resolve(root).ok().flatten()? {
+    let remotes = gitlab::git_remotes(root).ok()?;
+    let forge = resolve_remotes(remotes, &gitlab::cached_authenticated_hosts)?;
+    match forge {
         Forge::GitHub(_) => github::repository_identity_for(root),
         Forge::GitLab(remote) => Some(gitlab::repository_identity_for(root, &remote)),
     }
@@ -449,5 +453,25 @@ mod tests {
             _ => panic!("labelled remote is the fallback when the origin is not authenticated"),
         }
         assert_eq!(calls.get(), 1);
+    }
+
+    #[test]
+    fn hot_identity_path_takes_cache_only_and_never_forces_a_probe() {
+        let remotes = |url: &str| vec![("origin".to_string(), url.to_string())];
+        let no_cache = || -> Vec<String> { Vec::new() };
+        assert!(
+            resolve_remotes(remotes("https://git.acme.dev/acme/tool.git"), &no_cache).is_none()
+        );
+        let auth = vec!["git.acme.dev".to_string()];
+        match resolve_remotes(remotes("https://git.acme.dev/acme/tool.git"), &|| auth.clone()) {
+            Some(Forge::GitLab(remote)) => assert_eq!(remote.host, "git.acme.dev"),
+            _ => panic!("a cached authenticated host must refine locally"),
+        }
+        // Recognised origins never consult the cache at all.
+        let panic_cache = || -> Vec<String> { panic!("cache must not be consulted") };
+        assert!(matches!(
+            resolve_remotes(remotes("https://github.com/acme/atlas.git"), &panic_cache),
+            Some(Forge::GitHub(_))
+        ));
     }
 }
