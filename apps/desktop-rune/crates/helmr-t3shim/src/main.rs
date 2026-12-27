@@ -9407,4 +9407,32 @@ mod tests {
         }));
         assert_eq!(github["withheldFilesReadable"], false);
     }
+
+    #[test]
+    fn issue_list_error_needs_repository_to_advertise_tracker_and_scope() {
+        let with_repo = build_issue_list(&json!({
+            "results": [],
+            "errors": [{
+                "projectId": "p1", "projectTitle": "GL", "provider": "gitlab",
+                "host": "code.acme.dev", "repository": "acme/tool",
+                "reason": "offline", "message": "offline"
+            }]
+        }));
+        assert_eq!(with_repo["trackers"][0]["tracker"], "gitlab");
+        assert_eq!(with_repo["trackers"][0]["host"], "code.acme.dev");
+        assert_eq!(with_repo["trackers"][0]["projectCount"], 1);
+        assert_eq!(with_repo["scopes"][0]["scope"], "acme/tool");
+        assert_eq!(with_repo["scopes"][0]["tracker"], "gitlab");
+
+        let without_repo = build_issue_list(&json!({
+            "results": [],
+            "errors": [{
+                "projectId": "p1", "projectTitle": "GL", "provider": "gitlab",
+                "host": "code.acme.dev",
+                "reason": "offline", "message": "offline"
+            }]
+        }));
+        assert_eq!(without_repo["trackers"], json!([]));
+        assert_eq!(without_repo["scopes"], Value::Null);
+    }
 }

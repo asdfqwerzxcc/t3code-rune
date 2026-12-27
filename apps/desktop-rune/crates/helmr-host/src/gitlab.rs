@@ -307,34 +307,96 @@ fn notify_auth_refresh() {
     }
 }
 
-fn auth_status_hosts(bin: &str, deadline: Option<Instant>) -> Result<Vec<String>, GlabFailure> {
+const AUTH_TOKEN_ENV_VARS: [&str; 4] =
+    ["GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN", "CI_JOB_TOKEN"];
+
+fn has_environment_token() -> bool {
+    AUTH_TOKEN_ENV_VARS
+        .iter()
+        .any(|name| std::env::var(name).is_ok_and(|value| !value.trim().is_empty()))
+}
+
+/// Probe attempts in the reference discovery order: the current-host plain status first, then
+/// `--all` for glab 1.79+ which only lists every host with that flag, then the default host by
+/// name with its environment token kept (host-agnostic probes withhold the token).
+fn auth_probe_attempts(has_env_token: bool, default_host: &str) -> Vec<(Vec<String>, bool)> {
+    let mut attempts = vec![
+        (vec!["auth".to_string(), "status".to_string()], true),
+        (vec!["auth".to_string(), "status".to_string(), "--all".to_string()], true),
+    ];
+    if has_env_token && !default_host.trim().is_empty() {
+        attempts.push((
+            vec![
+                "auth".to_string(),
+                "status".to_string(),
+                "--hostname".to_string(),
+                default_host.trim().to_string(),
+            ],
+            false,
+        ));
+    }
+    attempts
+}
+
+fn run_auth_probe(
+    bin: &str,
+    attempts: &[(Vec<String>, bool)],
+    deadline: Option<Instant>,
+) -> Result<Vec<String>, GlabFailure> {
     let cleared: Vec<(String, String)> =
-        ["GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN", "CI_JOB_TOKEN"]
-            .into_iter()
-            .map(|name| (name.to_string(), String::new()))
-            .collect();
-    for args in [vec!["auth", "status", "--all"], vec!["auth", "status"]] {
+        AUTH_TOKEN_ENV_VARS.iter().map(|name| (name.to_string(), String::new())).collect();
+    run_auth_probe_with(attempts, deadline, |args, withhold, timeout| {
+        let envs: &[(String, String)] = if withhold { &cleared } else { &[] };
+        run_glab_command(bin, Path::new("."), args, envs, None, true, timeout)
+    })
+}
+
+fn run_auth_probe_with(
+    attempts: &[(Vec<String>, bool)],
+    deadline: Option<Instant>,
+    mut run: impl FnMut(&[String], bool, Duration) -> Result<(bool, String, String), GlabFailure>,
+) -> Result<Vec<String>, GlabFailure> {
+    let mut last_error: Option<GlabFailure> = None;
+    let mut saw_not_logged_in = false;
+    for (args, withhold) in attempts {
         let timeout = match deadline {
             Some(deadline) => {
                 let now = Instant::now();
                 if now >= deadline {
-                    return Err(GlabFailure::new(
+                    last_error = Some(GlabFailure::new(
                         "timeout",
                         "The GitLab auth probe exceeded its time budget.",
                     ));
+                    break;
                 }
                 (deadline - now).min(AUTH_STATUS_TIMEOUT)
             }
             None => AUTH_STATUS_TIMEOUT,
         };
-        let args: Vec<String> = args.into_iter().map(str::to_string).collect();
-        let (success, stdout, stderr) =
-            run_glab_command(bin, Path::new("."), &args, &cleared, None, true, timeout)?;
-        if let Some(hosts) = auth_hosts_from_output(success, &stdout, &stderr)? {
-            return Ok(hosts);
+        match run(args, *withhold, timeout) {
+            Ok((success, stdout, stderr)) => {
+                match auth_hosts_from_output(success, &stdout, &stderr) {
+                    Ok(Some(hosts)) => return Ok(hosts),
+                    Ok(None) => saw_not_logged_in = true,
+                    Err(error) => last_error = Some(error),
+                }
+            }
+            Err(error) => last_error = Some(error),
         }
     }
-    Ok(Vec::new())
+    if saw_not_logged_in {
+        Ok(Vec::new())
+    } else {
+        Err(last_error.unwrap_or_else(|| {
+            GlabFailure::new("operation-failed", "The GitLab CLI auth probe did not answer.")
+        }))
+    }
+}
+
+fn auth_status_hosts(bin: &str, deadline: Option<Instant>) -> Result<Vec<String>, GlabFailure> {
+    let default_host = default_glab_host(&|key| std::env::var(key).ok());
+    let attempts = auth_probe_attempts(has_environment_token(), &default_host);
+    run_auth_probe(bin, &attempts, deadline)
 }
 
 /// Interprets one `glab auth status` result. A failed process with no logged-in host block is a
@@ -1549,6 +1611,8 @@ const LIST_STATES_GRAPHQL_QUERY: &str = r#"query($fullPath: ID!, $iids: [String!
 
 struct ListState {
     review_decision: Option<&'static str>,
+    /// Whether the decision was actually knowable (as opposed to a missing query field).
+    review_known: bool,
     reviewed_logins: Vec<String>,
     /// Reviewers whose review is requested and not yet answered.
     pending_reviewers: Vec<String>,
@@ -1584,8 +1648,8 @@ fn list_state_from_node(node: &Value, enterprise: Option<bool>) -> ListState {
             }
         }
     }
-    let review_decision = if changes_requested {
-        Some("CHANGES_REQUESTED")
+    let (review_decision, review_known) = if changes_requested {
+        (Some("CHANGES_REQUESTED"), true)
     } else {
         let approved = node.get("approved").and_then(Value::as_bool);
         let approvals = node
@@ -1595,16 +1659,16 @@ fn list_state_from_node(node: &Value, enterprise: Option<bool>) -> ListState {
             .map_or(0, Vec::len);
         if approved.is_none() || (approved == Some(false) && approvals == 0 && enterprise.is_none())
         {
-            None
-        } else if approved == Some(false) && (enterprise.is_some() || approvals > 0) {
-            Some("REVIEW_REQUIRED")
+            (None, false)
+        } else if approved == Some(false) && (enterprise == Some(true) || approvals > 0) {
+            (Some("REVIEW_REQUIRED"), true)
         } else if approvals > 0 {
-            Some("APPROVED")
+            (Some("APPROVED"), true)
         } else {
-            None
+            (None, true)
         }
     };
-    ListState { review_decision, reviewed_logins, pending_reviewers }
+    ListState { review_decision, review_known, reviewed_logins, pending_reviewers }
 }
 
 /// One read-only GraphQL request per up-to-100 merge requests, mirroring T3's list-state query.
@@ -2398,9 +2462,9 @@ fn handle_pr_view(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Valu
         Ok(Ok(mut states)) => states.remove(&number),
         _ => None,
     };
-    let review_decision = match list_state.as_ref().and_then(|state| state.review_decision) {
-        Some("CHANGES_REQUESTED") => Some("CHANGES_REQUESTED"),
-        other => approval_decision.or(other),
+    let review_decision = match list_state.as_ref() {
+        Some(state) if state.review_known => state.review_decision,
+        other => approval_decision.or(other.and_then(|state| state.review_decision)),
     };
     let (commits, commits_truncated) = match commits_res {
         Ok(Ok(answer)) => answer,
@@ -5415,27 +5479,23 @@ mod tests {
     }
 
     #[test]
-    fn ce_unapproved_with_zero_approvers_is_review_required() {
+    fn ce_unapproved_with_zero_approvers_stays_null_while_enterprise_needs_review() {
         let node = json!({
             "iid": "1",
             "approved": false,
             "approvedBy": {"nodes": []},
             "reviewers": {"nodes": []}
         });
-        assert_eq!(
-            list_state_from_node(&node, Some(false)).review_decision,
-            Some("REVIEW_REQUIRED"),
-            "explicit CE enterprise=false is authoritative"
-        );
+        let ce = list_state_from_node(&node, Some(false));
+        assert_eq!(ce.review_decision, None, "Community Edition requires no review");
+        assert!(ce.review_known);
         assert_eq!(
             list_state_from_node(&node, Some(true)).review_decision,
             Some("REVIEW_REQUIRED")
         );
-        assert_eq!(
-            list_state_from_node(&node, None).review_decision,
-            None,
-            "missing enterprise with zero approvers stays unknown"
-        );
+        let unknown = list_state_from_node(&node, None);
+        assert_eq!(unknown.review_decision, None);
+        assert!(!unknown.review_known, "missing enterprise with zero approvers stays unknown");
     }
 
     #[test]
@@ -5505,7 +5565,7 @@ mod tests {
                 return Ok("[]".to_string());
             }
             if path == "graphql" {
-                return Ok(r#"{"data": {"metadata": {"enterprise": false}, "project": {"mergeRequests": {"nodes": [{"iid": "3", "approved": false, "approvedBy": {"nodes": []}, "reviewers": {"nodes": []}}]}}}}"#.to_string());
+                return Ok(r#"{"data": {"metadata": {"enterprise": true}, "project": {"mergeRequests": {"nodes": [{"iid": "3", "approved": false, "approvedBy": {"nodes": []}, "reviewers": {"nodes": []}}]}}}}"#.to_string());
             }
             Err(GlabFailure::new("not-found", "no fixture"))
         };
@@ -5753,6 +5813,127 @@ mod tests {
         let path = issue_calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner)[0].clone();
         assert!(!path.contains("search="), "issue IID query must not use search: {path}");
         assert_eq!(reply["results"][0]["items"][0]["number"], 12);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auth_probe_uses_plain_status_first_and_continues_past_an_all_failure() {
+        let attempts = auth_probe_attempts(false, "");
+        assert_eq!(attempts.len(), 2);
+        assert_eq!(attempts[0].0, vec!["auth", "status"]);
+        assert_eq!(attempts[1].0, vec!["auth", "status", "--all"]);
+        let calls = std::sync::Mutex::new(Vec::<String>::new());
+        let hosts = run_auth_probe_with(&attempts, None, |args, withhold, _| {
+            assert!(withhold, "host-agnostic probes withhold the environment token");
+            let joined = args.join(" ");
+            calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner).push(joined.clone());
+            if joined.contains("--all") {
+                return Err(GlabFailure::new("operation-failed", "unknown flag: --all"));
+            }
+            Ok((
+                true,
+                "git.acme.dev\n  ✓ Logged in to git.acme.dev as ada (token)".to_string(),
+                String::new(),
+            ))
+        })
+        .unwrap();
+        assert_eq!(hosts, vec!["git.acme.dev".to_string()]);
+        assert_eq!(
+            calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_slice(),
+            ["auth status"],
+            "a host listed by the plain probe needs no --all retry"
+        );
+
+        // Old glab can reject --all outright; the next attempt must still run and list the host.
+        let legacy_order = vec![
+            (vec!["auth".to_string(), "status".to_string(), "--all".to_string()], true),
+            (vec!["auth".to_string(), "status".to_string()], true),
+        ];
+        let hosts = run_auth_probe_with(&legacy_order, None, |args, _, _| {
+            if args.iter().any(|arg| arg == "--all") {
+                Err(GlabFailure::new("operation-failed", "unknown flag: --all"))
+            } else {
+                Ok((
+                    true,
+                    "git.acme.dev\n  ✓ Logged in to git.acme.dev as ada (token)".to_string(),
+                    String::new(),
+                ))
+            }
+        })
+        .unwrap();
+        assert_eq!(hosts, vec!["git.acme.dev".to_string()]);
+    }
+
+    #[test]
+    fn env_token_only_self_managed_host_is_retried_by_name_with_token_kept() {
+        assert_eq!(auth_probe_attempts(false, "code.acme.dev").len(), 2);
+        let attempts = auth_probe_attempts(true, "code.acme.dev");
+        assert_eq!(attempts.len(), 3);
+        assert_eq!(attempts[0].0, vec!["auth", "status"]);
+        assert_eq!(attempts[1].0, vec!["auth", "status", "--all"]);
+        assert_eq!(attempts[2].0, vec!["auth", "status", "--hostname", "code.acme.dev"]);
+        assert!(attempts[0].1 && attempts[1].1);
+        assert!(!attempts[2].1, "the default host keeps its environment token");
+
+        let calls = std::sync::Mutex::new(Vec::<(String, bool)>::new());
+        let hosts = run_auth_probe_with(&attempts, None, |args, withhold, _| {
+            let joined = args.join(" ");
+            calls
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .push((joined.clone(), withhold));
+            if joined.contains("--hostname") && !withhold {
+                Ok((
+                    true,
+                    "code.acme.dev\n  ✓ Logged in to code.acme.dev as ada (token)".to_string(),
+                    String::new(),
+                ))
+            } else {
+                Ok((true, "You are not logged into any GitLab hosts.".to_string(), String::new()))
+            }
+        })
+        .unwrap();
+        assert_eq!(hosts, vec!["code.acme.dev".to_string()]);
+        let calls = calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[2].0, "auth status --hostname code.acme.dev");
+        assert!(!calls[2].1);
+    }
+
+    #[test]
+    fn ce_detail_verdict_is_null_when_enterprise_false_and_no_approvers() {
+        let (dir, project) = gitlab_repo("ce-detail", "https://gitlab.example.com/acme/api.git");
+        let mr = r#"{"iid": 3, "web_url": "https://gitlab.example.com/acme/api/-/merge_requests/3", "sha": "abc", "reviewers": [{"username": "carol"}]}"#;
+        let run = |_root: &Path, _host: &str, req: &GlabRequest| -> Result<String, GlabFailure> {
+            let path = req.path;
+            if path.ends_with("/merge_requests/3") {
+                return Ok(mr.to_string());
+            }
+            if path.contains("/discussions") || path.contains("/commits") {
+                return Ok("[]".to_string());
+            }
+            if path.contains("/approvals") {
+                return Ok(r#"{"approved": false, "approved_by": [], "approvals_required": 2}"#
+                    .to_string());
+            }
+            if path == "graphql" {
+                return Ok(r#"{"data": {"metadata": {"enterprise": false}, "project": {"mergeRequests": {"nodes": [{"iid": "3", "approved": false, "approvedBy": {"nodes": []}, "reviewers": {"nodes": []}}]}}}}"#.to_string());
+            }
+            Err(GlabFailure::new("not-found", "no fixture"))
+        };
+        let reply = handle_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_pr_view", "projectId": "p1", "number": 3}),
+            &run,
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(
+            reply["data"]["reviewDecision"],
+            Value::Null,
+            "CE detail must match CE list state/null for zero approvers"
+        );
+        let reviewers = reply["data"]["reviewers"].as_array().unwrap();
+        assert_eq!(reviewers[0]["login"], "carol");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

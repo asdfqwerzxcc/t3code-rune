@@ -24,7 +24,12 @@ are read-only), per the brief's dropped write-mutation scope.
   `forge::tests::unlabelled_probe_failure_surfaces_classified_error_not_github`). A
   non-zero `glab auth status` with no logged-in host block is classified and keeps
   cached hosts unless glab genuinely reports not-logged-in
-  (`auth_status_exit_status_distinguishes_no_login_from_failure`). One forge deadline
+  (`auth_status_exit_status_distinguishes_no_login_from_failure`). The auth probe runs
+  plain `auth status` first, retries `--all` on glab 1.79+, keeps per-attempt errors
+  and continues past a rejected/timed-out attempt, and retries the default host by name
+  with its environment token kept when the host-agnostic probes miss
+  (`auth_probe_uses_plain_status_first_and_continues_past_an_all_failure`,
+  `env_token_only_self_managed_host_is_retried_by_name_with_token_kept`). One forge deadline
   starts before provider resolution so auth-probe time is subtracted from the GitLab
   operation budget
   (`gitlab::tests::auth_probe_time_is_subtracted_from_the_forge_deadline`). An
@@ -42,7 +47,11 @@ are read-only), per the brief's dropped write-mutation scope.
   (`approved: false` with approvers) reports `REVIEW_REQUIRED`, not `APPROVED`
   (`gitlab::tests::partial_approval_reports_review_required`); a self-hosted GitLab URL
   with an explicit port resolves to the same project identity in the Code/diff tab
-  (`reference::tests::resolves_a_self_hosted_gitlab_url_with_an_explicit_port`).
+  (`reference::tests::resolves_a_self_hosted_gitlab_url_with_an_explicit_port`);
+  a port-bearing URL still falls back to a portless identity for older/non-GitLab
+  hosts (`reference::tests::port_bearing_url_falls_back_to_a_portless_identity`).
+  Unresolved GitLab issue-list errors carry the candidate `repository` so the shim
+  keeps the tracker/scope (`tests::issue_list_error_needs_repository_to_advertise_tracker_and_scope`).
   Explicit link `scope`/`repository` targets sibling projects on the same host while
   keeping the selected project checkout/auth, and request hosts are validated
   (`explicit_scope_and_repository_target_sibling_projects_on_the_same_host`).
@@ -56,8 +65,10 @@ are read-only), per the brief's dropped write-mutation scope.
   MR detail gets line stats from an optional GraphQL `diffStatsSummary` read, never the
   raw `/changes?access_raw_diffs=true` payload; stats failure leaves zero counts and
   detail still succeeds (`mr_detail_does_not_fetch_changes_and_tolerates_stats_failure`).
-  CE `enterprise:false` with `approved:false` and zero approvers is REVIEW_REQUIRED
-  (`ce_unapproved_with_zero_approvers_is_review_required`). Manual/skipped GitLab
+  CE `enterprise:false` with `approved:false` and zero approvers is null, while
+  Enterprise or existing approvers keep REVIEW_REQUIRED; detail matches the list's
+  known verdict (`ce_unapproved_with_zero_approvers_stays_null_while_enterprise_needs_review`,
+  `ce_detail_verdict_is_null_when_enterprise_false_and_no_approvers`). Manual/skipped GitLab
   pipelines stay neutral/skipped and do not surface as passing
   (`manual_pipeline_is_neutral_while_github_action_required_stays_failing` and shim
   `gitlab_pagination_cursors_and_manual_pipeline_wire_through`); the composer carries
@@ -98,8 +109,9 @@ Run from `apps/desktop-rune` with `cargo +1.99.1-x86_64-pc-windows-gnu`:
 - `cargo fmt --all -- --check`
 - `cargo clippy --locked -p helmr-host -p helmr-t3shim -p t3-composer-menus --all-targets --no-deps`
 
-Test counts after the ninth gate-review fixes: helmr-host 143 passed, helmr-t3shim
-43 passed, t3-pr-code 14 passed, t3-composer-menus 23 passed.
+Test counts after the tenth gate-review fixes: helmr-host 146 passed, helmr-t3shim
+44 passed, t3-pr-code 15 passed; t3-composer-menus 23 passed in the prior run and was
+unchanged this round.
 
 ## Unverified / not tested
 

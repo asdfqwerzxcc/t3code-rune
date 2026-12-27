@@ -79,13 +79,18 @@ fn parse(url: &str) -> Option<Address> {
 pub fn resolve(app: &App, environment: &EnvironmentId, url: &str) -> Option<Reference> {
     let Address { host, repository, number } = parse(url)?;
     let store = app.try_get::<Store>()?;
+    let bare = host.split(':').next().unwrap_or_default().to_lowercase();
     let full_wanted = format!("{host}/{repository}").to_lowercase();
+    let bare_wanted = format!("{bare}/{repository}").to_lowercase();
     let web_wanted = format!("https://{host}/{repository}");
     let authority_wanted = host.to_lowercase();
     let projects = || store.projects().filter(|(id, _)| *id == environment).map(|(_, p)| p);
     let host_of = |key: &str| key.split('/').next().unwrap_or_default().to_lowercase();
     let owns = |identity: &t3_store::RepositoryIdentity| {
-        identity.canonical_key.to_lowercase() == full_wanted
+        let key = identity.canonical_key.to_lowercase();
+        let authority = host_of(&key);
+        key == full_wanted
+            || (!authority.contains(':') && key == bare_wanted)
             || identity
                 .web_url
                 .as_deref()
@@ -95,10 +100,10 @@ pub fn resolve(app: &App, environment: &EnvironmentId, url: &str) -> Option<Refe
         .find(|project| project.repository_identity.as_ref().is_some_and(owns))
         .or_else(|| {
             projects().find(|project| {
-                project
-                    .repository_identity
-                    .as_ref()
-                    .is_some_and(|identity| host_of(&identity.canonical_key) == authority_wanted)
+                project.repository_identity.as_ref().is_some_and(|identity| {
+                    let authority = host_of(&identity.canonical_key);
+                    authority == authority_wanted || (!authority.contains(':') && authority == bare)
+                })
             })
         })?;
     Some(Reference { project: project.id.to_string(), host, repository, number })
@@ -168,5 +173,35 @@ mod tests {
                 .is_none(),
             "another authority does not match the port identity"
         );
+    }
+
+    #[test]
+    fn port_bearing_url_falls_back_to_a_portless_identity() {
+        let mut app = App::default();
+        t3_store::register(&mut app);
+        t3_store::fixtures::fill(&mut app);
+        t3_store::fixtures::replace_projects(
+            &mut app,
+            vec![json!({
+                "id": "git-local",
+                "title": "Local",
+                "workspaceRoot": "/work/local",
+                "repositoryIdentity": {
+                    "canonicalKey": "git.local/acme/app",
+                    "webUrl": "https://git.local/acme/app",
+                    "displayName": "acme/app",
+                    "provider": "github",
+                    "owner": "acme",
+                    "name": "app"
+                }
+            })],
+        );
+        let env: EnvironmentId = "fixtures".into();
+        let reference = resolve(&app, &env, "http://git.local:3000/acme/app/pulls/3")
+            .expect("a port-bearing URL still resolves a portless identity");
+        assert_eq!(reference.project, "git-local");
+        assert_eq!(reference.host, "git.local:3000");
+        assert_eq!(reference.repository, "acme/app");
+        assert_eq!(reference.number, 3);
     }
 }

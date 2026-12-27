@@ -254,6 +254,7 @@ fn unresolved_response(
 fn unresolved_list_error(
     project: &Project,
     host: &str,
+    repository: &str,
     failure: Option<&gitlab::GlabFailure>,
 ) -> Value {
     let (reason, message) = unresolved_reason(host, failure);
@@ -262,6 +263,7 @@ fn unresolved_list_error(
         "projectTitle": project.title,
         "provider": "gitlab",
         "host": host,
+        "repository": repository,
         "reason": reason,
         "message": message,
     })
@@ -293,8 +295,13 @@ fn handle_list(projects: &[Project], request: &Value, deadline: Instant) -> Valu
             Ok(Resolution::Forge(Forge::GitHub(_))) | Ok(Resolution::None) | Err(_) => {
                 github_ids.push(json!(project.id));
             }
-            Ok(Resolution::Unresolved { host, failure, .. }) => {
-                unresolved_errors.push(unresolved_list_error(project, &host, failure.as_ref()));
+            Ok(Resolution::Unresolved { host, project: repository, failure }) => {
+                unresolved_errors.push(unresolved_list_error(
+                    project,
+                    &host,
+                    &repository,
+                    failure.as_ref(),
+                ));
             }
         }
     }
@@ -724,6 +731,7 @@ mod tests {
         assert_eq!(list["errors"][0]["reason"], "timeout");
         assert_eq!(list["errors"][0]["provider"], "gitlab");
         assert_eq!(list["errors"][0]["host"], "code.acme.dev");
+        assert_eq!(list["errors"][0]["repository"], "acme/tool");
         assert!(list["results"].as_array().is_some_and(Vec::is_empty));
         gitlab::reset_auth_cache_for_test();
         let _ = std::fs::remove_dir_all(&dir);
