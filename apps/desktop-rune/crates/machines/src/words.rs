@@ -249,6 +249,38 @@ pub(crate) fn plain_reason(error: &str) -> Option<&'static str> {
     }
 }
 
+/// The retry delay an unreachable machine's error names: `next try in 226 s` reads `3m`.
+pub(crate) fn retry_wait(error: &str) -> Option<u64> {
+    let lower = error.to_lowercase();
+    let rest = lower.split("next try in ").nth(1)?.trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let seconds: u64 = digits.parse().ok()?;
+    let unit = rest[digits.len()..].trim_start();
+    if unit.starts_with('s') {
+        Some(seconds)
+    } else if unit.starts_with('m') {
+        Some(seconds * 60)
+    } else if unit.starts_with('h') {
+        Some(seconds * 3600)
+    } else {
+        None
+    }
+}
+
+/// A retry delay as a short word: `45s`, `3m`, `2h`.
+pub(crate) fn retry_words(seconds: u64) -> String {
+    if seconds >= 3600 {
+        format!("{}h", seconds / 3600)
+    } else if seconds >= 60 {
+        format!("{}m", seconds / 60)
+    } else {
+        format!("{}s", seconds)
+    }
+}
+
 /// Why a machine shows no live numbers, in a few words.
 pub fn silence(app: &App, silence: &Silence) -> String {
     let reason = || {
@@ -258,7 +290,11 @@ pub fn silence(app: &App, silence: &Silence) -> String {
             }
             Reason::Error(error) => match plain_reason(error) {
                 Some(plain) => t(app, plain, &[]),
-                None => error.clone(),
+                None => retry_wait(error)
+                    .map(|seconds| {
+                        t!(app, "Offline · retry in {wait}", wait = retry_words(seconds))
+                    })
+                    .unwrap_or_else(|| error.clone()),
             },
         })
     };
@@ -272,10 +308,12 @@ pub fn silence(app: &App, silence: &Silence) -> String {
     }
 }
 
-/// The error as it was worded, where [`silence`] says it more plainly.
-pub fn silence_detail(silence: &Silence) -> Option<&str> {
+/// The raw error behind a short silence title, kept for the machine's details.
+pub fn silence_detail(silence: &Silence) -> Option<String> {
     match silence.reason.as_ref()? {
-        Reason::Error(error) => plain_reason(error).map(|_| error.as_str()),
+        Reason::Error(error) => {
+            (plain_reason(error).is_some() || retry_wait(error).is_some()).then(|| error.clone())
+        }
         Reason::LostServer(_) => None,
     }
 }

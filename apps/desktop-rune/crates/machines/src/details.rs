@@ -12,7 +12,7 @@ use crate::fixes::{self, Fix};
 use crate::health::{Level, Severity};
 use crate::live::{Machine, Machines};
 use crate::look::{level_color, level_icon, list_item, severity_color};
-use crate::model::{CacheKind, Card, ProcessGroup, Scope, Slow};
+use crate::model::{CacheKind, Card, CardKind, ProcessGroup, Scope, Slow};
 use crate::state::{Entry, EntryKind};
 use crate::{facts, load, words};
 
@@ -260,6 +260,33 @@ impl View<'_> {
             .children(self.worktrees(slow))
             .children(self.caches(slow))
             .children(facts::list(app, entry))
+            .children(self.connection_actions())
+    }
+
+    /// Paired LAN devices unpair from here, with a confirm; the card header no longer carries
+    /// an always-visible Unpair button.
+    fn connection_actions(&self) -> Option<El> {
+        let app = self.app;
+        let entry = &self.machine.entry;
+        let card = entry.card.as_ref().filter(|card| card.kind == CardKind::Lan)?;
+        let id = card.id.clone();
+        let environment = entry.environment.clone();
+        let label = entry.label.clone();
+        let button = Button::new(t!(app, "Unpair"))
+            .key("machine-details-unpair")
+            .size(ButtonSize::Compact)
+            .kind(ButtonKind::Outline)
+            .on_press(move |app, tx| {
+                crate::card::ask_unpair(app, tx, environment.clone(), label.clone(), id.clone())
+            })
+            .build(app)
+            .label(t!(app, "Unpair {name}", name = &entry.label));
+        Some(section(
+            app,
+            t!(app, "Connection"),
+            None,
+            row().w_full().gap(8.0).items_center().child(button),
+        ))
     }
 
     fn links(&self) -> El {
@@ -362,7 +389,8 @@ impl View<'_> {
                 None => (words::level(app, health.level), None),
                 Some(silence) => (words::silence(app, silence), words::silence_detail(silence)),
             };
-            return list.child(line("calm".into(), 0, health.level, title, detail)(Vec::new()));
+            return list
+                .child(line("calm".into(), 0, health.level, title, detail.as_deref())(Vec::new()));
         }
         list.children(health.problems.iter().enumerate().map(|(index, problem)| {
             let fixes = fixes::for_problem(app, problem, &self.machine.entry);

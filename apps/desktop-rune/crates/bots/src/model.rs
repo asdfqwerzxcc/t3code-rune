@@ -51,6 +51,32 @@ records! {
         notice: Option<BotNotice>,
         /// The approval or question its own chat waits on.
         asking: Option<BotNotice>,
+        /// What the HelmR Dori adapter reports about local Dori state; absent on other bots.
+        dori_status: Option<DoriStatus>,
+    }
+    /// Compact human Dori state for the HelmR bot surfaces (no transport refs, pids or units).
+    DoriStatus {
+        available: bool,
+        /// `active`, `configured` or `not_set`.
+        lead: Id,
+        duty: Id,
+        /// `up`, `stale` or `down`.
+        supervisor: Id,
+        lanes_open: u64,
+        lanes_total: u64,
+        backlog_open: u64,
+        backlog_decide: u64,
+        approvals_pending: u64,
+        inbound_files: u64,
+        /// The HelmR bridge send state: `idle`, `waiting` or `failed`.
+        bridge: Id,
+        bridge_error: Option<String>,
+        backlog_items: Vec<DoriBacklogItem>,
+    }
+    DoriBacklogItem {
+        id: Id,
+        title: String,
+        decision: String,
     }
     /// One inbound message in the bot's persistent HelmR Inbound store.
     InboundItem {

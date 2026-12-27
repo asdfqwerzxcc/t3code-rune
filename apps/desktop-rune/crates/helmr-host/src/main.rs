@@ -27,6 +27,7 @@ mod inbound;
 mod projects;
 mod remote_status;
 mod terminal;
+mod usage_report;
 mod workspace;
 mod worktree;
 
@@ -455,6 +456,21 @@ fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
 }
 
+/// What a repeated Dori chat send answers with: the existing inbound row's honest state, without
+/// adding another chat bubble or another push. Raw inbound ids stay out of the chat copy.
+fn dori_duplicate_status(record: &Value) -> (String, String) {
+    if record.get("status").and_then(Value::as_str) == Some("answered") {
+        let reply = record.get("reply").and_then(Value::as_str).unwrap_or("");
+        return ("answered".into(), format!("Dori replied: {reply}"));
+    }
+    if record.get("doriPushStatus").and_then(Value::as_str) == Some("failed") {
+        let why = record.get("doriPushError").and_then(Value::as_str).unwrap_or("Dori push failed");
+        return ("failed".into(), format!("Could not send to Dori: {why}"));
+    }
+    let push = record.get("doriPushStatus").and_then(Value::as_str).unwrap_or("pending");
+    (push.to_string(), "Waiting for Dori…".into())
+}
+
 fn truncate_chars(text: &str, max: usize) -> String {
     let mut out = String::new();
     for (i, ch) in text.chars().enumerate() {
@@ -569,12 +585,13 @@ impl Core {
 
     fn dori_last_reply(&self) -> (String, u64) {
         if let Some(thread) = self.dori_thread()
-            && let Some(message) =
-                thread.messages.iter().rev().find(|message| message.role == "assistant")
+            && let Some(message) = thread.messages.iter().rev().find(|message| {
+                message.role == "assistant" && !message.text.starts_with("Dori status")
+            })
         {
             return (message.text.clone(), thread.updated_at);
         }
-        ("Dori status is loading.".into(), now_ms())
+        (String::new(), self.dori_thread().map_or_else(now_ms, |thread| thread.updated_at))
     }
 
     /// Ensures the Dori bot's own chat thread exists and keeps its first status message on the
@@ -587,7 +604,7 @@ impl Core {
             let thread = &mut self.threads[index];
             let mut changed = false;
             if let Some(message) = thread.messages.iter_mut().find(|message| {
-                message.role == "assistant" && message.text.starts_with("Dori status ·")
+                message.role == "assistant" && message.text.starts_with("Dori status")
             }) {
                 if message.text != summary {
                     message.text = summary;
@@ -755,7 +772,9 @@ impl Core {
     }
 
     /// Sends the Dori chat message as a real HelmR inbound source to Dori (state/inbound JSON
-    /// plus the real dori CLI lead push) and waits for a reply through the HelmR reply outbox.
+    /// plus the real dori CLI lead push). The honest delivery state lives on the inbound row, so
+    /// the chat shows only the user's message and Dori's replies. Duplicate sends are idempotent:
+    /// they add no user message, no second push and no extra chat bubbles.
     fn dori_chat_send(&mut self, text: &str, message_id: Option<&str>) -> Result<Value, String> {
         let raw = text.trim();
         if raw.is_empty() {
@@ -767,6 +786,20 @@ impl Core {
         let text = inbound::sanitize_text(raw, inbound::MAX_TEXT_CHARS);
         let (record, duplicate) = self.inbound.add_helmr_chat(&text, message_id)?;
         let inbound_id = record.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+        let target = self.inbound.effective_target();
+        if duplicate {
+            let (status, status_msg) = dori_duplicate_status(&record);
+            return Ok(json!({
+                "type": "dori_chat_send",
+                "ok": true,
+                "duplicate": true,
+                "inboundId": inbound_id,
+                "originMessageId": record.get("originMessageId").cloned().unwrap_or(Value::Null),
+                "reply": status_msg,
+                "status": status,
+                "target": target,
+            }));
+        }
         self.ensure_dori_bot_thread();
         let index = self.thread_index(inbound::DORI_BOT_THREAD).ok_or("Dori thread is missing")?;
         let now = now_ms();
@@ -788,94 +821,55 @@ impl Core {
         self.broadcast_event(inbound::DORI_BOT_THREAD, user_event);
         self.broadcast_event(inbound::DORI_BOT_THREAD, json!({ "type": "run_started" }));
         self.broadcast_threads();
-        let target = self.inbound.effective_target();
-        let target_label = target.as_deref().unwrap_or("lead");
         let status: String;
         let mut error: Option<String> = None;
-        let status_msg;
-        if duplicate {
-            let push = record
-                .get("doriPushStatus")
-                .and_then(Value::as_str)
-                .unwrap_or("pending")
-                .to_string();
-            status = push.clone();
-            if record.get("status").and_then(Value::as_str) == Some("answered")
-                && let Some(reply) = record.get("reply").and_then(Value::as_str)
-            {
-                status_msg = format!("Dori already replied: {reply}");
-            } else if push == "failed" {
-                let why = record
-                    .get("doriPushError")
-                    .and_then(Value::as_str)
-                    .unwrap_or("Dori push failed");
-                status_msg = format!("Inbound {inbound_id} was not sent to Dori earlier: {why}");
-            } else {
-                status_msg =
-                    format!("Already sent as inbound {inbound_id}; waiting for Dori reply.");
-            }
-        } else {
-            let helper = self.inbound.ensure_reply_helper();
-            let written = match helper {
-                Ok(helper) => match self.inbound.write_dori_inbound(&record) {
-                    Ok(path) => self
-                        .inbound
-                        .dori_push_payload(&record, &path, &helper)
-                        .map(|payload| self.inbound.push_helmr_inbound(&payload)),
-                    Err(error) => Err(error),
-                },
+        let helper = self.inbound.ensure_reply_helper();
+        let written = match helper {
+            Ok(helper) => match self.inbound.write_dori_inbound(&record) {
+                Ok(path) => self
+                    .inbound
+                    .dori_push_payload(&record, &path, &helper)
+                    .map(|payload| self.inbound.push_helmr_inbound(&payload)),
                 Err(error) => Err(error),
-            };
-            match written {
-                Ok(inbound::DoriRoute::Delivered) => {
-                    status = "delivered".into();
-                    status_msg = format!(
-                        "Sent to Dori {target_label} (inbound {inbound_id}). Waiting for reply."
-                    );
-                }
-                Ok(inbound::DoriRoute::Queued) => {
-                    status = "queued".into();
-                    status_msg = format!(
-                        "Queued for Dori {target_label} (inbound {inbound_id}). Waiting for reply."
-                    );
-                }
-                Ok(inbound::DoriRoute::Failed(why)) => {
-                    status = "failed".into();
-                    error = Some(why.clone());
-                    status_msg = format!("Could not send to Dori {target_label}: {why}");
-                }
-                Err(why) => {
-                    status = "failed".into();
-                    error = Some(why.clone());
-                    status_msg = format!("Could not prepare HelmR inbound: {why}");
-                }
+            },
+            Err(error) => Err(error),
+        };
+        let status_msg = match written {
+            Ok(inbound::DoriRoute::Delivered) => {
+                status = "delivered".into();
+                "Sent to Dori".to_string()
             }
-            let _ = self.inbound.set_push_status(&inbound_id, &status, error.as_deref());
-            self.inbound.record_outbound(json!({
-                "kind": "dori-chat",
-                "target": target,
-                "inboundId": inbound_id,
-                "text": text,
-                "status": status,
-                "error": error,
-            }));
-            self.broadcast_inbound();
-        }
+            Ok(inbound::DoriRoute::Queued) => {
+                status = "queued".into();
+                "Waiting for Dori…".to_string()
+            }
+            Ok(inbound::DoriRoute::Failed(why)) => {
+                status = "failed".into();
+                error = Some(why.clone());
+                format!("Could not send to Dori: {why}")
+            }
+            Err(why) => {
+                status = "failed".into();
+                error = Some(why.clone());
+                format!("Could not prepare HelmR inbound: {why}")
+            }
+        };
+        let _ = self.inbound.set_push_status(&inbound_id, &status, error.as_deref());
+        self.inbound.record_outbound(json!({
+            "kind": "dori-chat",
+            "target": target,
+            "inboundId": inbound_id,
+            "text": text,
+            "status": status,
+            "error": error,
+        }));
+        self.broadcast_inbound();
         {
             let thread = &mut self.threads[index];
-            thread.messages.push(Message {
-                role: "assistant".into(),
-                text: status_msg.clone(),
-                input_intent: None,
-            });
             thread.running = false;
             thread.updated_at = now_ms();
         }
         self.persist();
-        self.broadcast_event(
-            inbound::DORI_BOT_THREAD,
-            json!({ "type": "assistant_final", "text": status_msg }),
-        );
         self.broadcast_event(
             inbound::DORI_BOT_THREAD,
             json!({ "type": "run_finished", "reason": "completed" }),
@@ -886,6 +880,7 @@ impl Core {
             "ok": true,
             "duplicate": duplicate,
             "inboundId": inbound_id,
+            "originMessageId": message_id,
             "reply": status_msg,
             "status": status,
             "target": target,
@@ -3642,6 +3637,10 @@ fn dispatch(shared: &Arc<Shared>, request: &Value) -> Option<Value> {
             }
             value
         }
+        "usage_summary" => {
+            let sessions = shared.lock().opts.state_dir.join("sessions");
+            usage_report::summary(&sessions, request)
+        }
         "dori_chat_send" => {
             let text = request.get("text").and_then(Value::as_str).unwrap_or("");
             let message_id = request.get("messageId").and_then(Value::as_str);
@@ -5052,5 +5051,84 @@ mod tests {
         assert_eq!(back.enqueue_order, Some(1000));
         assert!(back.held);
         assert_eq!(entry.public_json()["queueHeld"], true);
+    }
+
+    #[test]
+    fn dori_chat_send_is_idempotent_and_keeps_raw_ids_out_of_the_chat() {
+        let base = std::env::temp_dir().join(format!(
+            "helmr-host-dori-dedupe-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        std::fs::create_dir_all(base.join("state")).unwrap();
+        let mut opts = test_options("dori-dedupe");
+        opts.state_dir = base.join("state");
+        opts.dori_home = base.join("missing-dori-home");
+        opts.dori_bridge_target = None;
+        let mut core = Core::new(opts);
+        let count = |core: &Core, role: &str| {
+            core.dori_thread().map_or(0, |thread| {
+                thread.messages.iter().filter(|message| message.role == role).count()
+            })
+        };
+
+        let first = core.dori_chat_send("Hello Dori", Some("msg-1")).unwrap();
+        assert_eq!(first["ok"], true);
+        assert_eq!(first["duplicate"], false);
+        assert_eq!(first["status"], "failed");
+        let inbound_id = first["inboundId"].as_str().unwrap().to_string();
+        assert_eq!(count(&core, "user"), 1);
+        assert_eq!(count(&core, "assistant"), 1, "only the Dori status seed, no status bubble");
+        assert_eq!(core.inbound.list().len(), 1);
+        let thread = core.dori_thread().unwrap();
+        assert!(thread.messages[0].text.starts_with("Dori status"));
+        assert!(thread.messages.iter().all(|message| !message.text.contains(&inbound_id)));
+
+        // Same message again (and same text under a new id inside the dedupe window): no bubble,
+        // no second inbound row and no second send.
+        let again = core.dori_chat_send("Hello Dori", Some("msg-1")).unwrap();
+        assert_eq!(again["duplicate"], true);
+        assert_eq!(again["inboundId"], first["inboundId"]);
+        let same_text = core.dori_chat_send("Hello Dori", Some("msg-2")).unwrap();
+        assert_eq!(same_text["duplicate"], true);
+        assert_eq!(count(&core, "user"), 1);
+        assert_eq!(count(&core, "assistant"), 1);
+        assert_eq!(core.inbound.list().len(), 1);
+
+        // The reply helper outbox produces exactly one Dori bubble, and replaying the same
+        // message after the reply still adds nothing to the chat or the inbound store.
+        let entry = json!({
+            "replyId": "reply-1",
+            "inboundId": inbound_id,
+            "text": "Got it",
+            "at": 123,
+        });
+        std::fs::write(
+            core.inbound.reply_outbox_path(),
+            format!("{}\n", serde_json::to_string(&entry).unwrap()),
+        )
+        .unwrap();
+        assert_eq!(core.poll_dori_replies(), 1);
+        assert_eq!(count(&core, "assistant"), 2, "status seed plus one Dori reply");
+        let answered = core.dori_chat_send("Hello Dori", Some("msg-1")).unwrap();
+        assert_eq!(answered["duplicate"], true);
+        assert_eq!(answered["status"], "answered");
+        assert_eq!(count(&core, "user"), 1);
+        assert_eq!(count(&core, "assistant"), 2);
+        assert_eq!(core.inbound.list().len(), 1);
+
+        // A different message adds one user bubble and one inbound row, never a status bubble.
+        let next = core.dori_chat_send("Second question", Some("msg-3")).unwrap();
+        assert_eq!(next["duplicate"], false);
+        assert_ne!(next["inboundId"], first["inboundId"]);
+        assert_eq!(count(&core, "user"), 2);
+        assert_eq!(count(&core, "assistant"), 2);
+        assert_eq!(core.inbound.list().len(), 2);
+        let thread = core.dori_thread().unwrap();
+        assert!(
+            thread.messages.iter().all(|message| !message.text.contains("inb-")),
+            "raw inbound ids stay out of the chat"
+        );
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

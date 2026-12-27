@@ -6,7 +6,7 @@ use rune::{El, Tx, col, row, text};
 use serde_json::{Value, json};
 use t3_core::App;
 use t3_prefs::{Arg, t, tr};
-use t3_ui::{Button, ButtonKind, ButtonSize, font, motion};
+use t3_ui::{Button, ButtonKind, ButtonSize, Tone, badge, font, motion};
 
 use crate::data::{self, BotRef, bots, state};
 use crate::model::{Bot, InboundItem};
@@ -87,13 +87,25 @@ pub fn view(app: &App, _at: &BotRef, bot: &Bot) -> Option<El> {
     )
 }
 
+fn channel_label(channel: &str) -> Option<String> {
+    let channel = channel.trim();
+    if channel.is_empty() || matches!(channel, "helmr" | "paired-device" | "direct") {
+        return None;
+    }
+    if channel.to_ascii_lowercase().starts_with("discord") {
+        return Some("Discord".into());
+    }
+    Some(channel.to_string())
+}
+
 fn entry(app: &App, item: &InboundItem, selected: bool) -> El {
     let c = &app.colors;
     let id = item.id.clone();
+    let source = source_label(&item.source);
     let label = format!(
-        "{} {} {} {}",
-        source_label(&item.source),
+        "{} · {} · {} · {}",
         item.sender,
+        source,
         status_word(item),
         preview(&item.text, 120)
     );
@@ -122,7 +134,7 @@ fn entry(app: &App, item: &InboundItem, selected: bool) -> El {
             col()
                 .grow(1.0)
                 .min_w(0.0)
-                .gap(1.0)
+                .gap(2.0)
                 .child(
                     row()
                         .w_full()
@@ -139,11 +151,7 @@ fn entry(app: &App, item: &InboundItem, selected: bool) -> El {
                                 .truncate()
                                 .shrink(),
                         )
-                        .child(
-                            text(source_label(&item.source))
-                                .font(font::TINY_MEDIUM)
-                                .color(c.text_muted),
-                        )
+                        .child(badge(app, source, Tone::Neutral))
                         .child(row().grow(1.0))
                         .child(
                             text(stamp(app, item.received_at))
@@ -168,19 +176,13 @@ fn entry(app: &App, item: &InboundItem, selected: bool) -> El {
 
 fn detail_view(app: &App, item: &InboundItem) -> El {
     let c = &app.colors;
-    let meta = format!(
-        "{} · {} · {} · {}",
-        source_label(&item.source),
-        item.channel,
-        item.sender,
-        stamp(app, item.received_at)
-    );
     let mut lines = col()
         .w_full()
         .gap(4.0)
-        .child(text(item.text.clone()).font(font::SMALL).color(c.text).wrap())
-        .child(text(meta).font(font::SMALL).color(c.text_muted).wrap());
-    let mut state_words = status_word(item);
+        .child(text(item.text.clone()).font(font::SMALL).color(c.text).wrap());
+    if let Some(channel) = channel_label(&item.channel) {
+        lines = lines.child(text(channel).font(font::SMALL).color(c.text_faint));
+    }
     if let Some(reply) = &item.reply {
         let via = match item.reply_status.as_deref() {
             Some("delivered") => "Reply delivered",
@@ -188,28 +190,33 @@ fn detail_view(app: &App, item: &InboundItem) -> El {
             Some("failed") => "Reply failed",
             _ => "Reply",
         };
-        state_words.push_str(&format!(" · {via}"));
         let who = if item.source == "helmr" { "Dori" } else { "You" };
         let mut reply_lines = col()
             .w_full()
             .gap(2.0)
-            .child(text(state_words.clone()).font(font::SMALL).color(c.text_muted))
+            .child(
+                text(format!("{} · {via}", status_word(item)))
+                    .font(font::SMALL)
+                    .color(c.text_muted),
+            )
             .child(text(format!("{who}: {reply}")).font(font::SMALL).color(c.text));
         if let Some(error) = item.reply_error.as_deref().filter(|error| !error.is_empty()) {
             reply_lines =
                 reply_lines.child(text(error.to_string()).font(font::SMALL).color(c.error).wrap());
         }
         lines = lines.child(reply_lines);
-    } else {
-        let push = item.dori_push_status.as_deref();
-        let waiting = match push {
-            Some("queued") | Some("delivered") => " · Waiting for Dori",
-            Some("failed") => " · Send failed",
-            Some("pending") => " · Sending",
-            _ => "",
+    } else if &*item.source == "helmr" {
+        let (words, tint) = match item.dori_push_status.as_deref() {
+            Some("failed") => ("Not sent to Dori", c.error),
+            Some("pending") => ("Sending to Dori…", c.text_muted),
+            _ => ("Waiting for Dori", c.text_muted),
         };
-        state_words.push_str(waiting);
-        lines = lines.child(text(state_words).font(font::SMALL).color(c.text_muted));
+        lines = lines.child(text(t(app, words, &[])).font(font::SMALL).color(tint));
+        if let Some(error) = item.dori_push_error.as_deref().filter(|error| !error.is_empty()) {
+            lines = lines.child(text(error.to_string()).font(font::SMALL).color(c.error).wrap());
+        }
+    } else {
+        lines = lines.child(text(status_word(item)).font(font::SMALL).color(c.text_muted));
         if let Some(error) = item.dori_push_error.as_deref().filter(|error| !error.is_empty()) {
             lines = lines.child(text(error.to_string()).font(font::SMALL).color(c.error).wrap());
         }

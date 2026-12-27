@@ -93,6 +93,8 @@ pub fn portrait(app: &App, at: &BotRef, bot: &Bot) -> El {
         .then(|| motion::label(words.join(" · "), font::SMALL, tint).key("status"));
     let (stroked, over, pet) = (at.clone(), at.clone(), bot.pet.clone());
     let state = rules::pet_state(app, at, bot, false);
+    // HelmR's Dori details are a dense status + Inbound panel, so the portrait stays compact.
+    let compact = t3_prefs::server::is_helmr(app);
     let pet = el()
         .key("portrait-pet")
         .radius(16.0)
@@ -111,13 +113,13 @@ pub fn portrait(app: &App, at: &BotRef, bot: &Bot) -> El {
                 pets::play(app, tx, &over, "greeting");
             }
         })
-        .child(pets::of_bot(app, at, &bot.pet, &state, 72.0));
+        .child(pets::of_bot(app, at, &bot.pet, &state, if compact { 44.0 } else { 72.0 }));
     let name = text(bot.name.clone()).font(font::HEADING).color(c.text).wrap().max_lines(2);
     col()
         .key("portrait")
         .w_full()
-        .px(40.0)
-        .pt(20.0)
+        .px(if compact { 8.0 } else { 40.0 })
+        .pt(if compact { 8.0 } else { 20.0 })
         .items_center()
         .gap(2.0)
         .child(pet)

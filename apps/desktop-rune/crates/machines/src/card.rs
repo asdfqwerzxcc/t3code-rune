@@ -93,7 +93,6 @@ fn heading(app: &App, machine: &Machine) -> El {
             .child(level_icon(app, Level::Good, 14.0).mt(3.0).label(healthy.clone()).help(healthy));
     }
     let key = entry.key.clone();
-    let unpair = unpair_lan(app, machine);
     let details = Button::new(t!(app, "Details"))
         .key(format!("machine-details-{key}"))
         .size(ButtonSize::Compact)
@@ -104,8 +103,7 @@ fn heading(app: &App, machine: &Machine) -> El {
     // The buttons are taller than the line they sit on.
     let update =
         is_server(machine).then(|| t3_server_updates::action(app, &entry.environment)).flatten();
-    let buttons =
-        row().h(20.0).gap(4.0).items_center().children(unpair).children(update).child(details);
+    let buttons = row().h(20.0).gap(4.0).items_center().children(update).child(details);
     let buttons = buttons.children(options(app, machine));
     let words =
         col()
@@ -120,12 +118,17 @@ fn heading(app: &App, machine: &Machine) -> El {
     if has_summary { line.items_start() } else { line.items_center() }
 }
 
-/// SSH machines are removed here; an environment is, in the connection settings.
+/// Paired LAN devices unpair from their menu or details, with a confirm; SSH machines are removed
+/// here. An environment is removed in the connection settings.
 fn options(app: &App, machine: &Machine) -> Option<El> {
     let entry = &machine.entry;
-    let id = entry.card.as_ref()?.id.clone();
-    let may = app.get::<Machines>().grants(&entry.environment).change_settings;
-    if entry.kind != EntryKind::Ssh || entry.via.is_some() || !may {
+    let card = entry.card.as_ref()?;
+    let lan_pair = card.kind == CardKind::Lan;
+    let ssh_remove = entry.kind == EntryKind::Ssh && entry.via.is_none() && !lan_pair;
+    if !lan_pair && !ssh_remove {
+        return None;
+    }
+    if !lan_pair && !app.get::<Machines>().grants(&entry.environment).change_settings {
         return None;
     }
     let trigger = Button::icon(Icon::Ellipsis, t!(app, "Machine options"))
@@ -133,9 +136,14 @@ fn options(app: &App, machine: &Machine) -> Option<El> {
         .size(ButtonSize::Sm)
         .ghost()
         .build(app);
-    let (environment, label) = (entry.environment.clone(), entry.label.clone());
+    let (environment, label, id) =
+        (entry.environment.clone(), entry.label.clone(), card.id.clone());
     Some(menu(app, &format!("machine-menu-{}", entry.key), trigger, |menu| {
-        menu.placement(Placement::BottomEnd).item(
+        menu.placement(Placement::BottomEnd).item(if lan_pair {
+            MenuItem::new(t!(app, "Unpair")).key("machine-menu-unpair").danger().on_select(
+                move |app, tx| ask_unpair(app, tx, environment.clone(), label.clone(), id.clone()),
+            )
+        } else {
             MenuItem::new(t!(app, "Remove")).danger().on_select(move |app, tx| {
                 let question = Confirm::new(t!(app, "Remove {name}?", name = &label))
                     .cancel_label(t!(app, "Cancel"))
@@ -145,9 +153,30 @@ fn options(app: &App, machine: &Machine) -> Option<El> {
                 let question =
                     question.on_confirm(move |app, tx| remove(app, tx, &environment, &id));
                 confirm(app, tx, question);
-            }),
-        )
+            })
+        })
     }))
+}
+
+/// Asks before unpairing a LAN device. Used from the card's overflow menu and its Details.
+pub(crate) fn ask_unpair(
+    app: &mut App,
+    tx: &mut Tx,
+    environment: EnvironmentId,
+    label: String,
+    id: String,
+) {
+    let question = Confirm::new(t!(app, "Unpair {name}?", name = &label))
+        .body(t!(
+            app,
+            "This computer stops syncing with {name}. You can pair it again with a new code.",
+            name = &label
+        ))
+        .cancel_label(t!(app, "Cancel"))
+        .action(t!(app, "Unpair"))
+        .danger()
+        .on_confirm(move |app, tx| remove(app, tx, &environment, &id));
+    confirm(app, tx, question);
 }
 
 fn remove(app: &mut App, _: &mut Tx, environment: &EnvironmentId, id: &str) {
@@ -158,21 +187,6 @@ fn remove(app: &mut App, _: &mut Tx, environment: &EnvironmentId, id: &str) {
             toast(app, tx, Toast::error(title).description(error.to_string()));
         }
     });
-}
-
-fn unpair_lan(app: &App, machine: &Machine) -> Option<El> {
-    let card = machine.entry.card.as_ref().filter(|card| card.kind == CardKind::Lan)?;
-    let id = card.id.clone();
-    let environment = machine.entry.environment.clone();
-    Some(
-        Button::new(t!(app, "Unpair"))
-            .key(format!("machine-unpair-{id}"))
-            .size(ButtonSize::Compact)
-            .ghost()
-            .on_press(move |app, tx| remove(app, tx, &environment, &id))
-            .build(app)
-            .label(t!(app, "Unpair {name}", name = &machine.entry.label)),
-    )
 }
 
 /// What is wrong, or why it says nothing.
