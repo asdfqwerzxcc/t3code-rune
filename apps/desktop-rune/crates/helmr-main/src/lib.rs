@@ -1,0 +1,420 @@
+//! HelmR is the built-in runtime for the real T3 Code Rune main app.
+//!
+//! Normal launch starts `helmr-host` (real OmO engine + thread/session state) and
+//! `helmr-t3shim` (a localhost T3-RPC adapter backed by that host), then points the normal T3
+//! main app at it through the attached-server path (`T3_URL` / `T3_TOKEN`). The real
+//! `t3-store`, `t3-sidebar`, `t3-timeline`, `t3-composer` and T3 chrome render unchanged; only the
+//! brand/identity swaps to Helmr and the data/engine comes from our Rust host. There is no bundled
+//! T3 Node server to fall back to. Explicit developer overrides remain: `HELMR_HOST_ADDR` attaches
+//! to an existing host, `HELMR_MAIN_STATE_DIR` chooses state, `HELMR_CWD` chooses the project folder,
+//! and pre-set `T3_URL`/`T3_TOKEN` attach to an already running helmr-t3shim.
+
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
+
+use rune::QuitCleanup;
+use t3_core::App;
+
+fn truthy_value(value: &str) -> bool {
+    matches!(
+        value.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on" | "helmr" | "spawn" | "attach" | "fixture"
+    )
+}
+
+fn env_truthy(name: &str) -> bool {
+    std::env::var(name).is_ok_and(|value| truthy_value(&value))
+}
+
+fn nonempty_value(value: &str) -> Option<String> {
+    let value = value.trim();
+    (!value.is_empty()).then(|| value.to_string())
+}
+
+fn env_nonempty(name: &str) -> Option<String> {
+    std::env::var(name).ok().and_then(|value| nonempty_value(&value))
+}
+
+/// HelmR is always the main app runtime; there is no bundled T3 Node fallback.
+pub fn enabled() -> bool {
+    true
+}
+
+fn default_state_dir() -> PathBuf {
+    if cfg!(debug_assertions) {
+        let base = env_nonempty("T3CODE_RUNE_HOME").map(PathBuf::from).unwrap_or_else(|| {
+            let program = std::env::current_exe().ok();
+            let program = program.as_deref().and_then(Path::file_stem).unwrap_or("app".as_ref());
+            std::env::temp_dir().join("t3code-rune-dev").join(program).join("home")
+        });
+        return base.join("helmr");
+    }
+    let base = env_nonempty("T3CODE_HOME").map(PathBuf::from).unwrap_or_else(|| {
+        std::env::home_dir().unwrap_or_else(|| PathBuf::from(".")).join(".t3-code-rune")
+    });
+    base.join("helmr")
+}
+
+fn state_dir() -> PathBuf {
+    env_nonempty("HELMR_MAIN_STATE_DIR").map(PathBuf::from).unwrap_or_else(default_state_dir)
+}
+
+fn default_cwd() -> PathBuf {
+    env_nonempty("HELMR_CWD").map(PathBuf::from).unwrap_or_else(|| {
+        std::env::current_dir()
+            .ok()
+            .filter(|path| !path.as_os_str().is_empty())
+            .or_else(|| std::env::home_dir())
+            .unwrap_or_else(|| PathBuf::from("."))
+    })
+}
+
+fn existing_attach() -> Option<(String, String)> {
+    let url = env_nonempty("T3_URL")?;
+    let token = env_nonempty("T3_TOKEN")?;
+    let rest = url.strip_prefix("http://").or_else(|| url.strip_prefix("https://")).unwrap_or(&url);
+    let authority = rest.split('/').next().unwrap_or("");
+    let port = authority.rsplit_once(':').and_then(|(_, port)| port.parse::<u16>().ok());
+    if port == Some(3773) {
+        return None;
+    }
+    Some((url.trim_end_matches('/').to_owned(), token))
+}
+
+struct Managed {
+    child: Child,
+    stdin: Option<ChildStdin>,
+    label: &'static str,
+}
+
+fn managed() -> &'static Mutex<Vec<Managed>> {
+    static MANAGED: OnceLock<Mutex<Vec<Managed>>> = OnceLock::new();
+    MANAGED.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+fn choose_binary(explicit: Option<&str>, name: &str, exe: Option<&Path>) -> PathBuf {
+    if let Some(path) = explicit {
+        return PathBuf::from(path);
+    }
+    if let Some(exe) = exe {
+        let file = if cfg!(windows) { format!("{name}.exe") } else { name.to_string() };
+        let sibling = exe.with_file_name(file);
+        if sibling.is_file() {
+            return sibling;
+        }
+    }
+    PathBuf::from(name)
+}
+
+fn binary(env_name: &str, name: &str) -> PathBuf {
+    let explicit = env_nonempty(env_name);
+    let exe = std::env::current_exe().ok();
+    choose_binary(explicit.as_deref(), name, exe.as_deref())
+}
+
+fn hide_console(command: &mut Command) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000);
+    }
+}
+
+fn log_pair(state_dir: &Path, name: &str) -> Result<(std::fs::File, std::fs::File), String> {
+    let path = state_dir.join(name);
+    let file = std::fs::File::create(&path)
+        .map_err(|error| format!("cannot create {}: {error}", path.display()))?;
+    let err = file
+        .try_clone()
+        .map_err(|error| format!("cannot clone {} handle: {error}", path.display()))?;
+    Ok((file, err))
+}
+
+/// Starts the HelmR host + T3-RPC adapter (or attaches to an explicit host) and points the normal
+/// T3 main app at the adapter. Call once before the app registers its crates.
+pub fn launch() -> Result<(), String> {
+    if let Some((url, _token)) = existing_attach() {
+        // SAFETY: called on the main thread before any app/worker threads read these variables.
+        unsafe {
+            std::env::set_var("HELMR_ACTIVE", "1");
+        }
+        eprintln!("helmr: T3 main UI attached to existing shim {url}");
+        return Ok(());
+    }
+    let state_dir = state_dir();
+    std::fs::create_dir_all(&state_dir).map_err(|error| {
+        format!("cannot create HelmR state dir {}: {error}", state_dir.display())
+    })?;
+    let host_dir = state_dir.join("host");
+    std::fs::create_dir_all(&host_dir)
+        .map_err(|error| format!("cannot create HelmR host dir {}: {error}", host_dir.display()))?;
+
+    let host_addr = match env_nonempty("HELMR_HOST_ADDR") {
+        Some(addr) => addr,
+        None => {
+            let host_file = host_dir.join("host.json");
+            // A previous run's address file must not be read before the new host writes its own.
+            let _ = std::fs::remove_file(&host_file);
+            spawn_host(&state_dir, &host_dir)?;
+            wait_for_host_file(&host_file)?
+        }
+    };
+
+    let shim_addr = env_nonempty("HELMR_SHIM_ADDR")
+        .unwrap_or_else(|| format!("127.0.0.1:{}", free_port().unwrap_or(0)));
+    let token = env_nonempty("HELMR_T3_TOKEN")
+        .unwrap_or_else(|| format!("helmr-{:x}-{}", std::process::id(), now_ms()));
+    spawn_shim(&state_dir, &host_addr, &shim_addr, &token)?;
+    wait_for_tcp(&shim_addr)?;
+
+    let url = format!("http://{shim_addr}");
+    // SAFETY: called on the main thread before any app/worker threads read these variables.
+    unsafe {
+        std::env::set_var("T3_URL", &url);
+        std::env::set_var("T3_TOKEN", &token);
+        std::env::set_var("HELMR_ACTIVE", "1");
+    }
+    eprintln!("helmr: T3 main UI attached to {url} (host {host_addr})");
+    Ok(())
+}
+
+fn spawn_host(state_dir: &Path, host_dir: &Path) -> Result<(), String> {
+    let bin = binary("HELMR_HOST_BIN", "helmr-host");
+    let (log, log_err) = log_pair(state_dir, "helmr-host.log")?;
+    let spawn_addr = env_nonempty("HELMR_SPAWN_ADDR").unwrap_or_else(|| "127.0.0.1:0".into());
+    let cwd = default_cwd();
+    let mut command = Command::new(&bin);
+    command
+        .arg("--addr")
+        .arg(&spawn_addr)
+        .arg("--state-dir")
+        .arg(host_dir)
+        .arg("--cwd")
+        .arg(&cwd)
+        .arg("--exit-on-stdin-eof")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(log_err));
+    if env_truthy("HELMR_FIXTURE") {
+        command.arg("--fixture");
+    }
+    if std::env::var_os("HELMR_NO_SEED_THREAD").is_some() {
+        command.arg("--no-seed-thread");
+    }
+    if let Some(preset) = env_nonempty("HELMR_PERMISSION_PRESET") {
+        command.arg("--permission-preset").arg(preset);
+    }
+    if let Some(omo) = env_nonempty("HELMR_OMO_BIN") {
+        command.arg("--omo-bin").arg(omo);
+    }
+    if let Some(dir) = env_nonempty("HELMR_OMO_AGENT_DIR") {
+        command.arg("--omo-agent-dir").arg(dir);
+    }
+    if let Some(provider) = env_nonempty("HELMR_PROVIDER") {
+        command.arg("--provider").arg(provider);
+    }
+    if let Some(model) = env_nonempty("HELMR_MODEL") {
+        command.arg("--model").arg(model);
+    }
+    if let Some(dir) = env_nonempty("HELMR_DORI_HOME") {
+        command.arg("--dori-home").arg(dir);
+    }
+    if let Some(bin) = env_nonempty("HELMR_DORI_BIN") {
+        command.arg("--dori-bin").arg(bin);
+    }
+    if let Some(target) = env_nonempty("HELMR_DORI_BRIDGE_TARGET") {
+        command.arg("--dori-bridge-target").arg(target);
+    }
+    hide_console(&mut command);
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("could not spawn helmr-host ({}): {error}", bin.display()))?;
+    let stdin = child.stdin.take();
+    managed().lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(Managed {
+        child,
+        stdin,
+        label: "helmr-host",
+    });
+    Ok(())
+}
+
+fn wait_for_host_file(host_file: &Path) -> Result<String, String> {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        if let Ok(bytes) = std::fs::read(host_file) {
+            if let Ok(value) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                if let Some(addr) = value.get("addr").and_then(serde_json::Value::as_str) {
+                    return Ok(addr.to_string());
+                }
+            }
+        }
+        if Instant::now() >= deadline {
+            return Err("helmr-host did not report its listening address".into());
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+}
+
+fn spawn_shim(
+    state_dir: &Path,
+    host_addr: &str,
+    shim_addr: &str,
+    token: &str,
+) -> Result<(), String> {
+    let bin = binary("HELMR_SHIM_BIN", "helmr-t3shim");
+    let (log, log_err) = log_pair(state_dir, "helmr-t3shim.log")?;
+    let mut command = Command::new(&bin);
+    command
+        .arg("--host-addr")
+        .arg(host_addr)
+        .arg("--addr")
+        .arg(shim_addr)
+        .arg("--token")
+        .arg(token)
+        .arg("--exit-on-stdin-eof")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::from(log))
+        .stderr(Stdio::from(log_err));
+    hide_console(&mut command);
+    let mut child = command
+        .spawn()
+        .map_err(|error| format!("could not spawn helmr-t3shim ({}): {error}", bin.display()))?;
+    let stdin = child.stdin.take();
+    managed().lock().unwrap_or_else(|poisoned| poisoned.into_inner()).push(Managed {
+        child,
+        stdin,
+        label: "helmr-t3shim",
+    });
+    Ok(())
+}
+
+fn wait_for_tcp(addr: &str) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    loop {
+        if TcpStream::connect_timeout(
+            &addr.parse().map_err(|error| format!("bad address {addr}: {error}"))?,
+            Duration::from_millis(250),
+        )
+        .is_ok()
+        {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(format!("helmr-t3shim did not listen on {addr}"));
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+}
+
+fn free_port() -> Option<u16> {
+    let listener = TcpListener::bind("127.0.0.1:0").ok()?;
+    listener.local_addr().ok().map(|addr| addr.port())
+}
+
+fn now_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+}
+
+fn stop_children() {
+    let mut children =
+        std::mem::take(&mut *managed().lock().unwrap_or_else(|poisoned| poisoned.into_inner()));
+    for child in &mut children {
+        child.stdin.take();
+    }
+    let deadline = Instant::now() + Duration::from_millis(800);
+    loop {
+        let done = children.iter_mut().all(|child| child.child.try_wait().ok().flatten().is_some());
+        if done || Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    for child in &mut children {
+        if child.child.try_wait().ok().flatten().is_none() {
+            let _ = child.child.kill();
+            let _ = child.child.wait();
+        }
+        eprintln!("helmr: stopped {}", child.label);
+    }
+}
+
+/// Cleanly ends managed host/shim children (called from the app's quit cleanup).
+pub fn shutdown(_app: &mut App, cleanup: QuitCleanup, _tx: &mut rune::Tx) {
+    stop_children();
+    cleanup.finish();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn helmr_is_the_default_launcher() {
+        assert!(enabled());
+    }
+
+    #[test]
+    fn truthy_values_match_the_launcher_env_contract() {
+        for value in ["1", "true", "TRUE", "yes", "on", "helmr", "spawn", "attach", "fixture"] {
+            assert!(truthy_value(value), "{value}");
+        }
+        for value in ["", "0", "false", "no", "off", "other"] {
+            assert!(!truthy_value(value), "{value}");
+        }
+    }
+
+    #[test]
+    fn nonempty_values_trim_and_reject_blank() {
+        assert_eq!(nonempty_value("  state dir  "), Some("state dir".into()));
+        assert_eq!(nonempty_value(" \t\n "), None);
+        assert_eq!(nonempty_value(""), None);
+    }
+
+    #[test]
+    fn explicit_binary_wins_and_a_sibling_is_found_next_to_the_exe() {
+        let dir = std::env::temp_dir().join(format!("helmr-launcher-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let exe = dir.join(if cfg!(windows) { "t3code.exe" } else { "t3code" });
+        std::fs::write(&exe, b"test").unwrap();
+        let sibling = dir.join(if cfg!(windows) { "helmr-host.exe" } else { "helmr-host" });
+        std::fs::write(&sibling, b"test").unwrap();
+        assert_eq!(
+            choose_binary(Some("/explicit/host"), "helmr-host", Some(&exe)),
+            PathBuf::from("/explicit/host")
+        );
+        assert_eq!(choose_binary(None, "helmr-host", Some(&exe)), sibling);
+        assert_eq!(choose_binary(None, "helmr-t3shim", Some(&exe)), PathBuf::from("helmr-t3shim"));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn log_pair_creates_separate_stdout_and_stderr_files() {
+        let dir = std::env::temp_dir().join(format!("helmr-log-test-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let (mut out, mut err) = log_pair(&dir, "child.log").unwrap();
+        use std::io::Write;
+        writeln!(out, "stdout line").unwrap();
+        writeln!(err, "stderr line").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.join("child.log")).unwrap(),
+            "stdout line\nstderr line\n"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn free_port_returns_a_local_bindable_port() {
+        let port = free_port().expect("a loopback port");
+        assert_ne!(port, 0);
+        let listener = TcpListener::bind(("127.0.0.1", port));
+        assert!(listener.is_ok(), "port {port} should be bindable on localhost");
+    }
+}

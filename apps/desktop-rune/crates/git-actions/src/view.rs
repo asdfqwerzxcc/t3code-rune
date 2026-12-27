@@ -2,14 +2,14 @@
 
 use rune::{Cx, El, Tx, el, row, text};
 use t3_core::App;
-use t3_prefs::t;
+use t3_prefs::{server, t};
 use t3_store::Store;
 use t3_ui::{
     Button, ButtonKind, ButtonSize, Icon, Menu, MenuItem, Placement, font, host_icon, icon, menu,
     vertical_separator,
 };
 
-use crate::logic::{Offer, Step, is_quiet, main_offer, menu_notice, menu_offers};
+use crate::logic::{Block, Offer, Step, is_quiet, main_offer, menu_notice, menu_offers};
 use crate::repos::{Repo, Target, refresh, repo, status_of, unwatch, watch};
 use crate::run::{Request, init, pull, request, view_pr};
 use crate::status::Status;
@@ -53,7 +53,8 @@ fn buttons(app: &App, target: &Target) -> Option<El> {
     }
     let main = main_button(app, target, status, busy);
     let menu = options(app, target, repo, busy.is_some());
-    let ready = busy.is_some() || main_offer(status, false).block.is_none();
+    let helmr_offer = helmr_offer(app, main_offer(status, false), status);
+    let ready = busy.is_some() || helmr_offer.block.is_none();
     let group = row().key("git").items_center().radius(8.0).role("group");
     let group = group.label(t!(app, "Git actions")).animate_layout();
     let group = if ready { group.fill(app.colors.row_highlight) } else { group };
@@ -74,8 +75,33 @@ fn init_button(app: &App, target: &Target, busy: bool) -> El {
         .build(app)
 }
 
+fn helmr_offer(app: &App, offer: Offer, status: Option<&Status>) -> Offer {
+    if !server::is_helmr(app) {
+        return offer;
+    }
+    match offer.step {
+        Step::Publish => {
+            Offer { step: offer.step, block: offer.block.or(Some(Block::PublishUnsupported)) }
+        }
+        Step::CreatePr | Step::PushPr | Step::CommitPushPr => {
+            let ahead = status.is_some_and(|status| status.remote.ahead_count > 0);
+            if ahead && offer.block.is_none() {
+                let step =
+                    if offer.step == Step::CommitPushPr { Step::CommitPush } else { Step::Push };
+                Offer { step, block: None }
+            } else {
+                Offer {
+                    step: offer.step,
+                    block: offer.block.or(Some(Block::PullRequestUnsupported)),
+                }
+            }
+        }
+        _ => offer,
+    }
+}
+
 fn main_button(app: &App, target: &Target, status: Option<&Status>, busy: Option<Step>) -> El {
-    let offer = main_offer(status, false);
+    let offer = helmr_offer(app, main_offer(status, false), status);
     let step = busy.unwrap_or(offer.step);
     let term = words::term_of(status);
     let button = Button::new(words::step(app, step, term))
@@ -109,6 +135,11 @@ fn mark(app: &App, step: Step, status: Option<&Status>, size: f32) -> El {
 fn act(app: &mut App, tx: &mut Tx, target: &Target, step: Step, from_menu: bool) {
     match step {
         Step::Pull => pull(app, tx, target.clone()),
+        Step::Publish if server::is_helmr(app) => {
+            let title = t!(app, "Publish repository failed");
+            let reason = t!(app, "Publishing is unavailable in HelmR. Add a Git remote first.");
+            crate::run::say_failed(app, tx, target, title, reason);
+        }
         Step::Publish => publish::show(app, tx, target.clone()),
         Step::Commit if from_menu => commit::show(app, tx, target.clone()),
         Step::ViewPr => {
@@ -123,7 +154,17 @@ fn act(app: &mut App, tx: &mut Tx, target: &Target, step: Step, from_menu: bool)
 
 fn options(app: &App, target: &Target, repo: &Repo, busy: bool) -> El {
     let status = repo.status.as_deref();
-    let offers = menu_offers(status, busy);
+    let mut offers = menu_offers(status, busy);
+    if server::is_helmr(app) {
+        offers.retain(|offer| {
+            !matches!(offer.step, Step::CreatePr | Step::PushPr | Step::CommitPushPr)
+        });
+        for offer in &mut offers {
+            if offer.step == Step::Publish {
+                offer.block = offer.block.or(Some(Block::PublishUnsupported));
+            }
+        }
+    }
     let notice = menu_notice(status);
     let usable = repo.error.is_some()
         || notice.is_some()
@@ -149,6 +190,12 @@ fn options(app: &App, target: &Target, repo: &Repo, busy: bool) -> El {
         }
         if let Some(error) = &repo.error {
             notes.push(note(error.clone(), app.colors.error));
+        }
+        if server::is_helmr(app) {
+            notes.push(note(
+                t!(app, "Pull requests are read-only in HelmR."),
+                app.colors.text_muted,
+            ));
         }
         notes.into_iter().fold(menu, Menu::custom).custom(opened)
     };

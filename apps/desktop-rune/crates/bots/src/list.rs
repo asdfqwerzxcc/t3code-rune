@@ -22,6 +22,7 @@ const PET: f32 = 24.0;
 /// it is closed. None when no connected server has bots turned on.
 pub fn section(app: &App) -> Option<El> {
     let c = &app.colors;
+    let helmr = t3_prefs::server::is_helmr(app);
     let bots = bots(app);
     if bots.machines.is_empty() {
         return None;
@@ -51,10 +52,10 @@ pub fn section(app: &App) -> Option<El> {
         .child(text(title).font(font::SMALL_MEDIUM).color(c.text_muted).group_color(c.text))
         .child(el().grow(1.0))
         .children((!open).then(|| crate::strip::view(app, &order, shown.as_ref())))
-        .child(new_bot(app))
+        .children((!helmr).then(|| new_bot(app)))
         .child(row().h(16.0).w(12.0).center().child(disclosure_chevron(app, open, 12.0)));
     let content = if order.is_empty() {
-        answered.then(|| make_first(app))
+        (answered && !helmr).then(|| make_first(app))
     } else {
         let rows = order.iter().enumerate().filter_map(|(index, at)| {
             let row = bot_row(app, at, bot(app, at)?, shown.as_ref() == Some(at) && open);

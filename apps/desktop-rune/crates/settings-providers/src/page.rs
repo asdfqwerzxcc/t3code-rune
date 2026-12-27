@@ -7,7 +7,10 @@ use rune::{Cx, El, ScrollSpec, Tx, col, el, row};
 use t3_core::{App, EnvironmentId, Route, intent};
 use t3_prefs::{next_ago_change, now_ms, server, t};
 use t3_settings_general::scope;
-use t3_ui::{Button, ButtonKind, ButtonSize, Empty, Icon, Tone, after, font, settings_card};
+use t3_ui::{
+    Button, ButtonKind, ButtonSize, Empty, Icon, SettingsRow, SettingsSection, Tone, after, font,
+    settings_card,
+};
 
 use crate::instances::{self, Row, Target, is_managed_codex};
 use crate::setup::{Kind, kind};
@@ -190,6 +193,9 @@ fn content(app: &App, window: f32) -> Vec<El> {
     }
     add_view::dialog(app);
     chatgpt::dialog(app);
+    if t3_prefs::server::is_helmr(app) {
+        return vec![helmr_catalog(app, &env)];
+    }
     let mut sections = vec![providers(app, &env, window)];
     if server::has_setting(app, &env, "usageLimitSources") {
         sections.push(usage_sources::view(app, &env));
@@ -199,6 +205,52 @@ fn content(app: &App, window: f32) -> Vec<El> {
     }
     sections.push(advanced::view(app, &env));
     sections
+}
+
+fn helmr_catalog(app: &App, env: &EnvironmentId) -> El {
+    let providers = server::providers(app, env);
+    let mut rows = Vec::new();
+    for provider in providers {
+        let title = provider
+            .display_name
+            .clone()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| provider.instance_id.clone());
+        let auth = match provider.auth.status {
+            server::AuthStatus::Authenticated => "authenticated",
+            server::AuthStatus::Unauthenticated => "unauthenticated",
+            server::AuthStatus::Unknown => "auth unknown",
+        };
+        let models: Vec<&str> =
+            provider.models.iter().map(|model| model.slug.as_str()).collect::<Vec<_>>();
+        let detail = if models.is_empty() {
+            format!("driver: {} · {auth} · no models listed", provider.driver)
+        } else {
+            format!(
+                "driver: {} · {auth} · {} models: {}",
+                provider.driver,
+                models.len(),
+                models.join(", ")
+            )
+        };
+        rows.push(
+            SettingsRow::new(format!("provider:{}", provider.instance_id), title)
+                .description(detail)
+                .build(app),
+        );
+    }
+    let catalog = if rows.is_empty() {
+        SettingsRow::new("providers-empty", t!(app, "No providers")).build(app)
+    } else {
+        rows.remove(0)
+    };
+    let mut section = SettingsSection::new(t!(app, "Providers")).row(catalog);
+    for row in rows {
+        section = section.row(row);
+    }
+    let note =
+        rune::text(t!(app, "Read-only")).font(font::SMALL).color(app.colors.text_muted).wrap();
+    col().key("providers-helmr-readonly").w_full().gap(12.0).child(section.build(app)).child(note)
 }
 
 fn providers(app: &App, env: &EnvironmentId, window: f32) -> El {

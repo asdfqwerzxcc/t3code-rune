@@ -15,6 +15,7 @@ mod load;
 mod look;
 mod model;
 mod page;
+mod pair;
 mod remote;
 mod state;
 #[cfg(test)]

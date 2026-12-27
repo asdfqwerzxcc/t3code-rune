@@ -12,6 +12,12 @@ const KEY: &str = "usage-page";
 const WIDTH: f32 = 1232.0;
 
 pub fn view(app: &App, cx: &mut Cx<App>) -> El {
+    if t3_prefs::server::is_helmr(app) {
+        let unavailable = Empty::new(t!(app, "Usage unavailable in HelmR"))
+            .icon(Icon::ChartNoAxesColumn)
+            .build(app);
+        return col().key(KEY).w_full().h_full().items_center().pt(80.0).child(unavailable);
+    }
     // The panel beside the page can be any width, so the window's is only a first guess.
     let width = cx.layout_size(KEY).map_or_else(|| cx.window_width(), |size| size[0]);
     let gutter = if width < 640.0 { 16.0 } else { 24.0 };

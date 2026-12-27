@@ -100,7 +100,7 @@ fn askpass() -> std::io::Result<PathBuf> {
         return Ok(path.clone());
     }
     let dir = std::env::temp_dir().join(format!("t3code-ssh-{}", crate::random::hex::<8>()));
-    let mut builder = std::fs::DirBuilder::new();
+    let builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
     builder.create(&dir)?;
@@ -192,7 +192,12 @@ pub fn tunnel(
 pub fn stop(child: &mut Child) {
     #[cfg(unix)]
     {
-        crate::server::process::signal(child.id(), libc::SIGTERM);
+        if let Ok(pid) = libc::pid_t::try_from(child.id())
+            && pid > 1
+        {
+            // SAFETY: plain signal to a child process this app started.
+            unsafe { libc::kill(pid, libc::SIGTERM) };
+        }
         let start = Instant::now();
         while start.elapsed() < Duration::from_secs(1) {
             if !matches!(child.try_wait(), Ok(None)) {

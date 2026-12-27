@@ -110,6 +110,7 @@ fn name(app: &App, at: &BotRef, bot: &Bot, shows: Shows) -> El {
 
 fn tools(app: &App, at: &BotRef, bot: &Bot, shows: Shows, details: El) -> El {
     let offline = rules::is_offline(app, at);
+    let helmr = t3_prefs::server::is_helmr(app);
     let tool = |button: Button| {
         button
             .kind(ButtonKind::GhostMuted)
@@ -139,21 +140,25 @@ fn tools(app: &App, at: &BotRef, bot: &Bot, shows: Shows, details: El) -> El {
     row()
         .items_center()
         .gap(2.0)
-        .children(show_chat)
-        .child(tool(
-            Button::icon(bell, mute)
-                .key("bot-mute")
-                .disabled(offline)
-                .on_press(move |app: &mut App, _: &mut Tx| set_muted(app, &to_mute, !muted)),
-        ))
-        .child(tool(
-            Button::icon(play, pause)
-                .key("bot-pause")
-                .disabled(offline)
-                .on_press(move |app: &mut App, _: &mut Tx| set_paused(app, &to_pause, !paused)),
-        ))
+        .children((!helmr).then_some(show_chat).flatten())
+        .children((!helmr).then(|| {
+            tool(
+                Button::icon(bell, mute)
+                    .key("bot-mute")
+                    .disabled(offline)
+                    .on_press(move |app: &mut App, _: &mut Tx| set_muted(app, &to_mute, !muted)),
+            )
+        }))
+        .children((!helmr).then(|| {
+            tool(
+                Button::icon(play, pause)
+                    .key("bot-pause")
+                    .disabled(offline)
+                    .on_press(move |app: &mut App, _: &mut Tx| set_paused(app, &to_pause, !paused)),
+            )
+        }))
         .child(details)
-        .child(more(app, at, bot, shows, offline))
+        .children((!helmr).then(|| more(app, at, bot, shows, offline)))
 }
 
 fn more(app: &App, at: &BotRef, bot: &Bot, shows: Shows, offline: bool) -> El {

@@ -101,6 +101,13 @@ pub fn view(app: &App, _: &mut Cx<App>) -> El {
 }
 
 fn one(app: &App, chosen: &Chosen) -> El {
+    if t3_prefs::server::is_helmr(app) {
+        return page(vec![
+            overview::section(app, chosen),
+            defaults::section(app),
+            checkouts::danger(app, chosen),
+        ]);
+    }
     let ids: Vec<&str> = chosen.members.iter().map(|member| &*member.key).collect();
     let members = chosen.members.clone();
     let start = on_open(ids.join("\n"), move |app, tx| {
@@ -166,9 +173,13 @@ fn all(app: &App) -> El {
         )
         .build(app);
     let mut sections = vec![col().w_full().child(start).child(empty)];
-    sections.extend(import(app));
+    if !t3_prefs::server::is_helmr(app) {
+        sections.extend(import(app));
+    }
     sections.extend(list(app));
-    sections.push(actions::section(app));
+    if !t3_prefs::server::is_helmr(app) {
+        sections.push(actions::section(app));
+    }
     page(sections)
 }
 

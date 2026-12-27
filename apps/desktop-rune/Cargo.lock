@@ -1125,6 +1125,32 @@ dependencies = [
 ]
 
 [[package]]
+name = "helmr-host"
+version = "0.1.0"
+dependencies = [
+ "ring",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
+name = "helmr-t3shim"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tungstenite",
+]
+
+[[package]]
+name = "helmr-ui"
+version = "0.1.0"
+dependencies = [
+ "rune",
+ "serde",
+ "serde_json",
+]
+
+[[package]]
 name = "hermit-abi"
 version = "0.5.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -4050,6 +4076,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "t3-helmr"
+version = "0.1.0"
+dependencies = [
+ "rune",
+ "serde_json",
+ "t3-core",
+]
+
+[[package]]
 name = "t3-images"
 version = "0.1.0"
 dependencies = [
@@ -4923,6 +4958,7 @@ dependencies = [
  "t3-files",
  "t3-git-actions",
  "t3-header",
+ "t3-helmr",
  "t3-issues",
  "t3-machines",
  "t3-markdown",

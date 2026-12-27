@@ -121,6 +121,9 @@ fn has_secrets(app: &App) -> bool {
 
 /// Whether some server lets a page do anything.
 pub fn has_section(app: &App, id: &str) -> bool {
+    if t3_prefs::server::is_helmr(app) && !crate::sections::helmr_allowed(id) {
+        return false;
+    }
     match id {
         "secrets" => has_secrets(app),
         "pet" => app
@@ -267,7 +270,12 @@ fn rank(fields: &[String], query: &str, titles: &[&str]) -> Option<u8> {
 /// Settings matching `query`, best first, in English and in the app's language.
 pub fn search(app: &App, query: &str) -> Vec<&'static Entry> {
     let translated = t3_prefs::client::settings(app).language != "en";
-    search_with(query, available(app), |source| translated.then(|| t(app, source, &[])))
+    let mut found =
+        search_with(query, available(app), |source| translated.then(|| t(app, source, &[])));
+    if t3_prefs::server::is_helmr(app) {
+        found.retain(|entry| has_section(app, entry.section));
+    }
+    found
 }
 
 fn search_with(

@@ -46,6 +46,9 @@ pub fn view(app: &App, section: &'static str, narrow: bool) -> El {
 
 /// Who is signed in to T3 Connect, or the way in.
 fn account(app: &App) -> Option<El> {
+    if t3_prefs::server::is_helmr(app) {
+        return None;
+    }
     let shown = t3_cloud::sidebar_account(app).or_else(|| t3_cloud::sidebar_sign_in(app))?;
     Some(row().key("settings-account").w_full().padding(SIDE).child(shown))
 }

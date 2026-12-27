@@ -80,8 +80,12 @@ pub fn level(app: &App, level: Level) -> String {
 /// What the machine is, how long it has run, and the environment it is relayed through.
 pub fn summary(app: &App, entry: &Entry) -> String {
     let up = entry.snapshot().map(|it| it.uptime_seconds).filter(|seconds| *seconds > 0);
+    let is_lan = entry.card.as_ref().is_some_and(|card| card.kind == crate::model::CardKind::Lan);
     let parts = [
-        (entry.kind == EntryKind::Ssh).then(|| "SSH".to_owned()),
+        is_lan.then(|| "Direct LAN".to_owned()),
+        (entry.kind == EntryKind::Ssh
+            && entry.card.as_ref().is_none_or(|card| card.connection_state.is_none()))
+        .then(|| "SSH".to_owned()),
         entry.card.as_ref().and_then(|card| card.os_name.clone()),
         up.map(|seconds| t!(app, "Up {duration}", duration = uptime(app, seconds))),
         entry.via.as_ref().map(|name| t!(app, "via {name}", name = name)),
@@ -134,9 +138,9 @@ pub fn problem(app: &App, problem: &Problem) -> String {
         Cause::Disk { name, free, .. } => {
             let free = bytes(app, *free);
             if critical {
-                t!(app, "Disk almost full: {free} left on {name}", free = free, name = name)
+                t!(app, "Disk almost full: {free} free ({name})", free = free, name = name)
             } else {
-                t!(app, "Disk filling up: {free} left on {name}", free = free, name = name)
+                t!(app, "Low disk: {free} free ({name})", free = free, name = name)
             }
         }
         Cause::Heat { celsius: None, .. } => t!(app, "Heat is slowing the CPU"),

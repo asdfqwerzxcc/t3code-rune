@@ -1,0 +1,7223 @@
+//! A minimal T3-RPC compatible local adapter backed by `helmr-host`.
+//!
+//! The real T3 Code Rune UI (`t3-store`, `t3-sidebar`, `t3-timeline`, `t3-composer`, ...) speaks
+//! Effect RPC over a WebSocket and signs in through three small HTTP endpoints. This binary serves
+//! those endpoints on localhost and translates the handful of orchestration calls the main UI
+//! needs into the JSONL protocol of `helmr-host`, which owns thread state and runs the real OmO
+//! engine. It is a side-by-side HelmR adapter: no T3 Node server is started or changed.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::io::{BufRead, BufReader, Cursor, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde_json::{Value, json};
+use tungstenite::Message;
+
+const ENV_ID: &str = "helmr-host";
+const HISTORY_WINDOW: usize = 8;
+const PROJECT_ID: &str = "helmr-project";
+const OMO: &str = "omo";
+
+// ---------------------------------------------------------------------------------------------
+// Options and entry point
+
+struct Opts {
+    addr: String,
+    host_addr: String,
+    token: String,
+    exit_on_stdin_eof: bool,
+}
+
+fn print_help() {
+    println!(
+        "helmr-t3shim — T3-RPC compatible localhost adapter for helmr-host\n\n\
+         USAGE:\n  helmr-t3shim --host-addr 127.0.0.1:PORT [--addr 127.0.0.1:PORT] [--token TOKEN] [--exit-on-stdin-eof]\n\n\
+         OPTIONS:\n  --host-addr ADDR       helmr-host TCP JSONL address (required)\n  --addr ADDR            localhost address to serve HTTP + WebSocket (default 127.0.0.1:0)\n  --token TOKEN          bearer/ticket token accepted by the adapter (default helmr-token)\n  --exit-on-stdin-eof    exit when stdin closes (app shutdown)\n  -h, --help             show this help"
+    );
+}
+
+fn parse_args() -> Result<Opts, String> {
+    let mut opts = Opts {
+        addr: "127.0.0.1:0".into(),
+        host_addr: String::new(),
+        token: "helmr-token".into(),
+        exit_on_stdin_eof: false,
+    };
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        match arg.as_str() {
+            "--addr" => opts.addr = args.next().ok_or("--addr needs a value")?,
+            "--host-addr" => opts.host_addr = args.next().ok_or("--host-addr needs a value")?,
+            "--token" => opts.token = args.next().ok_or("--token needs a value")?,
+            "--exit-on-stdin-eof" => opts.exit_on_stdin_eof = true,
+            "-h" | "--help" => {
+                print_help();
+                std::process::exit(0);
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    if opts.host_addr.trim().is_empty() {
+        return Err("--host-addr is required".into());
+    }
+    Ok(opts)
+}
+
+fn main() {
+    let opts = match parse_args() {
+        Ok(opts) => opts,
+        Err(error) => {
+            eprintln!("helmr-t3shim: {error}");
+            std::process::exit(2);
+        }
+    };
+    if let Err(error) = run(opts) {
+        eprintln!("helmr-t3shim: {error}");
+        std::process::exit(1);
+    }
+}
+
+fn run(opts: Opts) -> Result<(), String> {
+    let host_stream = TcpStream::connect(&opts.host_addr).map_err(|error| {
+        format!("could not connect to helmr-host at {}: {error}", opts.host_addr)
+    })?;
+    let _ = host_stream.set_nodelay(true);
+    let mut reader = BufReader::new(
+        host_stream
+            .try_clone()
+            .map_err(|error| format!("could not clone helmr-host socket: {error}"))?,
+    );
+    let mut first = String::new();
+    reader
+        .read_line(&mut first)
+        .map_err(|error| format!("could not read helmr-host hello: {error}"))?;
+    let hello: Value = serde_json::from_str(first.trim())
+        .map_err(|error| format!("invalid helmr-host hello: {error}"))?;
+    if hello.get("type").and_then(Value::as_str) != Some("hello") {
+        return Err(format!("helmr-host did not send hello: {first}"));
+    }
+    let host = Arc::new(Host::new(&host_stream)?);
+    let state = Arc::new(Mutex::new(ShimState::new(&hello, &opts.token)));
+
+    {
+        let host = Arc::clone(&host);
+        let state = Arc::clone(&state);
+        std::thread::Builder::new()
+            .name("helmr-host-reader".into())
+            .spawn(move || host_reader(reader, host, state))
+            .map_err(|error| format!("could not start host reader: {error}"))?;
+    }
+
+    let listener = TcpListener::bind(&opts.addr)
+        .map_err(|error| format!("could not bind {}: {error}", opts.addr))?;
+    let local = listener
+        .local_addr()
+        .map_err(|error| format!("could not read listener address: {error}"))?;
+    println!("helmr-t3shim listening on http://{local}");
+    let _ = std::io::stdout().flush();
+
+    if opts.exit_on_stdin_eof {
+        std::thread::spawn(move || {
+            let mut buf = [0u8; 64];
+            loop {
+                match std::io::stdin().read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+            std::process::exit(0);
+        });
+    }
+
+    for stream in listener.incoming() {
+        match stream {
+            Ok(stream) => {
+                let state = Arc::clone(&state);
+                let host = Arc::clone(&host);
+                std::thread::spawn(move || {
+                    if let Err(error) = handle_http(stream, state, host) {
+                        eprintln!("helmr-t3shim: connection error: {error}");
+                    }
+                });
+            }
+            Err(error) => eprintln!("helmr-t3shim: accept error: {error}"),
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// helmr-host client
+
+struct Host {
+    writer: Mutex<TcpStream>,
+    pending: Mutex<HashMap<u64, mpsc::Sender<Value>>>,
+    next_id: AtomicU64,
+}
+
+impl Host {
+    fn new(stream: &TcpStream) -> Result<Self, String> {
+        Ok(Self {
+            writer: Mutex::new(
+                stream
+                    .try_clone()
+                    .map_err(|error| format!("could not clone host writer: {error}"))?,
+            ),
+            pending: Mutex::new(HashMap::new()),
+            next_id: AtomicU64::new(1),
+        })
+    }
+
+    fn call(&self, mut request: Value) -> Result<Value, String> {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        request["id"] = json!(id);
+        let (tx, rx) = mpsc::channel();
+        self.pending.lock().unwrap_or_else(PoisonError::into_inner).insert(id, tx);
+        {
+            let mut writer = self.writer.lock().unwrap_or_else(PoisonError::into_inner);
+            let mut line = request.to_string();
+            line.push('\n');
+            if let Err(error) = writer.write_all(line.as_bytes()).and_then(|_| writer.flush()) {
+                self.pending.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+                return Err(format!("could not write to helmr-host: {error}"));
+            }
+        }
+        match rx.recv_timeout(Duration::from_secs(25)) {
+            Ok(value) => {
+                if value.get("type").and_then(Value::as_str) == Some("error") {
+                    Err(value
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("helmr-host refused the request")
+                        .to_string())
+                } else {
+                    Ok(value)
+                }
+            }
+            Err(_) => {
+                self.pending.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+                Err("helmr-host did not answer in time".into())
+            }
+        }
+    }
+}
+
+fn host_reader(reader: BufReader<TcpStream>, host: Arc<Host>, state: Arc<Mutex<ShimState>>) {
+    for line in reader.lines() {
+        let Ok(line) = line else { break };
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let value: Value = match serde_json::from_str(trimmed) {
+            Ok(value) => value,
+            Err(_) => continue,
+        };
+        if let Some(id) = value.get("id").and_then(Value::as_u64) {
+            let waiting = host.pending.lock().unwrap_or_else(PoisonError::into_inner).remove(&id);
+            if let Some(tx) = waiting {
+                let _ = tx.send(value);
+                continue;
+            }
+        }
+        let frames = {
+            let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.on_host_push(&value);
+            state.take_frames()
+        };
+        deliver(frames);
+    }
+    eprintln!("helmr-t3shim: helmr-host connection closed");
+}
+
+fn deliver(frames: Vec<(mpsc::Sender<Value>, Value)>) {
+    for (tx, frame) in frames {
+        let _ = tx.send(frame);
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// HTTP + WebSocket transport
+
+struct PrefixedStream {
+    prefix: Cursor<Vec<u8>>,
+    inner: TcpStream,
+}
+
+impl Read for PrefixedStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let n = self.prefix.read(buf)?;
+        if n > 0 { Ok(n) } else { self.inner.read(buf) }
+    }
+}
+
+impl Write for PrefixedStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn percent_decode(text: &str) -> String {
+    let bytes = text.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        if bytes[index] == b'%' && index + 2 < bytes.len() {
+            if let Ok(byte) = u8::from_str_radix(&text[index + 1..index + 3], 16) {
+                out.push(byte);
+                index += 3;
+                continue;
+            }
+        }
+        out.push(bytes[index]);
+        index += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
+    haystack.windows(needle.len()).position(|window| window == needle)
+}
+
+fn respond_json(stream: &mut TcpStream, status: &str, body: &Value) {
+    let body = body.to_string();
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = stream.flush();
+}
+
+fn respond_text(stream: &mut TcpStream, status: &str, body: &str) {
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+        body.len(),
+        body
+    );
+    let _ = stream.flush();
+}
+
+fn base64_encode(bytes: &[u8]) -> String {
+    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = *chunk.get(1).unwrap_or(&0) as u32;
+        let b2 = *chunk.get(2).unwrap_or(&0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(TABLE[((triple >> 18) & 63) as usize] as char);
+        out.push(TABLE[((triple >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 { TABLE[((triple >> 6) & 63) as usize] as char } else { '=' });
+        out.push(if chunk.len() > 2 { TABLE[(triple & 63) as usize] as char } else { '=' });
+    }
+    out
+}
+
+fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
+    let clean: Vec<u8> = text.bytes().filter(|byte| !byte.is_ascii_whitespace()).collect();
+    if clean.len() % 4 != 0 {
+        return Err("invalid base64 length".into());
+    }
+    let value = |byte: u8| -> Result<u8, String> {
+        match byte {
+            b'A'..=b'Z' => Ok(byte - b'A'),
+            b'a'..=b'z' => Ok(byte - b'a' + 26),
+            b'0'..=b'9' => Ok(byte - b'0' + 52),
+            b'+' => Ok(62),
+            b'/' => Ok(63),
+            _ => Err("invalid base64 character".into()),
+        }
+    };
+    let mut out = Vec::with_capacity(clean.len() / 4 * 3);
+    for chunk in clean.chunks_exact(4) {
+        let a = value(chunk[0])? as u32;
+        let b = value(chunk[1])? as u32;
+        let c = if chunk[2] == b'=' { 0 } else { value(chunk[2])? as u32 };
+        let d = if chunk[3] == b'=' { 0 } else { value(chunk[3])? as u32 };
+        let triple = (a << 18) | (b << 12) | (c << 6) | d;
+        out.push(((triple >> 16) & 255) as u8);
+        if chunk[2] != b'=' {
+            out.push(((triple >> 8) & 255) as u8);
+        }
+        if chunk[3] != b'=' {
+            out.push((triple & 255) as u8);
+        }
+    }
+    Ok(out)
+}
+
+fn respond_bytes(stream: &mut TcpStream, status: &str, mime: &str, bytes: &[u8]) {
+    let _ = write!(
+        stream,
+        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
+        bytes.len()
+    );
+    let _ = stream.write_all(bytes);
+    let _ = stream.flush();
+}
+
+const MAX_HTTP_REQUEST: usize = 12 * 1024 * 1024;
+
+fn handle_http(
+    mut stream: TcpStream,
+    state: Arc<Mutex<ShimState>>,
+    host: Arc<Host>,
+) -> std::io::Result<()> {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 4096];
+    let head_end = loop {
+        let n = stream.read(&mut tmp)?;
+        if n == 0 {
+            return Ok(());
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if let Some(at) = find_subsequence(&buf, b"\r\n\r\n") {
+            break at + 4;
+        }
+        if buf.len() > 64 * 1024 {
+            return Ok(());
+        }
+    };
+    let head = String::from_utf8_lossy(&buf[..head_end]).into_owned();
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next().unwrap_or_default();
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or_default().to_ascii_uppercase();
+    let target = parts.next().unwrap_or_default();
+    let path = target.split('?').next().unwrap_or(target);
+    let mut headers: HashMap<String, String> = HashMap::new();
+    for line in lines {
+        if let Some((key, value)) = line.split_once(':') {
+            headers.insert(key.trim().to_ascii_lowercase(), value.trim().to_string());
+        }
+    }
+    let content_length: usize =
+        headers.get("content-length").and_then(|value| value.parse().ok()).unwrap_or(0);
+    let total = head_end + content_length;
+    while buf.len() < total {
+        let n = stream.read(&mut tmp)?;
+        if n == 0 {
+            break;
+        }
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.len() > MAX_HTTP_REQUEST {
+            respond_text(&mut stream, "413 Payload Too Large", "request too large");
+            return Ok(());
+        }
+    }
+
+    let upgrade =
+        headers.get("upgrade").is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
+    if path == "/ws" && upgrade {
+        let _ = stream.set_read_timeout(None);
+        let prefixed = PrefixedStream { prefix: Cursor::new(buf), inner: stream };
+        match tungstenite::accept(prefixed) {
+            Ok(websocket) => {
+                let client_id = {
+                    let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+                    state.register_client()
+                };
+                eprintln!("helmr-t3shim: websocket client {client_id} connected");
+                let result = websocket_loop(websocket, client_id, Arc::clone(&state), host);
+                {
+                    let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+                    state.clients.retain(|client| client.id != client_id);
+                }
+                eprintln!("helmr-t3shim: websocket client {client_id} closed");
+                return result;
+            }
+            Err(error) => {
+                eprintln!("helmr-t3shim: websocket handshake failed: {error}");
+                return Ok(());
+            }
+        }
+    }
+
+    match (method.as_str(), path) {
+        ("GET", "/.well-known/t3/environment") => {
+            respond_json(
+                &mut stream,
+                "200 OK",
+                &json!({
+                    "environmentId": ENV_ID,
+                    "label": "Helmr Host",
+                    "orchestrationProtocolVersion": 2
+                }),
+            );
+        }
+        ("POST", "/oauth/token") => {
+            let token = state.lock().unwrap_or_else(PoisonError::into_inner).token.clone();
+            respond_json(
+                &mut stream,
+                "200 OK",
+                &json!({ "access_token": token, "token_type": "Bearer", "expires_in": 3600 }),
+            );
+        }
+        ("POST", "/api/auth/websocket-ticket") => {
+            respond_json(&mut stream, "200 OK", &json!({ "ticket": "helmr-ticket" }));
+        }
+        ("GET", "/.well-known/t3/desktop-readiness") => {
+            respond_text(&mut stream, "200 OK", "helmr");
+        }
+        ("POST", path) if path.starts_with("/helmr/attachments/") && path.ends_with("/upload") => {
+            let id = percent_decode(
+                path.trim_start_matches("/helmr/attachments/").trim_end_matches("/upload"),
+            );
+            let pending = state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pending_attachments
+                .get(&id)
+                .cloned();
+            let Some(pending) = pending else {
+                respond_text(&mut stream, "404 Not Found", "unknown attachment upload");
+                return Ok(());
+            };
+            let body_end = total.min(buf.len());
+            let body = &buf[head_end..body_end];
+            eprintln!(
+                "helmr-t3shim: attachment upload id={id} bytes={} mime={}",
+                body.len(),
+                pending["mimeType"].as_str().unwrap_or("")
+            );
+            let request = json!({
+                "type": "attachment_put",
+                "attachmentId": id,
+                "name": pending.get("name").cloned().unwrap_or(json!("image")),
+                "mimeType": pending.get("mimeType").cloned().unwrap_or(json!("image/png")),
+                "dataBase64": base64_encode(body),
+            });
+            match host.call(request) {
+                Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {
+                    state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .pending_attachments
+                        .remove(&id);
+                    respond_text(&mut stream, "200 OK", "ok");
+                }
+                Ok(reply) => {
+                    let message = reply
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("attachment upload was rejected");
+                    eprintln!("helmr-t3shim: attachment upload rejected id={id} error={message}");
+                    respond_text(&mut stream, "400 Bad Request", message);
+                }
+                Err(error) => {
+                    eprintln!("helmr-t3shim: attachment upload host error id={id}: {error}");
+                    respond_text(&mut stream, "502 Bad Gateway", &error);
+                }
+            }
+        }
+        ("POST", "/api/pull-requests/diff") => {
+            let body_end = total.min(buf.len());
+            let body = &buf[head_end..body_end];
+            let payload: Value = match serde_json::from_slice(body) {
+                Ok(payload) => payload,
+                Err(error) => {
+                    respond_json(
+                        &mut stream,
+                        "400 Bad Request",
+                        &json!({ "detail": format!("invalid PR diff request: {error}") }),
+                    );
+                    return Ok(());
+                }
+            };
+            let mut request = payload;
+            request["type"] = json!("github_pr_diff");
+            match host.call(request) {
+                Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {
+                    let page = build_pr_diff_page(&reply);
+                    eprintln!(
+                        "helmr-t3shim: PR diff ok repo={} patch_bytes={} truncated={}",
+                        reply["repository"].as_str().unwrap_or(""),
+                        page["patch"].as_str().map_or(0, str::len),
+                        page["truncated"]
+                    );
+                    respond_json(&mut stream, "200 OK", &page);
+                }
+                Ok(reply) => {
+                    let message = reply
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("The pull request diff could not be read.");
+                    let reason =
+                        reply.get("reason").and_then(Value::as_str).unwrap_or("operation-failed");
+                    eprintln!("helmr-t3shim: PR diff failed reason={reason} message={message}");
+                    respond_json(
+                        &mut stream,
+                        "502 Bad Gateway",
+                        &json!({ "detail": message, "message": message, "reason": reason }),
+                    );
+                }
+                Err(error) => {
+                    eprintln!("helmr-t3shim: PR diff host error: {error}");
+                    respond_json(
+                        &mut stream,
+                        "502 Bad Gateway",
+                        &json!({ "detail": error, "message": error }),
+                    );
+                }
+            }
+        }
+        ("GET", path) if path.starts_with("/helmr/attachments/") && path.ends_with("/content") => {
+            let id = percent_decode(
+                path.trim_start_matches("/helmr/attachments/").trim_end_matches("/content"),
+            );
+            match host.call(json!({ "type": "attachment_get", "attachmentId": id })) {
+                Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {
+                    let mime = reply["mimeType"].as_str().unwrap_or("application/octet-stream");
+                    match reply["dataBase64"].as_str().map(base64_decode) {
+                        Some(Ok(bytes)) => respond_bytes(&mut stream, "200 OK", mime, &bytes),
+                        _ => {
+                            respond_text(&mut stream, "500 Internal Server Error", "bad image data")
+                        }
+                    }
+                }
+                _ => respond_text(&mut stream, "404 Not Found", "attachment not found"),
+            }
+        }
+        ("GET", path)
+            if path.starts_with("/api/orchestration/threads/") && path.ends_with("/history") =>
+        {
+            let rest = &path["/api/orchestration/threads/".len()..];
+            let thread_segment = rest.strip_suffix("/history").unwrap_or(rest);
+            let thread_id = percent_decode(thread_segment);
+            let query = target.split_once('?').map(|(_, query)| query).unwrap_or("");
+            let cursor = query.split('&').find_map(|pair| {
+                let (key, value) = pair.split_once('=')?;
+                (key == "cursor").then(|| percent_decode(value))
+            });
+            let state = state.lock().unwrap_or_else(PoisonError::into_inner);
+            let page = state.history_page(&thread_id, cursor.as_deref(), HISTORY_WINDOW);
+            drop(state);
+            eprintln!(
+                "helmr-t3shim: history thread={thread_id} cursor={} items={} next={} more={}",
+                cursor.as_deref().unwrap_or("-"),
+                page["items"].as_array().map_or(0, Vec::len),
+                page["nextCursor"].as_str().unwrap_or("-"),
+                page["hasMoreHistory"].as_bool().unwrap_or(false)
+            );
+            respond_json(&mut stream, "200 OK", &page);
+        }
+        _ => {
+            respond_text(&mut stream, "404 Not Found", "helmr-t3shim: not found");
+        }
+    }
+    Ok(())
+}
+
+fn websocket_loop(
+    mut websocket: tungstenite::WebSocket<PrefixedStream>,
+    client_id: u64,
+    state: Arc<Mutex<ShimState>>,
+    host: Arc<Host>,
+) -> std::io::Result<()> {
+    let (tx, rx) = mpsc::channel::<Value>();
+    {
+        let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(client) = state.clients.iter_mut().find(|client| client.id == client_id) {
+            client.tx = Some(tx);
+        }
+    }
+    if let Some(inner) = match websocket.get_mut() {
+        PrefixedStream { inner, .. } => Some(inner),
+    } {
+        let _ = inner.set_read_timeout(Some(Duration::from_millis(25)));
+    }
+    let mut outbound: Vec<Value> = Vec::new();
+    let flush =
+        |websocket: &mut tungstenite::WebSocket<PrefixedStream>, frames: &mut Vec<Value>| -> bool {
+            while let Some(frame) = frames.pop() {
+                if websocket.write(Message::text(frame.to_string())).is_err() {
+                    return false;
+                }
+            }
+            if websocket.flush().is_err() {
+                return false;
+            }
+            true
+        };
+    loop {
+        while let Ok(frame) = rx.try_recv() {
+            outbound.push(frame);
+        }
+        outbound.reverse();
+        if !flush(&mut websocket, &mut outbound) {
+            break;
+        }
+        match websocket.read() {
+            Ok(Message::Text(text)) => {
+                let value: Value = match serde_json::from_str(text.as_str()) {
+                    Ok(value) => value,
+                    Err(error) => {
+                        eprintln!("helmr-t3shim: invalid rpc json: {error}");
+                        continue;
+                    }
+                };
+                let mut frames = handle_rpc(&value, client_id, &state, &host);
+                frames.reverse();
+                outbound.extend(frames);
+                if !flush(&mut websocket, &mut outbound) {
+                    break;
+                }
+            }
+            Ok(Message::Close(_)) => break,
+            Ok(_) => {}
+            Err(tungstenite::Error::Io(error))
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) => {}
+            Err(error) => {
+                eprintln!("helmr-t3shim: websocket read ended: {error}");
+                break;
+            }
+        }
+    }
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------------------------
+// RPC dispatch
+
+fn handle_rpc(
+    message: &Value,
+    client_id: u64,
+    state: &Mutex<ShimState>,
+    host: &Arc<Host>,
+) -> Vec<Value> {
+    match message.get("_tag").and_then(Value::as_str) {
+        Some("Request") => {
+            let id = message
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .or_else(|| message.get("id").and_then(Value::as_u64).map(|n| n.to_string()))
+                .unwrap_or_else(|| "0".into());
+            let method = message.get("tag").and_then(Value::as_str).unwrap_or("").to_string();
+            let payload = message.get("payload").cloned().unwrap_or(Value::Null);
+            handle_request(id, method, payload, client_id, state, host)
+        }
+        Some("Interrupt") => {
+            let request_id =
+                message.get("requestId").and_then(Value::as_str).map(str::to_owned).or_else(|| {
+                    message.get("requestId").and_then(Value::as_u64).map(|n| n.to_string())
+                });
+            if let Some(request_id) = request_id {
+                let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(client) = state.clients.iter_mut().find(|it| it.id == client_id) {
+                    client.subs.retain(|sub| sub.request_id != request_id);
+                }
+            }
+            Vec::new()
+        }
+        Some("Ping") => vec![json!({ "_tag": "Pong" })],
+        _ => Vec::new(),
+    }
+}
+
+fn exit_success(id: &str, value: Value) -> Value {
+    json!({
+        "_tag": "Exit",
+        "requestId": id,
+        "exit": { "_tag": "Success", "value": value }
+    })
+}
+
+fn exit_failure(id: &str, message: &str) -> Value {
+    json!({
+        "_tag": "Exit",
+        "requestId": id,
+        "exit": { "_tag": "Failure", "cause": [{ "_tag": "Fail", "error": { "message": message } }] }
+    })
+}
+
+fn exit_failure_fields(id: &str, error: &Value) -> Value {
+    let mut error = error.clone();
+    if let Value::Object(map) = &mut error {
+        map.remove("type");
+    }
+    json!({
+        "_tag": "Exit",
+        "requestId": id,
+        "exit": { "_tag": "Failure", "cause": [{ "_tag": "Fail", "error": error }] }
+    })
+}
+
+fn forward_payload(kind: &str, payload: &Value) -> Value {
+    let mut request = json!({ "type": kind });
+    if let (Value::Object(request), Value::Object(payload)) = (&mut request, payload) {
+        for (key, value) in payload {
+            request.insert(key.clone(), value.clone());
+        }
+        request.insert("type".into(), json!(kind));
+    }
+    request
+}
+
+fn host_result(id: &str, result: Result<Value, String>) -> Vec<Value> {
+    match result {
+        Ok(reply) if reply.get("type").and_then(Value::as_str) == Some("workspace_error") => {
+            vec![exit_failure_fields(id, &reply)]
+        }
+        Ok(reply) => vec![exit_success(id, reply)],
+        Err(error) => vec![exit_failure_fields(
+            id,
+            &json!({
+                "failure": "operation_failed",
+                "operation": "workspace",
+                "message": error,
+            }),
+        )],
+    }
+}
+
+fn push_sub_event(state: &Mutex<ShimState>, matches: impl Fn(&SubKind) -> bool, event: Value) {
+    let state = state.lock().unwrap_or_else(PoisonError::into_inner);
+    for client in &state.clients {
+        let Some(tx) = &client.tx else { continue };
+        for sub in &client.subs {
+            if matches(&sub.kind) {
+                let _ = tx.send(chunk(&sub.request_id, vec![event.clone()]));
+            }
+        }
+    }
+}
+
+fn refresh_vcs(state: &Mutex<ShimState>, host: &Arc<Host>, cwd: Option<&str>) -> Value {
+    let mut request = json!({ "type": "git_status" });
+    if let Some(cwd) = cwd.filter(|cwd| !cwd.trim().is_empty()) {
+        request["cwd"] = json!(cwd);
+    }
+    match host.call(request) {
+        Ok(reply) => {
+            let local = reply["local"].clone();
+            let remote = reply.get("remote").cloned().unwrap_or(Value::Null);
+            push_sub_event(
+                state,
+                |kind| matches!(kind, SubKind::Vcs),
+                json!({ "_tag": "localUpdated", "local": local.clone() }),
+            );
+            push_sub_event(
+                state,
+                |kind| matches!(kind, SubKind::Vcs),
+                json!({ "_tag": "remoteUpdated", "remote": remote }),
+            );
+            local
+        }
+        Err(error) => {
+            eprintln!("helmr-t3shim: vcs refresh failed: {error}");
+            Value::Null
+        }
+    }
+}
+
+fn refresh_catalog(state: &Mutex<ShimState>, host: &Arc<Host>) {
+    match host.call(json!({ "type": "provider_catalog" })) {
+        Ok(reply) => {
+            let providers =
+                reply.get("providers").and_then(Value::as_array).cloned().unwrap_or_default();
+            let error = reply.get("error").and_then(Value::as_str).map(str::to_string);
+            let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.provider_catalog = providers;
+            state.catalog_error = error;
+            if let Some(provider) = reply
+                .get("defaultProvider")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+            {
+                state.default_provider = provider.to_string();
+            }
+            if let Some(model) =
+                reply.get("defaultModel").and_then(Value::as_str).filter(|value| !value.is_empty())
+            {
+                state.default_model = model.to_string();
+                state.model = model.to_string();
+            }
+            if let Some(mode) =
+                reply.get("runtimeMode").and_then(Value::as_str).filter(|value| !value.is_empty())
+            {
+                state.default_runtime_mode = mode.to_string();
+            }
+            eprintln!(
+                "helmr-t3shim: provider catalog providers={} models={} default={}/{} runtimeMode={} error={:?}",
+                state.provider_catalog.len(),
+                state
+                    .provider_catalog
+                    .iter()
+                    .map(|provider| provider
+                        .get("models")
+                        .and_then(Value::as_array)
+                        .map_or(0, Vec::len))
+                    .sum::<usize>(),
+                state.default_provider,
+                state.default_model,
+                state.default_runtime_mode,
+                state.catalog_error,
+            );
+        }
+        Err(error) => {
+            eprintln!("helmr-t3shim: provider catalog failed: {error}");
+            let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.provider_catalog.clear();
+            state.catalog_error = Some(error);
+        }
+    }
+}
+
+fn helmr_machines_summary(reply: &Value) -> Value {
+    let machines = reply.get("machines").and_then(Value::as_array);
+    let online = machines
+        .map(|list| {
+            list.iter()
+                .filter(|machine| {
+                    matches!(
+                        machine.get("state").and_then(Value::as_str),
+                        Some("online" | "connected")
+                    )
+                })
+                .count()
+        })
+        .unwrap_or(0);
+    json!({
+        "total": machines.map_or(0, Vec::len),
+        "online": online,
+        "source": "hc machine ls --json",
+        "checkedAt": now_ms(),
+    })
+}
+
+fn publish_helmr_machines(state: &Mutex<ShimState>, summary: Value) {
+    {
+        let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+        state.helmr_machines = Some(summary.clone());
+    }
+    push_sub_event(
+        state,
+        |kind| matches!(kind, SubKind::Config),
+        json!({ "type": "discoveryUpdated", "payload": { "helmrMachines": summary } }),
+    );
+}
+
+fn hc_machine_card(machine: &Value) -> Value {
+    let state = machine.get("state").and_then(Value::as_str).unwrap_or("unknown");
+    let lower = state.to_ascii_lowercase();
+    let (status, error) = if lower == "connected" || lower == "online" {
+        ("online", machine.get("why").and_then(Value::as_str).map(str::to_string))
+    } else if lower.contains("connect") || lower.contains("start") {
+        ("connecting", machine.get("why").and_then(Value::as_str).map(str::to_string))
+    } else {
+        let why = machine
+            .get("why")
+            .and_then(Value::as_str)
+            .filter(|text| !text.trim().is_empty())
+            .map(str::to_string);
+        ("offline", why)
+    };
+    let raw_id = machine.get("id").and_then(Value::as_str).unwrap_or("machine");
+    let id = if raw_id == "local" || raw_id.is_empty() {
+        format!("hc-{raw_id}")
+    } else {
+        raw_id.to_string()
+    };
+    let label = machine.get("name").and_then(Value::as_str).unwrap_or("Machine");
+    let host = machine
+        .get("host")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(label);
+    json!({
+        "id": id,
+        "kind": "remote",
+        "label": label,
+        "hostname": host,
+        "status": status,
+        "error": error,
+        "agentVersion": machine.get("version").cloned().unwrap_or(Value::Null),
+        "t3Version": Value::Null,
+        "kernel": Value::Null,
+        "osName": Value::Null,
+        "snapshot": Value::Null,
+        "slow": Value::Null,
+        "pressure": Value::Null,
+        "latencyMs": Value::Null,
+        "tailscale": Value::Null,
+        "connectionState": state,
+        "sinceMs": machine.get("sinceMs").cloned().unwrap_or(Value::Null),
+    })
+}
+
+fn local_device_card(reply: &Value) -> Option<Value> {
+    let local = reply.get("local").filter(|value| value.is_object())?;
+    let snapshot = local.get("snapshot").filter(|value| value.is_object())?.clone();
+    let label = local
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or("This computer");
+    let host = local
+        .get("host")
+        .and_then(Value::as_str)
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or(label);
+    Some(json!({
+        "id": "local",
+        "kind": "local",
+        "label": label,
+        "hostname": host,
+        "status": "online",
+        "error": Value::Null,
+        "agentVersion": Value::Null,
+        "osName": local.get("osName").cloned().unwrap_or(Value::Null),
+        "kernel": Value::Null,
+        "t3Version": local.get("version").cloned().unwrap_or(Value::Null),
+        "snapshot": snapshot,
+        "slow": Value::Null,
+        "pressure": Value::Null,
+        "latencyMs": Value::Null,
+        "tailscale": Value::Null,
+        "connectionState": Value::Null,
+        "sinceMs": Value::Null,
+    }))
+}
+
+fn paired_device_card(device: &Value) -> Option<Value> {
+    let id = device.get("id").and_then(Value::as_str).filter(|id| !id.is_empty())?;
+    let state = device.get("state").and_then(Value::as_str).unwrap_or("offline");
+    let label = device
+        .get("name")
+        .and_then(Value::as_str)
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or("HelmR device");
+    let status = match state {
+        "connected" => "online",
+        "connecting" | "reconnecting" => "connecting",
+        _ => "offline",
+    };
+    let snapshot = if state == "connected" {
+        device.get("telemetry").filter(|value| value.is_object()).cloned().unwrap_or(Value::Null)
+    } else {
+        Value::Null
+    };
+    Some(json!({
+        "id": format!("lan-{id}"),
+        "kind": "lan",
+        "label": label,
+        "hostname": label,
+        "status": status,
+        "error": Value::Null,
+        "agentVersion": Value::Null,
+        "t3Version": device.get("version").cloned().unwrap_or(Value::Null),
+        "kernel": Value::Null,
+        "osName": device.get("osName").cloned().unwrap_or(Value::Null),
+        "snapshot": snapshot,
+        "slow": Value::Null,
+        "pressure": Value::Null,
+        "latencyMs": device.get("latencyMs").cloned().unwrap_or(Value::Null),
+        "tailscale": Value::Null,
+        "connectionState": state,
+        "sinceMs": Value::Null,
+        "lastSeenMs": device.get("lastSeen").cloned().unwrap_or(Value::Null),
+        "address": device.get("address").cloned().unwrap_or(Value::Null),
+    }))
+}
+
+fn machines_cards_event_with_devices(reply: &Value, devices: &Value) -> Value {
+    let mut cards: Vec<Value> = Vec::new();
+    if let Some(local) = local_device_card(reply) {
+        cards.push(local);
+    }
+    if let Some(paired) = devices.get("devices").and_then(Value::as_array) {
+        cards.extend(paired.iter().filter_map(paired_device_card));
+    }
+    if let Some(machines) = reply.get("machines").and_then(Value::as_array) {
+        cards.extend(machines.iter().map(hc_machine_card));
+    }
+    json!({
+        "type": "cards",
+        "cards": cards,
+        "history": {},
+        "remoteOnly": true,
+    })
+}
+
+fn chunk(id: &str, values: Vec<Value>) -> Value {
+    json!({ "_tag": "Chunk", "requestId": id, "values": values })
+}
+
+const DORI_BOT_ID: &str = "dori";
+const DORI_THREAD_ID: &str = "bot-dori";
+
+/// Builds the real T3 bot record for the Dori adapter from host-reported Dori state.
+fn build_dori_bot(reply: &Value, state: &ShimState) -> Value {
+    let dori = reply.get("dori").cloned().unwrap_or_else(|| json!({}));
+    let lanes = dori.get("lanes").and_then(|v| v.get("open")).and_then(Value::as_u64).unwrap_or(0);
+    let backlog =
+        dori.get("backlog").and_then(|v| v.get("open")).and_then(Value::as_u64).unwrap_or(0);
+    let approvals =
+        dori.get("approvals").and_then(|v| v.get("pending")).and_then(Value::as_u64).unwrap_or(0);
+    let at = reply.get("updatedAt").and_then(Value::as_u64).unwrap_or_else(now_ms);
+    let status_line = format!("{lanes} lanes open · {backlog} backlog · {approvals} approvals");
+    json!({
+        "id": DORI_BOT_ID,
+        "name": "Dori",
+        "pet": "dog",
+        "instructions": "Dori bridge adapter. Status is read from local Dori state.",
+        "antiJobs": "",
+        "threadId": reply.get("threadId").and_then(Value::as_str).unwrap_or(DORI_THREAD_ID),
+        "projectId": state.default_project_id,
+        "folder": state.project_root,
+        "modelSelection": {
+            "instanceId": state.default_provider,
+            "model": state.default_model,
+        },
+        "routineModelSelection": Value::Null,
+        "dailyRunCap": Value::Null,
+        "paused": false,
+        "muted": false,
+        "rememberWholeConversation": true,
+        "watchAll": "off",
+        "voice": Value::Null,
+        "morningBrief": Value::Null,
+        "quietHours": Value::Null,
+        "reasoningLimit": "medium",
+        "createdAt": iso(at),
+        "updatedAt": iso(at),
+        "recentRuns": [],
+        "sessions": [],
+        "formerThreadId": Value::Null,
+        "pendingOks": 0,
+        "runsToday": Value::Null,
+        "replyChoices": Value::Null,
+        "lastReply": { "text": status_line, "at": iso(at) },
+        "notice": Value::Null,
+        "asking": Value::Null,
+    })
+}
+
+/// Converts host numeric millisecond timestamps in an inbound row to T3's ISO wire format.
+fn wire_inbound_row(mut row: Value) -> Value {
+    if let Some(object) = row.as_object_mut() {
+        for key in ["receivedAt", "seenAt", "repliedAt", "doriPushedAt"] {
+            if let Some(ms) = object.get(key).and_then(Value::as_u64) {
+                object.insert(key.into(), json!(iso(ms)));
+            }
+        }
+    }
+    row
+}
+
+fn wire_inbound_list(value: Option<&Value>) -> Vec<Value> {
+    value
+        .and_then(Value::as_array)
+        .map(|rows| rows.iter().cloned().map(wire_inbound_row).collect())
+        .unwrap_or_default()
+}
+
+fn inbound_result_frames(id: &str, reply: Result<Value, String>) -> Vec<Value> {
+    match reply {
+        Ok(value) if value.get("ok").and_then(Value::as_bool) == Some(true) => {
+            vec![exit_success(
+                id,
+                json!({
+                    "item": wire_inbound_row(value.get("item").cloned().unwrap_or(Value::Null)),
+                    "inbound": wire_inbound_list(value.get("inbound")),
+                    "unread": value.get("unread").cloned().unwrap_or(json!(0)),
+                }),
+            )]
+        }
+        Ok(value) => {
+            let message = value
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("inbound action failed")
+                .to_string();
+            vec![exit_failure_fields(
+                id,
+                &json!({
+                    "failure": "operation_failed",
+                    "operation": "inbound",
+                    "message": message,
+                    "item": wire_inbound_row(value.get("item").cloned().unwrap_or(Value::Null)),
+                    "inbound": wire_inbound_list(value.get("inbound")),
+                    "unread": value.get("unread").cloned().unwrap_or(json!(0)),
+                }),
+            )]
+        }
+        Err(error) => vec![exit_failure_fields(
+            id,
+            &json!({
+                "failure": "operation_failed",
+                "operation": "inbound",
+                "message": error,
+            }),
+        )],
+    }
+}
+
+fn github_failure_fields(reply: &Value, operation: &str) -> Value {
+    let message = reply
+        .get("message")
+        .and_then(Value::as_str)
+        .filter(|text| !text.trim().is_empty())
+        .unwrap_or("The GitHub read failed.");
+    let reason = reply.get("reason").and_then(Value::as_str).unwrap_or("operation-failed");
+    json!({
+        "failure": "operation_failed",
+        "operation": operation,
+        "message": message,
+        "detail": message,
+        "reason": reason,
+        "requirement": message,
+    })
+}
+
+fn gh_author(value: &Value) -> Value {
+    let login = value
+        .get("login")
+        .or_else(|| value.get("user").and_then(|v| v.get("login")))
+        .or_else(|| value.get("author").and_then(|v| v.get("login")))
+        .and_then(Value::as_str)
+        .unwrap_or("ghost");
+    let name = value
+        .get("name")
+        .or_else(|| value.get("user").and_then(|v| v.get("name")))
+        .or_else(|| value.get("author").and_then(|v| v.get("name")))
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty());
+    json!({ "login": login, "name": name })
+}
+
+fn gh_labels(value: &Value) -> Vec<Value> {
+    value
+        .as_array()
+        .map(|labels| {
+            labels
+                .iter()
+                .filter_map(|label| {
+                    let name = label.get("name").and_then(Value::as_str)?;
+                    Some(json!({
+                        "name": name,
+                        "color": label.get("color").and_then(Value::as_str),
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn pr_state(value: &str) -> &'static str {
+    match value.to_ascii_uppercase().as_str() {
+        "MERGED" => "merged",
+        "CLOSED" => "closed",
+        _ => "open",
+    }
+}
+
+fn pr_mergeability(value: &str) -> &'static str {
+    match value.to_ascii_uppercase().as_str() {
+        "MERGEABLE" => "mergeable",
+        "CONFLICTING" => "conflicting",
+        _ => "unknown",
+    }
+}
+
+fn pr_review_decision(value: &str) -> Option<&'static str> {
+    match value.to_ascii_uppercase().as_str() {
+        "APPROVED" => Some("approved"),
+        "CHANGES_REQUESTED" => Some("changes-requested"),
+        "REVIEW_REQUIRED" => Some("review-required"),
+        "" => None,
+        _ => None,
+    }
+}
+
+/// T3 checks from a real gh pr view/list statusCheckRollup array.
+fn gh_checks(value: &Value) -> (Vec<Value>, Option<&'static str>) {
+    let mut checks = Vec::new();
+    let mut failed = false;
+    let mut pending = false;
+    if let Some(items) = value.as_array() {
+        for item in items {
+            let name = item
+                .get("name")
+                .or_else(|| item.get("context"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            if name.is_empty() {
+                continue;
+            }
+            let raw_state = item
+                .get("conclusion")
+                .filter(|v| !v.is_null())
+                .or_else(|| item.get("state"))
+                .or_else(|| item.get("status"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_ascii_uppercase();
+            let status = match raw_state.as_str() {
+                "SUCCESS" | "NEUTRAL" | "SKIPPED" => "success",
+                "FAILURE" | "ERROR" | "TIMED_OUT" | "CANCELLED" | "STARTUP_FAILURE" => {
+                    failed = true;
+                    "failure"
+                }
+                "ACTION_REQUIRED" => {
+                    failed = true;
+                    "action-required"
+                }
+                "PENDING" | "QUEUED" | "IN_PROGRESS" | "WAITING" | "REQUESTED" | "EXPECTED" => {
+                    pending = true;
+                    "pending"
+                }
+                "COMPLETED" => "success",
+                _ => {
+                    pending = true;
+                    "pending"
+                }
+            };
+            let url = item
+                .get("detailsUrl")
+                .or_else(|| item.get("details_url"))
+                .or_else(|| item.get("targetUrl"))
+                .or_else(|| item.get("url"))
+                .and_then(Value::as_str);
+            let description =
+                item.get("description").or_else(|| item.get("title")).and_then(Value::as_str);
+            checks.push(json!({
+                "name": name,
+                "status": status,
+                "description": description,
+                "url": url,
+            }));
+        }
+    }
+    let overall = if checks.is_empty() {
+        None
+    } else if failed {
+        Some("failing")
+    } else if pending {
+        Some("pending")
+    } else {
+        Some("passing")
+    };
+    (checks, overall)
+}
+
+fn build_pr_entry(project: &Value, item: &Value) -> Value {
+    let (_, overall) = gh_checks(&item["statusCheckRollup"]);
+    let review = item["reviewDecision"].as_str().unwrap_or("");
+    json!({
+        "provider": "github",
+        "host": "github.com",
+        "projectId": project["projectId"],
+        "repository": project["repository"],
+        "number": item["number"],
+        "title": item["title"],
+        "url": item["url"],
+        "author": gh_author(&item["author"]),
+        "headBranch": item["headRefName"].as_str().unwrap_or(""),
+        "baseBranch": item["baseRefName"].as_str().unwrap_or(""),
+        "state": pr_state(item["state"].as_str().unwrap_or("OPEN")),
+        "isDraft": item["isDraft"].as_bool().unwrap_or(false),
+        "mergeability": pr_mergeability(item["mergeable"].as_str().unwrap_or("UNKNOWN")),
+        "additions": item["additions"].as_i64().unwrap_or(0),
+        "deletions": item["deletions"].as_i64().unwrap_or(0),
+        "createdAt": item["createdAt"].as_str().unwrap_or(""),
+        "updatedAt": item["updatedAt"].as_str().unwrap_or(""),
+        "labels": gh_labels(&item["labels"]),
+        "reviewDecision": pr_review_decision(review),
+        "checksState": overall,
+        "viewerReviewRequested": false,
+    })
+}
+
+fn build_pr_list(reply: &Value) -> Value {
+    let mut entries = Vec::new();
+    let mut project_ids = Vec::new();
+    let mut truncated = false;
+    if let Some(results) = reply["results"].as_array() {
+        for result in results {
+            if let Some(id) = result["projectId"].as_str() {
+                project_ids.push(json!(id));
+            }
+            truncated |= result["truncated"].as_bool().unwrap_or(false);
+            if let Some(items) = result["items"].as_array() {
+                entries.extend(items.iter().map(|item| build_pr_entry(result, item)));
+            }
+        }
+    }
+    let mut errors = Vec::new();
+    if let Some(list) = reply["errors"].as_array() {
+        for error in list {
+            if let Some(id) =
+                error["projectId"].as_str().filter(|id| !project_ids.iter().any(|p| p == id))
+            {
+                project_ids.push(json!(id));
+            }
+            errors.push(json!({
+                "projectTitle": error["projectTitle"].as_str().unwrap_or("workspace"),
+                "message": error["message"].as_str().unwrap_or("GitHub could not be read for this project."),
+                "reason": error["reason"].as_str(),
+            }));
+        }
+    }
+    let providers = if project_ids.is_empty() {
+        Vec::new()
+    } else {
+        vec![json!({
+            "host": "github.com",
+            "kind": "github",
+            "searchesOnHost": true,
+            "actions": [],
+            "projectIds": project_ids,
+            "configured": true,
+        })]
+    };
+    json!({
+        "viewers": {},
+        "providers": providers,
+        "entries": entries,
+        "errors": errors,
+        "truncated": truncated,
+        "nextCursors": {},
+    })
+}
+
+fn build_pr_detail(reply: &Value) -> Value {
+    let data = &reply["data"];
+    let (checks, _) = gh_checks(&data["statusCheckRollup"]);
+    let review = data["reviewDecision"].as_str().unwrap_or("");
+    let merged_by = data["mergedBy"].as_object().map(|_| gh_author(&data["mergedBy"]));
+    json!({
+        "provider": "github",
+        "capabilities": {
+            "diff": true,
+            "comment": false,
+            "actions": [],
+            "mergeMethods": [],
+            "deleteBranch": false,
+            "updateMethods": [],
+            "reactions": false,
+            "review": {"inlineComment": false, "reply": false, "resolve": false, "verdicts": []},
+            "reviewers": {"request": false, "listCandidates": false, "searchCandidates": false},
+            "edit": {"changeRequest": false, "comment": false, "maintainerEdits": false},
+            "stacks": false,
+            "stackActions": false,
+            "stackAutoMerge": false,
+            "labels": false,
+            "artifacts": false
+        },
+        "viewerPermissions": {
+            "stackRebase": false,
+            "actions": [],
+            "comment": false,
+            "resolve": false,
+            "verdicts": [],
+            "requestReviewers": false,
+            "updateMethods": [],
+            "labels": false,
+            "editChangeRequest": false,
+            "maintainerEdits": false,
+            "approvalAdvisory": false
+        },
+        "projectId": reply["projectId"],
+        "workspaceRoot": reply["workspaceRoot"],
+        "repository": reply["repository"],
+        "number": data["number"],
+        "title": data["title"],
+        "body": data["body"],
+        "url": data["url"],
+        "author": gh_author(&data["author"]),
+        "state": pr_state(data["state"].as_str().unwrap_or("OPEN")),
+        "isDraft": data["isDraft"].as_bool().unwrap_or(false),
+        "mergeability": pr_mergeability(data["mergeable"].as_str().unwrap_or("UNKNOWN")),
+        "additions": data["additions"].as_u64().unwrap_or(0),
+        "deletions": data["deletions"].as_u64().unwrap_or(0),
+        "changedFiles": data["changedFiles"].as_u64().unwrap_or(0),
+        "headBranch": data["headRefName"].as_str().unwrap_or(""),
+        "headRepositoryNameWithOwner": data["headRepository"]["nameWithOwner"],
+        "headSha": data["headRefOid"],
+        "baseBranch": data["baseRefName"].as_str().unwrap_or(""),
+        "createdAt": data["createdAt"].as_str().unwrap_or(""),
+        "updatedAt": data["updatedAt"].as_str().unwrap_or(""),
+        "observedAt": iso(now_ms()),
+        "mergedAt": data["mergedAt"],
+        "mergedBy": merged_by,
+        "closedAt": data["closedAt"],
+        "reviewers": [],
+        "labels": gh_labels(&data["labels"]),
+        "checks": checks,
+        "mergeCapabilities": {"merge": false, "squash": false, "rebase": false, "fast-forward": false},
+        "viewer": Value::Null,
+        "baseComparison": "up-to-date",
+        "behindBy": 0,
+        "autoMergeEnabled": false,
+        "unresolvedThreadsBlockMerge": false,
+        "workflowApprovalsRequired": Value::Null,
+        "reviewDecision": pr_review_decision(review),
+        "maintainerCanModify": data["maintainerCanModify"],
+    })
+}
+
+fn build_pr_activity(reply: &Value) -> Value {
+    let data = &reply["data"];
+    let mut comments = Vec::new();
+    if let Some(items) = data["comments"].as_array() {
+        for item in items {
+            comments.push(json!({
+                "id": item["id"].as_str().or_else(|| item["url"].as_str()).unwrap_or("comment"),
+                "kind": "issue-comment",
+                "author": gh_author(&item["author"]),
+                "body": item["body"].as_str().unwrap_or(""),
+                "createdAt": item["createdAt"].as_str().unwrap_or(""),
+                "url": item["url"],
+                "reactions": gh_reactions(&item["reactions"]),
+                "canEdit": false,
+            }));
+        }
+    }
+    let mut latest_reviews = Vec::new();
+    if let Some(items) = data["reviews"].as_array() {
+        for item in items {
+            let state = item["state"].as_str().unwrap_or("COMMENTED");
+            let body = item["body"].as_str().unwrap_or("");
+            if !body.trim().is_empty() {
+                comments.push(json!({
+                    "id": item["id"].as_str().or_else(|| item["url"].as_str()).unwrap_or("review"),
+                    "kind": "review",
+                    "author": gh_author(&item["author"]),
+                    "body": body,
+                    "createdAt": item["submittedAt"].as_str().unwrap_or(""),
+                    "url": item["url"],
+                    "reviewState": state.to_ascii_lowercase().replace('_', "-"),
+                    "reactions": gh_reactions(&item["reactions"]),
+                    "canEdit": false,
+                }));
+            }
+            if state.eq_ignore_ascii_case("APPROVED") {
+                latest_reviews.push(gh_author(&item["author"]));
+            }
+        }
+    }
+    if let Some(items) = data["latestReviews"].as_array() {
+        for item in items {
+            if item["state"].as_str().is_some_and(|s| s.eq_ignore_ascii_case("APPROVED")) {
+                let actor = gh_author(&item["author"]);
+                if !latest_reviews.iter().any(|known| known == &actor) {
+                    latest_reviews.push(actor);
+                }
+            }
+        }
+    }
+    let commits: Vec<Value> = data["commits"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| {
+                    json!({
+                        "oid": item["oid"],
+                        "messageHeadline": item["messageHeadline"].as_str().unwrap_or(""),
+                        "committedDate": item["committedDate"].as_str().unwrap_or(""),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    json!({
+        "currentApprovers": latest_reviews,
+        "author": gh_author(&data["author"]),
+        "reviewers": [],
+        "comments": comments,
+        "commentCount": comments.len(),
+        "commentsTruncated": false,
+        "reviewThreads": build_review_threads(data),
+        "overviewThreads": [],
+        "commits": commits,
+        "reactions": [],
+    })
+}
+
+fn build_pr_checks(reply: &Value) -> Value {
+    let (checks, _) = gh_checks(&reply["data"]["statusCheckRollup"]);
+    json!({
+        "observedAt": iso(now_ms()),
+        "checks": checks,
+        "workflowApprovalsRequired": Value::Null,
+    })
+}
+
+fn issue_state_name(value: &str) -> &'static str {
+    match value.to_ascii_lowercase().as_str() {
+        "closed" => "closed",
+        _ => "open",
+    }
+}
+
+fn issue_category(value: &str) -> &'static str {
+    match value.to_ascii_lowercase().as_str() {
+        "closed" => "closed",
+        _ => "open",
+    }
+}
+
+fn issue_close_reason(value: Option<&str>) -> Option<String> {
+    value
+        .filter(|reason| !reason.is_empty())
+        .map(|reason| reason.to_ascii_lowercase().replace('_', "-"))
+}
+
+fn gh_issue_labels(value: &Value) -> Vec<Value> {
+    value
+        .as_array()
+        .map(|labels| {
+            labels
+                .iter()
+                .filter_map(|label| {
+                    let name = label.get("name").and_then(Value::as_str)?;
+                    Some(json!({
+                        "name": name,
+                        "color": label.get("color").and_then(Value::as_str),
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn gh_reactions(value: &Value) -> Vec<Value> {
+    let Some(object) = value.as_object() else {
+        return Vec::new();
+    };
+    let total = object.get("total_count").and_then(Value::as_u64).unwrap_or(0);
+    if total == 0 {
+        return Vec::new();
+    }
+    [
+        ("+1", "thumbs-up"),
+        ("-1", "thumbs-down"),
+        ("laugh", "laugh"),
+        ("hooray", "hooray"),
+        ("confused", "confused"),
+        ("heart", "heart"),
+        ("rocket", "rocket"),
+        ("eyes", "eyes"),
+    ]
+    .into_iter()
+    .filter_map(|(wire, content)| {
+        let count = object.get(wire).and_then(Value::as_u64).unwrap_or(0);
+        (count > 0).then(|| {
+            json!({
+                "content": content,
+                "count": count,
+                "actors": [],
+                "viewerHasReacted": false,
+            })
+        })
+    })
+    .collect()
+}
+
+fn build_review_threads(data: &Value) -> Vec<Value> {
+    let Some(items) = data["reviewComments"].as_array() else {
+        return Vec::new();
+    };
+    let mut groups: Vec<(String, Vec<&Value>)> = Vec::new();
+    for item in items {
+        let id = item["id"].as_u64().unwrap_or(0);
+        let root = item["in_reply_to_id"].as_u64().unwrap_or(id);
+        let thread_id = format!("review-{root}");
+        match groups.iter_mut().find(|(known, _)| *known == thread_id) {
+            Some((_, comments)) => comments.push(item),
+            None => groups.push((thread_id, vec![item])),
+        }
+    }
+    groups
+        .into_iter()
+        .map(|(id, items)| {
+            let root = items[0];
+            let line = root["line"].as_u64().or_else(|| root["original_line"].as_u64());
+            let outdated = root["line"].is_null() && root["original_line"].as_u64().is_some();
+            let side = match root["side"].as_str().unwrap_or("RIGHT").to_ascii_lowercase().as_str()
+            {
+                "left" => "left",
+                _ => "right",
+            };
+            let comments: Vec<Value> = items
+                .iter()
+                .map(|item| {
+                    json!({
+                        "id": format!("review-comment-{}", item["id"].as_u64().unwrap_or(0)),
+                        "kind": "review-comment",
+                        "author": gh_author(&item["user"]),
+                        "body": item["body"].as_str().unwrap_or(""),
+                        "createdAt": item["created_at"].as_str().unwrap_or(""),
+                        "editedAt": item["updated_at"].as_str(),
+                        "url": item["html_url"],
+                        "path": item["path"],
+                        "reactions": gh_reactions(&item["reactions"]),
+                        "canEdit": false,
+                    })
+                })
+                .collect();
+            json!({
+                "id": id,
+                "path": root["path"].as_str().unwrap_or(""),
+                "line": line,
+                "side": side,
+                "isResolved": false,
+                "isOutdated": outdated,
+                "comments": comments,
+                "commentCount": comments.len(),
+                "nextCommentsCursor": Value::Null,
+                "canResolve": false,
+            })
+        })
+        .collect()
+}
+
+fn gh_people(value: &Value) -> Vec<Value> {
+    value
+        .as_array()
+        .map(|people| {
+            people
+                .iter()
+                .filter_map(|person| {
+                    let login = person.get("login").and_then(Value::as_str)?;
+                    Some(json!({
+                        "login": login,
+                        "name": person.get("name").and_then(Value::as_str).filter(|n| !n.is_empty()),
+                    }))
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn build_issue_summary(project: &Value, item: &Value) -> Value {
+    let number = item["number"].as_u64().unwrap_or(0);
+    let repository = project["repository"].as_str().unwrap_or("");
+    let state = item["state"].as_str().unwrap_or("OPEN");
+    json!({
+        "tracker": "github",
+        "host": "github.com",
+        "scope": repository,
+        "key": number.to_string(),
+        "displayKey": format!("{repository}#{number}"),
+        "title": item["title"].as_str().unwrap_or(""),
+        "url": item["html_url"].as_str().or_else(|| item["url"].as_str()).unwrap_or(""),
+        "author": gh_author(item.get("author").or_else(|| item.get("user")).unwrap_or(&Value::Null)),
+        "state": {
+            "category": issue_category(state),
+            "name": issue_state_name(state),
+            "closeReason": issue_close_reason(item["stateReason"].as_str().or_else(|| item["state_reason"].as_str())),
+        },
+        "createdAt": item["createdAt"].as_str().or_else(|| item["created_at"].as_str()).unwrap_or(""),
+        "updatedAt": item["updatedAt"].as_str().or_else(|| item["updated_at"].as_str()).unwrap_or(""),
+        "closedAt": item["closedAt"].as_str().or_else(|| item["closed_at"].as_str()),
+        "assignees": gh_people(item.get("assignees").unwrap_or(&Value::Null)),
+        "labels": gh_issue_labels(item.get("labels").unwrap_or(&Value::Null)),
+        "commentCount": item["comments"].as_i64().or_else(|| item["comments"].as_array().map(|a| a.len() as i64)).unwrap_or(0),
+    })
+}
+
+fn build_issue_list(reply: &Value) -> Value {
+    let mut entries = Vec::new();
+    let mut scopes = Vec::new();
+    let mut project_ids = Vec::new();
+    let mut next_cursors = serde_json::Map::new();
+    if let Some(results) = reply["results"].as_array() {
+        for result in results {
+            let project_id = result["projectId"].as_str().unwrap_or("");
+            let repository = result["repository"].as_str().unwrap_or("");
+            if !project_ids.iter().any(|id| id == project_id) {
+                project_ids.push(project_id.to_string());
+                if !repository.is_empty() {
+                    scopes.push(json!({
+                        "projectId": project_id,
+                        "tracker": "github",
+                        "host": "github.com",
+                        "scope": repository,
+                    }));
+                }
+            }
+            if let Some(cursor) = result["nextCursor"].as_str().filter(|cursor| !cursor.is_empty())
+            {
+                next_cursors.insert(format!("github.com {}", repository), json!(cursor));
+            }
+            if let Some(items) = result["items"].as_array() {
+                for item in items {
+                    let mut entry = build_issue_summary(result, item);
+                    entry["projectId"] = json!(project_id);
+                    entry["projectTitle"] =
+                        json!(result["projectTitle"].as_str().unwrap_or("workspace"));
+                    entries.push(entry);
+                }
+            }
+        }
+    }
+    let mut errors = Vec::new();
+    if let Some(list) = reply["errors"].as_array() {
+        for error in list {
+            if let (Some(project_id), Some(repository)) = (
+                error["projectId"].as_str(),
+                error["repository"].as_str().filter(|repo| !repo.is_empty()),
+            ) {
+                if !project_ids.iter().any(|id| id == project_id) {
+                    project_ids.push(project_id.to_string());
+                    scopes.push(json!({
+                        "projectId": project_id,
+                        "tracker": "github",
+                        "host": "github.com",
+                        "scope": repository,
+                    }));
+                }
+            }
+            errors.push(json!({
+                "projectId": error["projectId"],
+                "projectTitle": error["projectTitle"].as_str().unwrap_or("workspace"),
+                "message": error["message"].as_str().unwrap_or("GitHub issues could not be read for this project."),
+            }));
+        }
+    }
+    let trackers = if project_ids.is_empty() {
+        Vec::new()
+    } else {
+        vec![json!({
+            "tracker": "github",
+            "host": "github.com",
+            "projectCount": project_ids.len(),
+            "capabilities": {
+                "create": false,
+                "edit": false,
+                "comment": false,
+                "labels": false,
+                "assignees": false,
+                "reactions": false,
+                "templates": false,
+                "search": false,
+                "commentReplies": false,
+            },
+            "configured": true,
+        })]
+    };
+    json!({
+        "trackers": trackers,
+        "entries": entries,
+        "errors": errors,
+        "nextCursors": next_cursors,
+        "scopes": if scopes.is_empty() { Value::Null } else { json!(scopes) },
+    })
+}
+
+fn build_issue_comments(data: &Value) -> Vec<Value> {
+    data["comments"]
+        .as_array()
+        .map(|items| {
+            items
+                .iter()
+                .map(|item| {
+                    json!({
+                        "id": item["id"].as_str().unwrap_or("comment"),
+                        "author": gh_author(&item["author"]),
+                        "body": item["body"].as_str().unwrap_or(""),
+                        "createdAt": item["createdAt"].as_str().unwrap_or(""),
+                        "url": item["url"],
+                        "reactions": gh_reactions(&item["reactions"]),
+                        "internal": false,
+                        "parentId": Value::Null,
+                        "editedAt": Value::Null,
+                        "viewerCanEdit": false,
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn build_issue_detail(reply: &Value) -> Value {
+    let data = &reply["data"];
+    let mut detail = build_issue_summary(reply, data);
+    let comments = build_issue_comments(data);
+    detail["projectId"] = reply["projectId"].clone();
+    detail["projectTitle"] = reply["projectTitle"].clone();
+    detail["writable"] = json!(false);
+    detail["capabilities"] = json!({
+        "create": false,
+        "edit": false,
+        "comment": false,
+        "labels": false,
+        "assignees": false,
+        "reactions": false,
+        "templates": false,
+        "search": false,
+        "commentReplies": false,
+    });
+    detail["viewerPermissions"] = json!({
+        "setState": false,
+        "comment": false,
+        "edit": false,
+        "labels": false,
+        "assignees": false,
+    });
+    detail["states"] = json!([
+        {"category": "open", "name": "open"},
+        {"category": "closed", "name": "closed", "closeReason": "completed"},
+        {"category": "closed", "name": "closed", "closeReason": "not-planned"},
+    ]);
+    detail["body"] = json!(data["body"].as_str().unwrap_or(""));
+    detail["reactions"] = Value::Null;
+    detail["comments"] = json!(comments);
+    detail["commentCount"] = json!(comments.len());
+    detail["commentAudiences"] = json!(false);
+    detail["commentsCursor"] = Value::Null;
+    detail["commentsUnavailable"] = json!(false);
+    detail["events"] = json!([]);
+    detail["linkedPullRequests"] = json!([]);
+    detail["attachments"] = json!([]);
+    detail
+}
+
+fn build_issues_comments(reply: &Value) -> Value {
+    let comments = build_issue_comments(&reply["data"]);
+    json!({ "comments": comments, "nextCursor": Value::Null })
+}
+
+fn build_pr_diff_page(reply: &Value) -> Value {
+    json!({
+        "patch": reply["patch"].as_str().unwrap_or(""),
+        "truncated": reply["truncated"].as_bool().unwrap_or(false),
+        "nextCursor": Value::Null,
+        "omittedFileStats": [],
+        "withheldFilesReadable": false,
+    })
+}
+
+fn handle_request(
+    id: String,
+    method: String,
+    payload: Value,
+    client_id: u64,
+    state: &Mutex<ShimState>,
+    host: &Arc<Host>,
+) -> Vec<Value> {
+    match method.as_str() {
+        "server.probe" => vec![exit_success(&id, json!({}))],
+        "subscribeTerminalMetadata" => {
+            {
+                let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+                state.add_sub(client_id, &id, SubKind::TerminalMetadata);
+            }
+            let terminals = match host.call(json!({ "type": "terminal_list" })) {
+                Ok(reply) => {
+                    reply.get("terminals").and_then(Value::as_array).cloned().unwrap_or_default()
+                }
+                Err(error) => {
+                    eprintln!("helmr-t3shim: terminal_list failed: {error}");
+                    Vec::new()
+                }
+            };
+            let manager = state.lock().unwrap_or_else(PoisonError::into_inner).manager_id.clone();
+            vec![chunk(
+                &id,
+                vec![json!({
+                    "type": "snapshot",
+                    "managerId": manager,
+                    "terminals": terminals,
+                })],
+            )]
+        }
+        "terminal.attach" => {
+            let thread_id =
+                payload.get("threadId").and_then(Value::as_str).unwrap_or("").to_string();
+            let terminal_id =
+                payload.get("terminalId").and_then(Value::as_str).unwrap_or("").to_string();
+            let key = format!("{thread_id}\u{1f}{terminal_id}");
+            {
+                let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+                state.add_sub(
+                    client_id,
+                    &id,
+                    SubKind::Terminal {
+                        thread_id: thread_id.clone(),
+                        terminal_id: terminal_id.clone(),
+                    },
+                );
+                state.pending_terminal.insert(key.clone(), Vec::new());
+            }
+            let request = forward_payload("terminal_attach", &payload);
+            match host.call(request) {
+                Ok(reply) => {
+                    let event = reply.get("event").cloned().unwrap_or(Value::Null);
+                    let buffered = {
+                        let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+                        state.pending_terminal.remove(&key).unwrap_or_default()
+                    };
+                    let resume = payload.get("resume").and_then(Value::as_bool).unwrap_or(false);
+                    let after = payload.get("afterSequence").and_then(Value::as_u64);
+                    let generation =
+                        payload.get("sessionGeneration").and_then(Value::as_str).unwrap_or("");
+                    let snapshot = event.get("snapshot");
+                    let incremental = snapshot
+                        .and_then(|value| value.get("incremental"))
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let history = snapshot
+                        .and_then(|value| value.get("history"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    let sequence =
+                        snapshot.and_then(|value| value.get("sequence")).and_then(Value::as_u64);
+                    eprintln!(
+                        "helmr-t3shim: terminal attach thread={thread_id} terminal={terminal_id} resume={resume} after={after:?} generation={generation:?} incremental={incremental} snapshotSequence={sequence:?} historyChars={} historyHasBefore={}",
+                        history.chars().count(),
+                        history.contains("HELMR_M14_BEFORE"),
+                    );
+                    let mut frames = vec![chunk(&id, vec![event])];
+                    for event in buffered {
+                        frames.push(chunk(&id, vec![event]));
+                    }
+                    frames
+                }
+                Err(error) => {
+                    let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+                    state.pending_terminal.remove(&key);
+                    if let Some(client) = state.clients.iter_mut().find(|it| it.id == client_id) {
+                        client.subs.retain(|sub| {
+                            !matches!(
+                                &sub.kind,
+                                SubKind::Terminal { thread_id: t, terminal_id: id }
+                                    if t == &thread_id && id == &terminal_id
+                            )
+                        });
+                    }
+                    eprintln!(
+                        "helmr-t3shim: terminal attach failed thread={thread_id} terminal={terminal_id}: {error}"
+                    );
+                    vec![exit_failure_fields(
+                        &id,
+                        &json!({
+                            "failure": "operation_failed",
+                            "operation": "terminal",
+                            "message": error,
+                        }),
+                    )]
+                }
+            }
+        }
+        "terminal.write" | "terminal.resize" | "terminal.close" => {
+            let host_kind = match method.as_str() {
+                "terminal.write" => "terminal_write",
+                "terminal.resize" => "terminal_resize",
+                _ => "terminal_close",
+            };
+            let request = forward_payload(host_kind, &payload);
+            match host.call(request) {
+                Ok(_) => {
+                    eprintln!("helmr-t3shim: {method} ok");
+                    vec![exit_success(&id, json!({ "ok": true }))]
+                }
+                Err(error) => {
+                    eprintln!("helmr-t3shim: {method} failed: {error}");
+                    vec![exit_failure_fields(
+                        &id,
+                        &json!({
+                            "failure": "operation_failed",
+                            "operation": "terminal",
+                            "message": error,
+                        }),
+                    )]
+                }
+            }
+        }
+        "subscribeServerConfig" => {
+            refresh_catalog(state, host);
+            // Ensure the Dori bot's chat thread exists even for a host started with --no-seed-thread.
+            let _ = host.call(json!({ "type": "dori_status" }));
+            if let Ok(reply) = host.call(json!({ "type": "remote_status" })) {
+                state.lock().unwrap_or_else(PoisonError::into_inner).helmr_machines =
+                    Some(helmr_machines_summary(&reply));
+            }
+            let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.add_sub(client_id, &id, SubKind::Config);
+            let event = state.config_snapshot();
+            vec![chunk(&id, vec![event])]
+        }
+        "subscribeServerLifecycle" => {
+            let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.add_sub(client_id, &id, SubKind::Lifecycle);
+            let root = state.project_root.clone();
+            vec![chunk(
+                &id,
+                vec![json!({
+                    "type": "welcome",
+                    "payload": {
+                        "bootstrapStatus": "ready",
+                        "bootstrapProjectCreated": false,
+                        "bootstrapThreadCreated": false,
+                        "cwd": root
+                    }
+                })],
+            )]
+        }
+        "orchestration.subscribeShell" | "subscribeShell" => {
+            let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.add_sub(client_id, &id, SubKind::Shell);
+            state.seq += 1;
+            let seq = state.seq;
+            let event = state.shell_event(seq);
+            vec![chunk(&id, vec![event])]
+        }
+        "orchestration.subscribeThread" | "subscribeThread" => {
+            let thread_id =
+                payload.get("threadId").and_then(Value::as_str).unwrap_or_default().to_string();
+            let hydrated = state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .threads
+                .get(&thread_id)
+                .is_some_and(|thread| thread.hydrated);
+            if !hydrated {
+                match host.call(json!({ "type": "open_thread", "threadId": thread_id })) {
+                    Ok(reply) => {
+                        let messages =
+                            reply["thread"]["messages"].as_array().cloned().unwrap_or_default();
+                        let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+                        if let Some(thread) = state.threads.get_mut(&thread_id) {
+                            thread.hydrate_from(&messages);
+                        }
+                    }
+                    Err(error) => eprintln!("helmr-t3shim: open_thread failed: {error}"),
+                }
+            }
+            let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+            state.add_sub(client_id, &id, SubKind::Thread(thread_id.clone()));
+            state.detail_seq += 1;
+            let seq = state.detail_seq;
+            let event = match state.threads.get(&thread_id) {
+                Some(thread) => state.detail_event(thread, seq),
+                None => Value::Null,
+            };
+            vec![chunk(&id, vec![event])]
+        }
+        "subscribeMachines" => {
+            let mut state_guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+            state_guard.add_sub(client_id, &id, SubKind::Machines);
+            drop(state_guard);
+            let event = match host.call(json!({ "type": "remote_status" })) {
+                Ok(reply) => {
+                    let devices =
+                        host.call(json!({ "type": "devices_list" })).unwrap_or(Value::Null);
+                    eprintln!(
+                        "helmr-t3shim: remote status source=hc machines={} paired={}",
+                        reply["machines"].as_array().map_or(0, Vec::len),
+                        devices["devices"].as_array().map_or(0, Vec::len)
+                    );
+                    publish_helmr_machines(state, helmr_machines_summary(&reply));
+                    machines_cards_event_with_devices(&reply, &devices)
+                }
+                Err(error) => {
+                    eprintln!("helmr-t3shim: remote status error: {error}");
+                    publish_helmr_machines(
+                        state,
+                        json!({ "total": 0, "online": 0, "error": error }),
+                    );
+                    json!({ "type": "error", "message": error })
+                }
+            };
+            vec![chunk(&id, vec![event])]
+        }
+        "subscribeLinkedMachines" => {
+            let mut state_guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+            state_guard.add_sub(client_id, &id, SubKind::LinkedMachines);
+            vec![chunk(&id, vec![json!({ "type": "links", "links": [] })])]
+        }
+        "machines.refreshStatus" | "machines.refresh" => {
+            match host.call(json!({ "type": "remote_status" })) {
+                Ok(reply) => {
+                    let devices =
+                        host.call(json!({ "type": "devices_list" })).unwrap_or(Value::Null);
+                    eprintln!(
+                        "helmr-t3shim: remote status refresh source=hc machines={} paired={}",
+                        reply["machines"].as_array().map_or(0, Vec::len),
+                        devices["devices"].as_array().map_or(0, Vec::len)
+                    );
+                    publish_helmr_machines(state, helmr_machines_summary(&reply));
+                    push_sub_event(
+                        state,
+                        |kind| matches!(kind, SubKind::Machines),
+                        machines_cards_event_with_devices(&reply, &devices),
+                    );
+                    vec![exit_success(&id, json!({}))]
+                }
+                Err(error) => {
+                    eprintln!("helmr-t3shim: remote status refresh error: {error}");
+                    publish_helmr_machines(
+                        state,
+                        json!({ "total": 0, "online": 0, "error": error }),
+                    );
+                    push_sub_event(
+                        state,
+                        |kind| matches!(kind, SubKind::Machines),
+                        json!({ "type": "error", "message": error }),
+                    );
+                    vec![exit_failure(&id, &error)]
+                }
+            }
+        }
+        "machines.pairStatus"
+        | "machines.pairStart"
+        | "machines.pairCancel"
+        | "machines.pairDiscover"
+        | "machines.pairConnect"
+        | "machines.pairApprove"
+        | "machines.pairReject"
+        | "machines.pairedDevices"
+        | "machines.deviceStatus"
+        | "machines.deviceUnpair" => {
+            let host_kind = match method.as_str() {
+                "machines.pairStatus" => "pair_status",
+                "machines.pairStart" => "pair_start",
+                "machines.pairCancel" => "pair_cancel",
+                "machines.pairDiscover" => "pair_discover",
+                "machines.pairConnect" => "pair_connect",
+                "machines.pairApprove" => "pair_approve",
+                "machines.pairReject" => "pair_reject",
+                "machines.pairedDevices" => "devices_list",
+                "machines.deviceStatus" => "device_status",
+                _ => "device_unpair",
+            };
+            match host.call(forward_payload(host_kind, &payload)) {
+                Ok(reply) => vec![exit_success(&id, reply)],
+                Err(error) => vec![exit_failure(&id, &error)],
+            }
+        }
+        "machines.remove" => {
+            let id_value = payload.get("id").and_then(Value::as_str).unwrap_or("");
+            if id_value.starts_with("lan-") {
+                match host.call(json!({ "type": "device_unpair", "deviceId": id_value })) {
+                    Ok(reply) => vec![exit_success(&id, reply)],
+                    Err(error) => vec![exit_failure(&id, &error)],
+                }
+            } else {
+                vec![exit_failure(&id, "HelmR remote status is read-only in this increment.")]
+            }
+        }
+        "machines.add" | "machines.action" => {
+            vec![exit_failure(&id, "HelmR remote status is read-only in this increment.")]
+        }
+        "subscribeVcsStatus" => {
+            let mut state_guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+            state_guard.add_sub(client_id, &id, SubKind::Vcs);
+            drop(state_guard);
+            let mut status_request = json!({ "type": "git_status" });
+            if let Some(cwd) = payload.get("cwd").and_then(Value::as_str) {
+                status_request["cwd"] = json!(cwd);
+            }
+            let (local, remote) = match host.call(status_request) {
+                Ok(reply) => {
+                    eprintln!(
+                        "helmr-t3shim: vcs status isRepo={} ref={} changed={} remote={}",
+                        reply["local"]["isRepo"],
+                        reply["local"]["refName"],
+                        reply["local"]["workingTree"]["files"].as_array().map_or(0, Vec::len),
+                        reply.get("remote").map(Value::to_string).unwrap_or_else(|| "null".into())
+                    );
+                    (reply["local"].clone(), reply.get("remote").cloned().unwrap_or(Value::Null))
+                }
+                Err(error) => {
+                    eprintln!("helmr-t3shim: git_status failed: {error}");
+                    (
+                        json!({
+                            "isRepo": false,
+                            "hasWorkingTreeChanges": false,
+                            "refName": Value::Null,
+                            "workingTree": { "rootPath": "", "files": [], "filesOmitted": false }
+                        }),
+                        Value::Null,
+                    )
+                }
+            };
+            vec![chunk(&id, vec![json!({ "_tag": "snapshot", "local": local, "remote": remote })])]
+        }
+        "vcs.refreshStatus" => {
+            let mut status_request = json!({ "type": "git_status" });
+            if let Some(cwd) = payload.get("cwd").and_then(Value::as_str) {
+                status_request["cwd"] = json!(cwd);
+            }
+            match host.call(status_request) {
+                Ok(reply) => {
+                    let local = reply["local"].clone();
+                    let remote = reply.get("remote").cloned().unwrap_or(Value::Null);
+                    push_sub_event(
+                        state,
+                        |kind| matches!(kind, SubKind::Vcs),
+                        json!({ "_tag": "localUpdated", "local": local.clone() }),
+                    );
+                    push_sub_event(
+                        state,
+                        |kind| matches!(kind, SubKind::Vcs),
+                        json!({ "_tag": "remoteUpdated", "remote": remote }),
+                    );
+                    vec![exit_success(&id, local)]
+                }
+                Err(error) => vec![exit_failure(&id, &error)],
+            }
+        }
+        "vcs.listRefs" => {
+            let request = forward_payload("git_list_refs", &payload);
+            match host.call(request) {
+                Ok(reply) => vec![exit_success(&id, reply)],
+                Err(error) => vec![exit_failure(&id, &error)],
+            }
+        }
+        "review.getDiffPreview" => {
+            let request = forward_payload("git_diff_preview", &payload);
+            let result = host.call(request);
+            let metadata = payload.get("metadataOnly").and_then(Value::as_bool).unwrap_or(false);
+            let kind = payload.get("sourceKind").and_then(Value::as_str).unwrap_or("");
+            match &result {
+                Ok(reply)
+                    if reply.get("type").and_then(Value::as_str) == Some("workspace_error") =>
+                {
+                    eprintln!(
+                        "helmr-t3shim: diff preview kind={kind} metadataOnly={metadata} error={}",
+                        reply["failure"]
+                    );
+                }
+                Ok(reply) => {
+                    let sources = reply["sources"].as_array();
+                    let files = sources
+                        .and_then(|list| list.first())
+                        .and_then(|source| source["files"].as_array())
+                        .map_or(0, Vec::len);
+                    let diff_bytes = sources
+                        .and_then(|list| list.first())
+                        .and_then(|source| source["diff"].as_str())
+                        .map_or(0, str::len);
+                    eprintln!(
+                        "helmr-t3shim: diff preview kind={kind} metadataOnly={metadata} sources={} files={files} diff_bytes={diff_bytes}",
+                        sources.map_or(0, Vec::len)
+                    );
+                }
+                Err(error) => eprintln!(
+                    "helmr-t3shim: diff preview kind={kind} metadataOnly={metadata} host error: {error}"
+                ),
+            }
+            host_result(&id, result)
+        }
+        "review.getDiffFileContents" => {
+            let request = forward_payload("git_file_contents", &payload);
+            let result = host.call(request);
+            match &result {
+                Ok(reply)
+                    if reply.get("type").and_then(Value::as_str) == Some("workspace_error") =>
+                {
+                    eprintln!("helmr-t3shim: diff file contents error={}", reply["failure"]);
+                }
+                Ok(_) => eprintln!("helmr-t3shim: diff file contents ok"),
+                Err(error) => eprintln!("helmr-t3shim: diff file contents host error: {error}"),
+            }
+            host_result(&id, result)
+        }
+        "review.getBranchCommits" => {
+            let request = json!({
+                "type": "git_branch_commits",
+                "cwd": payload.get("cwd").cloned().unwrap_or(json!("")),
+                "baseRef": payload.get("baseRef").cloned().unwrap_or(Value::Null),
+            });
+            let result = host.call(request);
+            match &result {
+                Ok(reply)
+                    if reply.get("type").and_then(Value::as_str) == Some("workspace_error") =>
+                {
+                    eprintln!("helmr-t3shim: branch commits error={}", reply["failure"]);
+                }
+                Ok(reply) => eprintln!(
+                    "helmr-t3shim: branch commits count={}",
+                    reply["commits"].as_array().map_or(0, Vec::len)
+                ),
+                Err(error) => eprintln!("helmr-t3shim: branch commits host error: {error}"),
+            }
+            host_result(&id, result)
+        }
+        "attachments.createUploadUrl" => {
+            let kind = payload.get("type").and_then(Value::as_str).unwrap_or("");
+            let mime = payload.get("mimeType").and_then(Value::as_str).unwrap_or("");
+            let name = payload.get("name").and_then(Value::as_str).unwrap_or("image");
+            let size = payload.get("sizeBytes").and_then(Value::as_u64).unwrap_or(0);
+            if kind != "image" || !mime.starts_with("image/") {
+                let reason = "HelmR/OmO supports image attachments only; the OmO RPC prompt schema has no generic file attachment field.";
+                eprintln!(
+                    "helmr-t3shim: attachment upload refused kind={kind} mime={mime}: {reason}"
+                );
+                return vec![exit_failure(&id, reason)];
+            }
+            if size > 10 * 1024 * 1024 {
+                return vec![exit_failure(&id, "image attachment exceeds the 10 MiB limit")];
+            }
+            let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+            let attachment_id = format!("att-{}-{}", now_ms(), guard.next_attachment_id);
+            guard.next_attachment_id += 1;
+            guard.pending_attachments.insert(
+                attachment_id.clone(),
+                json!({ "name": name, "mimeType": mime, "sizeBytes": size }),
+            );
+            vec![exit_success(
+                &id,
+                json!({
+                    "attachmentId": attachment_id,
+                    "relativeUrl": format!("/helmr/attachments/{attachment_id}/upload"),
+                }),
+            )]
+        }
+        "attachments.delete" => {
+            let attachment_id =
+                payload.get("attachmentId").and_then(Value::as_str).unwrap_or("").to_string();
+            state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .pending_attachments
+                .remove(&attachment_id);
+            let _ =
+                host.call(json!({ "type": "attachment_delete", "attachmentId": attachment_id }));
+            vec![exit_success(&id, Value::Null)]
+        }
+        "assets.createUrl" => {
+            let resource = payload.get("resource").cloned().unwrap_or(Value::Null);
+            if resource.get("_tag").and_then(Value::as_str) == Some("attachment") {
+                let attachment_id =
+                    resource.get("attachmentId").and_then(Value::as_str).unwrap_or("").to_string();
+                match host.call(json!({
+                    "type": "attachment_get",
+                    "attachmentId": attachment_id,
+                })) {
+                    Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {
+                        return vec![exit_success(
+                            &id,
+                            json!({ "url": format!("/helmr/attachments/{attachment_id}/content") }),
+                        )];
+                    }
+                    _ => {
+                        return vec![exit_failure_fields(
+                            &id,
+                            &json!({
+                                "failure": "not_found",
+                                "operation": "asset",
+                                "message": "image attachment was not found on this host",
+                            }),
+                        )];
+                    }
+                }
+            }
+            vec![exit_success(&id, Value::Null)]
+        }
+        "vcs.stage" | "vcs.unstage" | "vcs.init" => {
+            let (host_type, operation) = match method.as_str() {
+                "vcs.stage" => ("git_stage", "stage"),
+                "vcs.unstage" => ("git_unstage", "unstage"),
+                _ => ("git_init", "init"),
+            };
+            let request = json!({
+                "type": host_type,
+                "cwd": payload.get("cwd").cloned().unwrap_or(json!("")),
+                "paths": payload.get("paths").cloned().unwrap_or(json!([])),
+            });
+            match host.call(request) {
+                Ok(reply)
+                    if reply.get("type").and_then(Value::as_str) == Some("workspace_error") =>
+                {
+                    eprintln!("helmr-t3shim: {operation} error={}", reply["failure"]);
+                    host_result(&id, Ok(reply))
+                }
+                Ok(reply) => {
+                    refresh_vcs(state, host, payload.get("cwd").and_then(Value::as_str));
+                    eprintln!("helmr-t3shim: {operation} ok");
+                    vec![exit_success(&id, reply)]
+                }
+                Err(error) => vec![exit_failure(&id, &error)],
+            }
+        }
+        "pullRequests.list" => {
+            let mut request = payload.clone();
+            request["type"] = json!("github_pr_list");
+            match host.call(request) {
+                Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {
+                    eprintln!(
+                        "helmr-t3shim: pullRequests.list results={} errors={}",
+                        reply["results"].as_array().map_or(0, Vec::len),
+                        reply["errors"].as_array().map_or(0, Vec::len)
+                    );
+                    vec![exit_success(&id, build_pr_list(&reply))]
+                }
+                Ok(reply) => vec![exit_failure_fields(
+                    &id,
+                    &github_failure_fields(&reply, "pullRequests.list"),
+                )],
+                Err(error) => vec![exit_failure(&id, &error)],
+            }
+        }
+        "pullRequests.detail" => {
+            let mut request = payload.clone();
+            request["type"] = json!("github_pr_view");
+            match host.call(request) {
+                Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {
+                    eprintln!(
+                        "helmr-t3shim: pullRequests.detail repo={} number={}",
+                        reply["repository"].as_str().unwrap_or(""),
+                        reply["data"]["number"].as_u64().unwrap_or(0)
+                    );
+                    vec![exit_success(&id, build_pr_detail(&reply))]
+                }
+                Ok(reply) => vec![exit_failure_fields(
+                    &id,
+                    &github_failure_fields(&reply, "pullRequests.detail"),
+                )],
+                Err(error) => vec![exit_failure(&id, &error)],
+            }
+        }
+        "pullRequests.activity" => {
+            let mut request = payload.clone();
+            request["type"] = json!("github_pr_view");
+            match host.call(request) {
+                Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {
+                    vec![exit_success(&id, build_pr_activity(&reply))]
+                }
+                Ok(reply) => vec![exit_failure_fields(
+                    &id,
+                    &github_failure_fields(&reply, "pullRequests.activity"),
+                )],
+                Err(error) => vec![exit_failure(&id, &error)],
+            }
+        }
+        "pullRequests.checks" => {
+            let mut request = payload.clone();
+            request["type"] = json!("github_pr_view");
+            match host.call(request) {
+                Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {
+                    vec![exit_success(&id, build_pr_checks(&reply))]
+                }
+                Ok(reply) => vec![exit_failure_fields(
+                    &id,
+                    &github_failure_fields(&reply, "pullRequests.checks"),
+                )],
+                Err(error) => vec![exit_failure(&id, &error)],
+            }
+        }
+        "pullRequests.stack" => vec![exit_success(&id, Value::Null)],
+        "pullRequests.linkedThreads" => vec![exit_success(&id, json!({ "threads": [] }))],
+        "pullRequests.artifacts" => {
+            vec![exit_success(&id, json!({ "items": [], "hasNextPage": false, "html": null }))]
+        }
+        "pullRequests.filesViewed" => {
+            vec![exit_success(&id, json!({ "files": [], "truncated": false }))]
+        }
+        "pullRequests.invalidate" => vec![exit_success(&id, Value::Null)],
+        "bots.subscribe" => match host.call(json!({ "type": "dori_status" })) {
+            Ok(reply) => {
+                let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+                guard.add_sub(client_id, &id, SubKind::Bots);
+                let bot = build_dori_bot(&reply, &guard);
+                vec![chunk(&id, vec![json!({ "bots": [bot] })])]
+            }
+            Err(error) => {
+                eprintln!("helmr-t3shim: bots.subscribe dori_status failed: {error}");
+                vec![exit_failure(&id, &error)]
+            }
+        },
+        "bots.subscribeLive" => {
+            state.lock().unwrap_or_else(PoisonError::into_inner).add_sub(
+                client_id,
+                &id,
+                SubKind::Bots,
+            );
+            vec![chunk(&id, vec![json!({ "bots": [], "sessions": [] })])]
+        }
+        "bots.subscribeReactions" => {
+            state.lock().unwrap_or_else(PoisonError::into_inner).add_sub(
+                client_id,
+                &id,
+                SubKind::Bots,
+            );
+            vec![chunk(&id, vec![json!([])])]
+        }
+        "botPets.subscribeJobs" => {
+            state.lock().unwrap_or_else(PoisonError::into_inner).add_sub(
+                client_id,
+                &id,
+                SubKind::Bots,
+            );
+            vec![chunk(&id, vec![json!({ "jobs": [] })])]
+        }
+        "scheduledTasks.subscribe" => {
+            state.lock().unwrap_or_else(PoisonError::into_inner).add_sub(
+                client_id,
+                &id,
+                SubKind::Bots,
+            );
+            vec![chunk(&id, vec![json!({ "timeZone": "UTC", "tasks": [] })])]
+        }
+        "botPets.list" => {
+            vec![exit_success(&id, json!({ "custom": [], "overlays": [] }))]
+        }
+        "bots.subscribeHiddenRuns" => {
+            state.lock().unwrap_or_else(PoisonError::into_inner).add_sub(
+                client_id,
+                &id,
+                SubKind::Bots,
+            );
+            vec![chunk(&id, vec![json!({ "whole": [], "prompts": [] })])]
+        }
+        "bots.subscribeMessageReactions" => {
+            state.lock().unwrap_or_else(PoisonError::into_inner).add_sub(
+                client_id,
+                &id,
+                SubKind::Bots,
+            );
+            vec![chunk(&id, vec![json!({ "reactions": [] })])]
+        }
+        "bots.subscribeOkCards" => {
+            state.lock().unwrap_or_else(PoisonError::into_inner).add_sub(
+                client_id,
+                &id,
+                SubKind::Bots,
+            );
+            vec![chunk(&id, vec![json!({ "cards": [] })])]
+        }
+        "bots.subscribeInbound" => {
+            state.lock().unwrap_or_else(PoisonError::into_inner).add_sub(
+                client_id,
+                &id,
+                SubKind::BotsInbound,
+            );
+            match host.call(json!({ "type": "inbound_list" })) {
+                Ok(reply) => vec![chunk(
+                    &id,
+                    vec![json!({
+                        "inbound": wire_inbound_list(reply.get("inbound")),
+                        "unread": reply.get("unread").cloned().unwrap_or(json!(0)),
+                    })],
+                )],
+                Err(error) => {
+                    eprintln!("helmr-t3shim: bots.subscribeInbound failed: {error}");
+                    vec![exit_failure(&id, &error)]
+                }
+            }
+        }
+        "bots.inboundSeen" | "bots.inboundReply" | "bots.inboundIgnore" => {
+            let mut request = payload.clone();
+            request["type"] = json!(match method.as_str() {
+                "bots.inboundSeen" => "inbound_seen",
+                "bots.inboundReply" => "inbound_reply",
+                _ => "inbound_ignore",
+            });
+            if let Some(item_id) = request.get("id").cloned() {
+                request["itemId"] = item_id;
+                if let Some(object) = request.as_object_mut() {
+                    object.remove("id");
+                }
+            }
+            inbound_result_frames(&id, host.call(request))
+        }
+        "bots.activityList" => vec![exit_success(&id, json!({ "entries": [] }))],
+        "bots.artifactsList" => {
+            vec![exit_success(&id, json!({ "root": "", "entries": [], "truncated": false }))]
+        }
+        "bots.memoryList" => vec![exit_success(&id, json!({ "notes": [] }))],
+        "bots.skillsList" => vec![exit_success(&id, json!({ "skills": [] }))],
+        "botSecrets.list" => vec![exit_success(&id, json!({ "secrets": [] }))],
+        "bots.setPaused"
+        | "bots.update"
+        | "bots.clearChat"
+        | "bots.delete"
+        | "bots.startMaker"
+        | "bots.create"
+        | "bots.watchThread"
+        | "bots.stopWatching"
+        | "bots.answerOk"
+        | "bots.retryRun"
+        | "bots.reactToMessage" => {
+            vec![exit_failure(&id, "The Dori bot is a read-only adapter in HelmR.")]
+        }
+        "pullRequests.subscribeRefreshes" => {
+            let mut state_guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+            state_guard.add_sub(client_id, &id, SubKind::Other);
+            vec![chunk(&id, vec![json!({ "revision": 0, "scope": {} })])]
+        }
+        "pullRequests.diffFileContents" => {
+            let mut request = payload.clone();
+            request["type"] = json!("github_pr_file_contents");
+            match host.call(request) {
+                Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {
+                    eprintln!(
+                        "helmr-t3shim: diffFileContents path={} bytes={}",
+                        reply["path"].as_str().unwrap_or(""),
+                        reply["sizeBytes"].as_u64().unwrap_or(0)
+                    );
+                    vec![exit_success(&id, reply)]
+                }
+                Ok(reply) => vec![exit_failure_fields(
+                    &id,
+                    &github_failure_fields(&reply, "pullRequests.diffFileContents"),
+                )],
+                Err(error) => vec![exit_failure(&id, &error)],
+            }
+        }
+        "pullRequests.threadComments" => {
+            vec![exit_success(&id, json!({ "comments": [], "nextCursor": null }))]
+        }
+        "pullRequests.reviewGuide" | "pullRequests.generateReviewGuide" => {
+            vec![exit_failure_fields(
+                &id,
+                &json!({
+                    "failure": "operation_failed",
+                    "operation": "pullRequests.reviewGuide",
+                    "message": "Review guide generation is not available in read-only HelmR mode.",
+                }),
+            )]
+        }
+        "pullRequests.runAction"
+        | "pullRequests.update"
+        | "pullRequests.updateComment"
+        | "pullRequests.setReaction"
+        | "pullRequests.submitReview"
+        | "pullRequests.comment"
+        | "pullRequests.setThreadResolution"
+        | "pullRequests.replyToThread"
+        | "pullRequests.setLabels"
+        | "pullRequests.requestReviewers"
+        | "pullRequests.setFilesViewed" => vec![exit_failure_fields(
+            &id,
+            &json!({
+                "failure": "operation_failed",
+                "operation": "pullRequests",
+                "message": "Mutating pull request actions are disabled in HelmR mode (read-only GitHub).",
+            }),
+        )],
+        "issues.list" => {
+            let mut request = payload.clone();
+            request["type"] = json!("github_issue_list");
+            match host.call(request) {
+                Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {
+                    eprintln!(
+                        "helmr-t3shim: issues.list results={} errors={}",
+                        reply["results"].as_array().map_or(0, Vec::len),
+                        reply["errors"].as_array().map_or(0, Vec::len)
+                    );
+                    vec![exit_success(&id, build_issue_list(&reply))]
+                }
+                Ok(reply) => {
+                    vec![exit_failure_fields(&id, &github_failure_fields(&reply, "issues.list"))]
+                }
+                Err(error) => vec![exit_failure(&id, &error)],
+            }
+        }
+        "issues.detail" => {
+            let mut request = payload.clone();
+            request["type"] = json!("github_issue_detail");
+            match host.call(request) {
+                Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {
+                    eprintln!(
+                        "helmr-t3shim: issues.detail repo={} number={}",
+                        reply["repository"].as_str().unwrap_or(""),
+                        reply["data"]["number"].as_u64().unwrap_or(0)
+                    );
+                    vec![exit_success(&id, build_issue_detail(&reply))]
+                }
+                Ok(reply) => {
+                    vec![exit_failure_fields(&id, &github_failure_fields(&reply, "issues.detail"))]
+                }
+                Err(error) => vec![exit_failure(&id, &error)],
+            }
+        }
+        "issues.comments" => {
+            let mut request = payload.clone();
+            request["type"] = json!("github_issue_comments");
+            match host.call(request) {
+                Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {
+                    vec![exit_success(&id, build_issues_comments(&reply))]
+                }
+                Ok(reply) => vec![exit_failure_fields(
+                    &id,
+                    &github_failure_fields(&reply, "issues.comments"),
+                )],
+                Err(error) => vec![exit_failure(&id, &error)],
+            }
+        }
+        "issues.linkedThreads" => vec![exit_success(&id, json!({ "threads": [] }))],
+        "issues.candidates" => vec![exit_success(
+            &id,
+            json!({ "labels": [], "assignees": [], "assigneeSearch": false, "truncated": false }),
+        )],
+        "issues.templates" => vec![exit_success(
+            &id,
+            json!({ "templates": [], "externalTemplates": [], "blankIssuesEnabled": false }),
+        )],
+        "issues.create"
+        | "issues.update"
+        | "issues.setState"
+        | "issues.comment"
+        | "issues.updateComment"
+        | "issues.deleteComment"
+        | "issues.react" => vec![exit_failure_fields(
+            &id,
+            &json!({
+                "failure": "operation_failed",
+                "operation": "issues",
+                "message": "Creating, editing, closing or commenting on issues is disabled in HelmR mode (read-only GitHub).",
+            }),
+        )],
+        "git.runStackedAction" => {
+            let action_id =
+                payload.get("actionId").and_then(Value::as_str).unwrap_or("").to_string();
+            let action = payload.get("action").and_then(Value::as_str).unwrap_or("");
+            let request = json!({
+                "type": "git_run_action",
+                "action": action,
+                "cwd": payload.get("cwd").cloned().unwrap_or(json!("")),
+                "commitMessage": payload.get("commitMessage").cloned().unwrap_or(Value::Null),
+                "featureBranch": payload.get("featureBranch").cloned().unwrap_or(json!(false)),
+                "expectedBranch": payload.get("expectedBranch").cloned().unwrap_or(Value::Null),
+                "filePaths": payload.get("filePaths").cloned().unwrap_or(Value::Null),
+            });
+            let reply = host.call(request);
+            let events = match reply {
+                Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {
+                    let sha =
+                        reply.get("commitSha").and_then(Value::as_str).unwrap_or("").to_string();
+                    let message =
+                        reply.get("message").and_then(Value::as_str).unwrap_or("").to_string();
+                    let branch = reply.get("branch").and_then(Value::as_str).map(str::to_string);
+                    let remote = reply.get("remote").and_then(Value::as_str).unwrap_or("");
+                    let pushed = reply.get("pushed").and_then(Value::as_bool).unwrap_or(false);
+                    let pushed_branch =
+                        reply.get("pushedBranch").and_then(Value::as_str).unwrap_or(&message);
+                    refresh_vcs(state, host, payload.get("cwd").and_then(Value::as_str));
+                    let short: String = sha.chars().take(12).collect();
+                    let branch_part = branch
+                        .as_ref()
+                        .map(|name| json!({ "status": "created", "name": name }))
+                        .unwrap_or_else(|| json!({ "status": "skipped" }));
+                    eprintln!(
+                        "helmr-t3shim: git action {action} ok pushed={pushed} sha={short} remote={remote}"
+                    );
+                    let mut events = Vec::new();
+                    if action == "commit" {
+                        let mut started = json!({
+                            "actionId": action_id,
+                            "kind": "phase_started",
+                            "phase": "commit",
+                            "label": "Committing...",
+                        });
+                        if let Some(name) = &branch {
+                            started["createdBranch"] = json!(name);
+                        }
+                        events.push(started);
+                        events.push(json!({
+                            "actionId": action_id,
+                            "kind": "action_finished",
+                            "result": {
+                                "action": "commit",
+                                "branch": branch_part,
+                                "commit": { "status": "created", "commitSha": sha },
+                                "push": { "status": "skipped" },
+                                "pr": { "status": "skipped" },
+                                "toast": {
+                                    "title": format!("Committed {short}"),
+                                    "description": message,
+                                    "cta": { "kind": "none" }
+                                }
+                            }
+                        }));
+                    } else if action == "push" {
+                        events.push(json!({
+                            "actionId": action_id,
+                            "kind": "phase_started",
+                            "phase": "push",
+                            "label": "Pushing...",
+                        }));
+                        events.push(json!({
+                            "actionId": action_id,
+                            "kind": "action_finished",
+                            "result": {
+                                "action": "push",
+                                "branch": branch_part,
+                                "commit": { "status": "skipped" },
+                                "push": { "status": "pushed", "name": pushed_branch },
+                                "pr": { "status": "skipped" },
+                                "toast": {
+                                    "title": "Pushed",
+                                    "description": message,
+                                    "cta": { "kind": "none" }
+                                }
+                            }
+                        }));
+                    } else {
+                        let mut commit_started = json!({
+                            "actionId": action_id,
+                            "kind": "phase_started",
+                            "phase": "commit",
+                            "label": "Committing...",
+                        });
+                        if let Some(name) = &branch {
+                            commit_started["createdBranch"] = json!(name);
+                        }
+                        events.push(commit_started);
+                        events.push(json!({
+                            "actionId": action_id,
+                            "kind": "phase_started",
+                            "phase": "push",
+                            "label": "Pushing...",
+                        }));
+                        let description = if remote.is_empty() {
+                            message.clone()
+                        } else {
+                            format!("{short} -> {remote}")
+                        };
+                        events.push(json!({
+                            "actionId": action_id,
+                            "kind": "action_finished",
+                            "result": {
+                                "action": action,
+                                "branch": branch_part,
+                                "commit": { "status": "created", "commitSha": sha },
+                                "push": { "status": "pushed", "name": pushed_branch },
+                                "pr": { "status": "skipped" },
+                                "toast": {
+                                    "title": "Committed and pushed",
+                                    "description": description,
+                                    "cta": { "kind": "none" }
+                                }
+                            }
+                        }));
+                    }
+                    events
+                }
+                Ok(reply) => {
+                    let message = reply
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("The Git action failed.")
+                        .to_string();
+                    let phase =
+                        reply.get("phase").and_then(Value::as_str).unwrap_or("commit").to_string();
+                    let created =
+                        reply.get("createdBranch").and_then(Value::as_str).map(str::to_string);
+                    eprintln!("helmr-t3shim: git action {action} failed phase={phase}: {message}");
+                    let mut finished = json!({
+                        "actionId": action_id,
+                        "kind": "action_failed",
+                        "phase": phase,
+                        "message": message,
+                    });
+                    if let Some(branch) = created {
+                        finished["createdBranch"] = json!(branch);
+                    }
+                    vec![
+                        json!({
+                            "actionId": action_id,
+                            "kind": "phase_started",
+                            "phase": phase,
+                            "label": if phase == "push" { "Pushing..." } else { "Committing..." },
+                        }),
+                        finished,
+                    ]
+                }
+                Err(error) => {
+                    eprintln!("helmr-t3shim: git action {action} host error: {error}");
+                    vec![
+                        json!({
+                            "actionId": action_id,
+                            "kind": "phase_started",
+                            "phase": "commit",
+                            "label": "Committing...",
+                        }),
+                        json!({
+                            "actionId": action_id,
+                            "kind": "action_failed",
+                            "phase": "commit",
+                            "message": error,
+                        }),
+                    ]
+                }
+            };
+            vec![chunk(&id, events), exit_success(&id, Value::Null)]
+        }
+        "projects.listEntries" => {
+            let directory = payload.get("directoryPath").cloned().unwrap_or(json!(""));
+            let request = json!({
+                "type": "workspace_list_entries",
+                "cwd": payload.get("cwd").cloned().unwrap_or(Value::Null),
+                "directoryPath": directory.clone(),
+            });
+            let result = host.call(request);
+            match &result {
+                Ok(reply)
+                    if reply.get("type").and_then(Value::as_str) == Some("workspace_error") =>
+                {
+                    eprintln!(
+                        "helmr-t3shim: listEntries dir={directory} error={}",
+                        reply["failure"]
+                    );
+                }
+                Ok(reply) => eprintln!(
+                    "helmr-t3shim: listEntries dir={directory} entries={}",
+                    reply["entries"].as_array().map_or(0, Vec::len)
+                ),
+                Err(error) => {
+                    eprintln!("helmr-t3shim: listEntries dir={directory} host error: {error}")
+                }
+            }
+            host_result(&id, result)
+        }
+        "projects.readFile" => {
+            let relative = payload.get("relativePath").cloned().unwrap_or(json!(""));
+            let request = json!({
+                "type": "workspace_read_file",
+                "cwd": payload.get("cwd").cloned().unwrap_or(Value::Null),
+                "relativePath": relative.clone(),
+            });
+            let result = host.call(request);
+            match &result {
+                Ok(reply)
+                    if reply.get("type").and_then(Value::as_str) == Some("workspace_error") =>
+                {
+                    eprintln!("helmr-t3shim: readFile path={relative} error={}", reply["failure"]);
+                }
+                Ok(_) => eprintln!("helmr-t3shim: readFile path={relative} ok"),
+                Err(error) => {
+                    eprintln!("helmr-t3shim: readFile path={relative} host error: {error}")
+                }
+            }
+            host_result(&id, result)
+        }
+        "projects.writeFile" => {
+            let relative = payload.get("relativePath").cloned().unwrap_or(json!(""));
+            let request = json!({
+                "type": "workspace_write_file",
+                "cwd": payload.get("cwd").cloned().unwrap_or(Value::Null),
+                "relativePath": relative.clone(),
+                "contents": payload.get("contents").cloned().unwrap_or(json!("")),
+                "ifRevisions": payload.get("ifRevisions").cloned().unwrap_or(Value::Null),
+            });
+            let result = host.call(request);
+            match &result {
+                Ok(reply)
+                    if reply.get("type").and_then(Value::as_str) == Some("workspace_error") =>
+                {
+                    eprintln!("helmr-t3shim: writeFile path={relative} error={}", reply["failure"]);
+                }
+                Ok(reply) => eprintln!(
+                    "helmr-t3shim: writeFile path={relative} ok bytes={}",
+                    reply["byteLength"]
+                ),
+                Err(error) => {
+                    eprintln!("helmr-t3shim: writeFile path={relative} host error: {error}")
+                }
+            }
+            host_result(&id, result)
+        }
+        "projects.searchEntries" => {
+            let request = json!({
+                "type": "workspace_search_entries",
+                "cwd": payload.get("cwd").cloned().unwrap_or(Value::Null),
+                "query": payload.get("query").cloned().unwrap_or(json!("")),
+                "limit": payload.get("limit").cloned().unwrap_or(json!(50)),
+            });
+            host_result(&id, host.call(request))
+        }
+        "projects.searchContents" => {
+            let request = json!({
+                "type": "workspace_search_contents",
+                "cwd": payload.get("cwd").cloned().unwrap_or(Value::Null),
+                "query": payload.get("query").cloned().unwrap_or(json!("")),
+                "limit": payload.get("limit").cloned().unwrap_or(json!(100)),
+                "caseSensitive": payload.get("caseSensitive").cloned().unwrap_or(json!(false)),
+                "wholeWord": payload.get("wholeWord").cloned().unwrap_or(json!(false)),
+                "useRegex": payload.get("useRegex").cloned().unwrap_or(json!(false)),
+            });
+            host_result(&id, host.call(request))
+        }
+        "projects.mutate" => {
+            let command = payload.get("type").and_then(Value::as_str).unwrap_or("");
+            let host_kind = match command {
+                "project.create" => Some("project_create"),
+                "project.update" => Some("project_update"),
+                "project.delete" => Some("project_delete"),
+                _ => None,
+            };
+            let Some(host_kind) = host_kind else {
+                let message = format!("Unsupported project command: {command}");
+                return vec![exit_failure(&id, &message)];
+            };
+            let request = forward_payload(host_kind, &payload);
+            match host.call(request) {
+                Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {
+                    let projects = reply
+                        .get("projects")
+                        .and_then(Value::as_array)
+                        .cloned()
+                        .unwrap_or_default();
+                    let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+                    if !projects.is_empty() {
+                        state.projects = projects;
+                    }
+                    state.refresh_default_project_identity();
+                    if command == "project.delete" {
+                        let deleted_project = payload
+                            .get("projectId")
+                            .and_then(Value::as_str)
+                            .unwrap_or("")
+                            .to_string();
+                        if let Some(ids) = reply.get("removedThreadIds").and_then(Value::as_array) {
+                            for thread_id in ids.iter().filter_map(Value::as_str) {
+                                state.threads.remove(thread_id);
+                                state.dirty_threads.insert(thread_id.to_string());
+                            }
+                        }
+                        if let Some(default) = reply.get("defaultProjectId").and_then(Value::as_str)
+                        {
+                            state.default_project_id = default.to_string();
+                            state.refresh_default_project_identity();
+                        }
+                        if let Some(overrides) = state.project_settings_overrides.as_object_mut() {
+                            overrides.remove(&deleted_project);
+                        }
+                        eprintln!(
+                            "helmr-t3shim: project delete state updated removedThreads={} worktreeCleanup={}",
+                            reply
+                                .get("removedThreadIds")
+                                .and_then(Value::as_array)
+                                .map(Vec::len)
+                                .unwrap_or(0),
+                            reply
+                                .get("worktreeCleanup")
+                                .map(Value::to_string)
+                                .unwrap_or_else(|| "[]".into())
+                        );
+                    }
+                    state.dirty_shell = true;
+                    eprintln!(
+                        "helmr-t3shim: {command} ok projectId={} projects={}",
+                        reply.get("projectId").and_then(Value::as_str).unwrap_or(""),
+                        state.projects.len()
+                    );
+                    vec![exit_success(&id, json!({}))]
+                }
+                Ok(reply) => {
+                    let message = reply
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("The project command failed on helmr-host.");
+                    eprintln!("helmr-t3shim: {command} failed: {message}");
+                    vec![exit_failure_fields(
+                        &id,
+                        &json!({
+                            "failure": "operation_failed",
+                            "operation": "project",
+                            "message": message,
+                        }),
+                    )]
+                }
+                Err(error) => vec![exit_failure(&id, &error)],
+            }
+        }
+        "filesystem.browse" => {
+            let partial = payload.get("partialPath").and_then(Value::as_str).unwrap_or("");
+            let path = std::path::Path::new(partial);
+            let mut entries: Vec<Value> = Vec::new();
+            let mut missing = false;
+            match std::fs::read_dir(path) {
+                Ok(read) => {
+                    for entry in read.flatten() {
+                        let name = entry.file_name().to_string_lossy().into_owned();
+                        if name.starts_with('.') {
+                            continue;
+                        }
+                        if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false)
+                            || name.starts_with('.')
+                        {
+                            entries.push(json!({
+                                "name": name,
+                                "kind": if entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) { "directory" } else { "file" }
+                            }));
+                        }
+                    }
+                }
+                Err(_) => missing = true,
+            }
+            if missing {
+                vec![exit_failure_fields(
+                    &id,
+                    &json!({
+                        "failure": "path_missing",
+                        "operation": "browse",
+                        "pathMissing": true,
+                        "message": format!("Folder not found: {partial}"),
+                    }),
+                )]
+            } else {
+                entries.sort_by(|a, b| a["name"].as_str().cmp(&b["name"].as_str()));
+                vec![exit_success(&id, json!({ "entries": entries }))]
+            }
+        }
+        "orchestration.dispatchCommand" => dispatch_command(&id, &payload, state, host),
+        "orchestration.launchThread" => launch_thread(&id, &payload, state, host),
+        "orchestration.getTurnItem" => {
+            let thread_id = payload.get("threadId").and_then(Value::as_str).unwrap_or("");
+            let item_id = payload.get("itemId").and_then(Value::as_str).unwrap_or("");
+            let state = state.lock().unwrap_or_else(PoisonError::into_inner);
+            let item = state.turn_item(thread_id, item_id);
+            vec![exit_success(&id, json!({ "item": item }))]
+        }
+        "orchestration.getArchivedShellSnapshot" => {
+            let state = state.lock().unwrap_or_else(PoisonError::into_inner);
+            let threads: Vec<Value> = state
+                .threads
+                .values()
+                .filter(|thread| thread.archived_ms.is_some())
+                .map(|thread| state.thread_record(thread))
+                .collect();
+            vec![exit_success(&id, json!({ "threads": threads }))]
+        }
+        "server.refreshProviders" => {
+            refresh_catalog(state, host);
+            vec![exit_success(&id, json!({}))]
+        }
+        "server.updateSettings" => {
+            let patch = payload.get("patch").cloned().unwrap_or(Value::Null);
+            match host.call(json!({ "type": "update_settings", "patch": patch })) {
+                Ok(reply) => {
+                    {
+                        let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+                        if let Some(provider) = reply.get("provider").and_then(Value::as_str) {
+                            state.default_provider = provider.to_string();
+                        }
+                        if let Some(model) = reply.get("model").and_then(Value::as_str) {
+                            state.default_model = model.to_string();
+                            state.model = model.to_string();
+                        }
+                        if let Some(mode) = reply.get("runtimeMode").and_then(Value::as_str) {
+                            state.default_runtime_mode = mode.to_string();
+                        }
+                        if let Some(mode) =
+                            reply.get("defaultThreadEnvMode").and_then(Value::as_str)
+                        {
+                            state.default_thread_env_mode = mode.to_string();
+                        }
+                        if let Some(overrides) = reply.get("projectSettingsOverrides") {
+                            state.project_settings_overrides = overrides.clone();
+                        }
+                    }
+                    let settings = {
+                        let state = state.lock().unwrap_or_else(PoisonError::into_inner);
+                        state
+                            .config_snapshot()
+                            .pointer("/config/settings")
+                            .cloned()
+                            .unwrap_or_else(|| json!({}))
+                    };
+                    eprintln!(
+                        "helmr-t3shim: updateSettings applied provider={} model={} runtimeMode={} permissionPreset={}",
+                        reply.get("provider").and_then(Value::as_str).unwrap_or(""),
+                        reply.get("model").and_then(Value::as_str).unwrap_or(""),
+                        reply.get("runtimeMode").and_then(Value::as_str).unwrap_or(""),
+                        reply.get("permissionPreset").and_then(Value::as_str).unwrap_or(""),
+                    );
+                    vec![exit_success(&id, settings)]
+                }
+                Err(error) => vec![exit_failure(&id, &error)],
+            }
+        }
+        other => {
+            if other.starts_with("subscribe") || other.starts_with("orchestration.subscribe") {
+                eprintln!("helmr-t3shim: unhandled stream {other}");
+                let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+                state.add_sub(client_id, &id, SubKind::Other);
+                Vec::new()
+            } else {
+                eprintln!("helmr-t3shim: unhandled call {other}");
+                vec![exit_success(&id, Value::Null)]
+            }
+        }
+    }
+}
+
+fn sync_thread_from_reply(state: &Mutex<ShimState>, reply: &Value) {
+    let Some(detail) = reply.get("thread") else { return };
+    let id = detail.get("id").and_then(Value::as_str).unwrap_or("");
+    if id.is_empty() {
+        return;
+    }
+    let messages = detail.get("messages").and_then(Value::as_array).cloned().unwrap_or_default();
+    let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+    if let Some(existing) = state.threads.get_mut(id) {
+        if let Some(title) = detail.get("title").and_then(Value::as_str) {
+            existing.title = title.to_string();
+        }
+        if let Some(provider) = detail.get("provider").and_then(Value::as_str) {
+            existing.provider = provider.to_string();
+        }
+        if let Some(model) = detail.get("model").and_then(Value::as_str) {
+            existing.model = model.to_string();
+        }
+        if let Some(mode) = detail.get("runtimeMode").and_then(Value::as_str) {
+            existing.runtime_mode = mode.to_string();
+        }
+        if let Some(project_id) = detail.get("projectId").and_then(Value::as_str) {
+            existing.project_id = project_id.to_string();
+        }
+        existing.branch = detail.get("branch").and_then(Value::as_str).map(str::to_string);
+        existing.worktree_path =
+            detail.get("worktreePath").and_then(Value::as_str).map(str::to_string);
+        existing.archived_ms = detail.get("archivedAt").and_then(Value::as_u64);
+        existing.forked_from_thread_id =
+            detail.get("forkedFromThreadId").and_then(Value::as_str).map(str::to_string);
+        existing.forked_from_run_id =
+            detail.get("forkedFromRunId").and_then(Value::as_str).map(str::to_string);
+        // A freshly created thread may already have been listed by threads_changed. Hydrate it
+        // now from the create reply so an early subscribeThread does not overwrite event ids.
+        existing.hydrate_from(&messages);
+    } else {
+        let now = now_ms();
+        let mut thread = ThreadState::from_summary(detail, now);
+        if thread.project_id.is_empty() {
+            thread.project_id = state.default_project_id.clone();
+        }
+        let (default_provider, default_model, default_runtime) =
+            state.project_defaults(Some(&thread.project_id));
+        if thread.provider.is_empty() {
+            thread.provider = default_provider;
+        }
+        if thread.model.is_empty() {
+            thread.model = default_model;
+        }
+        if thread.runtime_mode.is_empty() {
+            thread.runtime_mode = default_runtime;
+        }
+        thread.hydrate_from(&messages);
+        state.threads.insert(id.to_string(), thread);
+    }
+    state.shell_updates.push(ShellUpdate::Thread(id.to_string()));
+    state.dirty_threads.insert(id.to_string());
+}
+
+fn clear_pending_message(state: &Mutex<ShimState>, thread_id: &str) {
+    if let Some(thread) =
+        state.lock().unwrap_or_else(PoisonError::into_inner).threads.get_mut(thread_id)
+    {
+        thread.pending_user_message = None;
+    }
+}
+
+fn launch_thread(
+    id: &str,
+    payload: &Value,
+    state: &Mutex<ShimState>,
+    host: &Arc<Host>,
+) -> Vec<Value> {
+    let thread_id = payload.get("threadId").and_then(Value::as_str).unwrap_or("").to_string();
+    if thread_id.is_empty() {
+        return vec![exit_failure(id, "launchThread needs a threadId")];
+    }
+    let project_id = payload.get("projectId").and_then(Value::as_str);
+    let (known, default_provider, default_model, default_runtime) = {
+        let state = state.lock().unwrap_or_else(PoisonError::into_inner);
+        let (provider, model, runtime) = state.project_defaults(project_id);
+        (state.threads.contains_key(&thread_id), provider, model, runtime)
+    };
+    let selection = payload.get("modelSelection");
+    let provider = selection
+        .and_then(|value| value.get("instanceId"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(&default_provider)
+        .to_string();
+    let model = selection
+        .and_then(|value| value.get("model"))
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(&default_model)
+        .to_string();
+    let runtime_mode = payload
+        .get("runtimeMode")
+        .and_then(Value::as_str)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(&default_runtime)
+        .to_string();
+    if !known {
+        let title = payload.get("title").and_then(Value::as_str).map(str::trim).unwrap_or("");
+        let mut request = json!({
+            "type": "create_thread",
+            "threadId": thread_id,
+            "provider": provider,
+            "model": model,
+            "runtimeMode": runtime_mode,
+        });
+        if let Some(project_id) = payload.get("projectId").and_then(Value::as_str) {
+            request["projectId"] = json!(project_id);
+        }
+        if let Some(strategy) = payload.get("workspaceStrategy") {
+            request["workspaceStrategy"] = strategy.clone();
+        }
+        if !title.is_empty() {
+            request["title"] = json!(title);
+        }
+        match host.call(request) {
+            Ok(reply) => {
+                if reply.get("thread").is_none() {
+                    let message = reply
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("helmr-host could not create the thread");
+                    return vec![exit_failure(id, message)];
+                }
+                sync_thread_from_reply(state, &reply);
+            }
+            Err(error) => return vec![exit_failure(id, &error)],
+        }
+    } else if let Some(thread) =
+        state.lock().unwrap_or_else(PoisonError::into_inner).threads.get_mut(&thread_id)
+    {
+        thread.provider = provider.clone();
+        thread.model = model.clone();
+        thread.runtime_mode = runtime_mode.clone();
+    }
+    let initial = payload.get("initialMessage");
+    if let Some(text) = initial
+        .and_then(|message| message.get("text"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+    {
+        let message_id = initial
+            .and_then(|message| message.get("messageId"))
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let initial_attachments = initial
+            .and_then(|message| message.get("attachments"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        if message_id.is_some() {
+            let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+            if let Some(thread) = state.threads.get_mut(&thread_id) {
+                thread.pending_user_message = message_id;
+            }
+        }
+        match host.call(json!({
+            "type": "send",
+            "threadId": thread_id,
+            "text": text,
+            "provider": provider,
+            "model": model,
+            "runtimeMode": runtime_mode,
+            "attachments": initial_attachments,
+        })) {
+            Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {}
+            Ok(reply) => {
+                clear_pending_message(state, &thread_id);
+                let message = reply
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("helmr-host refused the first message")
+                    .to_string();
+                return vec![exit_failure(id, &message)];
+            }
+            Err(error) => {
+                clear_pending_message(state, &thread_id);
+                return vec![exit_failure(id, &error)];
+            }
+        }
+    }
+    let seq = state.lock().unwrap_or_else(PoisonError::into_inner).seq;
+    vec![exit_success(id, json!({ "sequence": seq }))]
+}
+
+fn dispatch_command(
+    id: &str,
+    payload: &Value,
+    state: &Mutex<ShimState>,
+    host: &Arc<Host>,
+) -> Vec<Value> {
+    let thread_id = payload.get("threadId").and_then(Value::as_str).unwrap_or_default().to_string();
+    let kind = payload.get("type").and_then(Value::as_str).unwrap_or("");
+    match kind {
+        "thread.create" => {
+            let title = payload.get("title").and_then(Value::as_str).map(str::trim).unwrap_or("");
+            let project_id = payload.get("projectId").and_then(Value::as_str);
+            let (default_provider, default_model, default_runtime) = {
+                let state = state.lock().unwrap_or_else(PoisonError::into_inner);
+                state.project_defaults(project_id)
+            };
+            let selection = payload.get("modelSelection");
+            let provider = selection
+                .and_then(|value| value.get("instanceId"))
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .unwrap_or(&default_provider)
+                .to_string();
+            let model = selection
+                .and_then(|value| value.get("model"))
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .unwrap_or(&default_model)
+                .to_string();
+            let runtime_mode = payload
+                .get("runtimeMode")
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .unwrap_or(&default_runtime)
+                .to_string();
+            let mut request = json!({
+                "type": "create_thread",
+                "provider": provider,
+                "model": model,
+                "runtimeMode": runtime_mode,
+            });
+            if let Some(project_id) = payload.get("projectId").and_then(Value::as_str) {
+                request["projectId"] = json!(project_id);
+            }
+            if let Some(strategy) = payload.get("workspaceStrategy") {
+                request["workspaceStrategy"] = strategy.clone();
+            }
+            if let Some(branch) = payload.get("branch").and_then(Value::as_str) {
+                request["branch"] = json!(branch);
+            }
+            if let Some(path) = payload.get("worktreePath").and_then(Value::as_str) {
+                request["worktreePath"] = json!(path);
+            }
+            if !thread_id.is_empty() {
+                request["threadId"] = json!(thread_id);
+            }
+            if !title.is_empty() {
+                request["title"] = json!(title);
+            }
+            match host.call(request) {
+                Ok(reply) => {
+                    sync_thread_from_reply(state, &reply);
+                    let seq = state.lock().unwrap_or_else(PoisonError::into_inner).seq;
+                    vec![exit_success(id, json!({ "sequence": seq }))]
+                }
+                Err(error) => vec![exit_failure(id, &error)],
+            }
+        }
+        "message.dispatch" => {
+            let text = payload.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+            let message_id = payload.get("messageId").and_then(Value::as_str).map(str::to_owned);
+            let attachments =
+                payload.get("attachments").and_then(Value::as_array).cloned().unwrap_or_default();
+            for attachment in &attachments {
+                let kind = attachment
+                    .get("type")
+                    .or_else(|| attachment.get("kind"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                if kind != "image" {
+                    return vec![exit_failure(
+                        id,
+                        "HelmR/OmO supports image attachments only; file attachments are disabled because the OmO RPC prompt schema has no generic file attachment field.",
+                    )];
+                }
+            }
+            if thread_id == DORI_THREAD_ID {
+                if !attachments.is_empty() {
+                    return vec![exit_failure(id, "The Dori bot chat accepts text only in HelmR.")];
+                }
+                let mut request = json!({ "type": "dori_chat_send", "text": text });
+                if let Some(message_id) = message_id {
+                    request["messageId"] = json!(message_id);
+                }
+                return match host.call(request) {
+                    Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {
+                        let seq = state.lock().unwrap_or_else(PoisonError::into_inner).seq;
+                        vec![exit_success(id, json!({ "sequence": seq }))]
+                    }
+                    Ok(reply) => {
+                        let message = reply
+                            .get("error")
+                            .and_then(Value::as_str)
+                            .unwrap_or("helmr-host refused the Dori message")
+                            .to_string();
+                        vec![exit_failure(id, &message)]
+                    }
+                    Err(error) => vec![exit_failure(id, &error)],
+                };
+            }
+            let dispatch_mode = payload
+                .get("dispatchMode")
+                .and_then(|mode| mode.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or("start_immediately");
+            let delivery_intent =
+                payload.get("deliveryIntent").and_then(Value::as_str).unwrap_or("");
+            let active = state
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .threads
+                .get(&thread_id)
+                .is_some_and(|thread| thread.running);
+            let mode = if delivery_intent == "restart" {
+                "restart"
+            } else if dispatch_mode == "queue_after_active" {
+                "follow_up"
+            } else if delivery_intent == "steer" || (active && delivery_intent == "auto") {
+                "steer"
+            } else {
+                "prompt"
+            };
+            if mode == "prompt"
+                && let Some(message_id) = message_id.clone()
+            {
+                let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+                if let Some(thread) = state.threads.get_mut(&thread_id) {
+                    thread.pending_user_message = Some(message_id);
+                }
+            }
+            let (
+                thread_provider,
+                thread_model,
+                thread_runtime,
+                default_provider,
+                default_model,
+                default_runtime,
+            ) = {
+                let state = state.lock().unwrap_or_else(PoisonError::into_inner);
+                let thread = state.threads.get(&thread_id);
+                (
+                    thread.map(|it| it.provider.clone()).unwrap_or_default(),
+                    thread.map(|it| it.model.clone()).unwrap_or_default(),
+                    thread.map(|it| it.runtime_mode.clone()).unwrap_or_default(),
+                    state.default_provider.clone(),
+                    state.default_model.clone(),
+                    state.default_runtime_mode.clone(),
+                )
+            };
+            let selection = payload.get("modelSelection");
+            let provider = selection
+                .and_then(|value| value.get("instanceId"))
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    if thread_provider.is_empty() { default_provider } else { thread_provider }
+                });
+            let model = selection
+                .and_then(|value| value.get("model"))
+                .and_then(Value::as_str)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(
+                    || if thread_model.is_empty() { default_model } else { thread_model },
+                );
+            let runtime_mode =
+                if thread_runtime.is_empty() { default_runtime } else { thread_runtime };
+            let mut request = json!({
+                "type": "send",
+                "threadId": thread_id,
+                "text": text,
+                "mode": mode,
+                "provider": provider,
+                "model": model,
+                "runtimeMode": runtime_mode,
+                "attachments": attachments,
+            });
+            if let Some(message_id) = message_id {
+                request["messageId"] = json!(message_id);
+            }
+            match host.call(request) {
+                Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {
+                    let state = state.lock().unwrap_or_else(PoisonError::into_inner);
+                    // The host broadcasts the user_message before answering; if it did not, keep
+                    // the optimistic id for the next event instead of dropping it silently.
+                    let seq = state.seq;
+                    vec![exit_success(id, json!({ "sequence": seq }))]
+                }
+                Ok(reply) => {
+                    let message = reply
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("helmr-host refused the message")
+                        .to_string();
+                    if let Some(thread) = state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .threads
+                        .get_mut(&thread_id)
+                    {
+                        thread.pending_user_message = None;
+                    }
+                    vec![exit_failure(id, &message)]
+                }
+                Err(error) => {
+                    if let Some(thread) = state
+                        .lock()
+                        .unwrap_or_else(PoisonError::into_inner)
+                        .threads
+                        .get_mut(&thread_id)
+                    {
+                        thread.pending_user_message = None;
+                    }
+                    vec![exit_failure(id, &error)]
+                }
+            }
+        }
+        "thread.stop" | "run.interrupt" => {
+            let hold_queue = kind == "run.interrupt"
+                && payload.get("holdQueue").and_then(Value::as_bool).unwrap_or(false);
+            match host.call(json!({
+                "type": "stop",
+                "threadId": thread_id,
+                "holdQueue": hold_queue,
+            })) {
+                Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {
+                    let seq = state.lock().unwrap_or_else(PoisonError::into_inner).seq;
+                    vec![exit_success(id, json!({ "sequence": seq }))]
+                }
+                Ok(reply) => {
+                    let message = reply
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("helmr-host refused to stop")
+                        .to_string();
+                    vec![exit_failure(id, &message)]
+                }
+                Err(error) => vec![exit_failure(id, &error)],
+            }
+        }
+        "thread.model-selection.set" => {
+            let selection = payload.get("modelSelection");
+            let provider = selection
+                .and_then(|value| value.get("instanceId"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let model = selection
+                .and_then(|value| value.get("model"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if provider.is_empty() || model.is_empty() {
+                return vec![exit_failure(id, "model selection needs instanceId and model")];
+            }
+            if let Some(thread) =
+                state.lock().unwrap_or_else(PoisonError::into_inner).threads.get_mut(&thread_id)
+            {
+                thread.provider = provider.clone();
+                thread.model = model.clone();
+            }
+            match host.call(json!({
+                "type": "update_thread_settings",
+                "threadId": thread_id,
+                "provider": provider,
+                "model": model,
+            })) {
+                Ok(reply) => {
+                    sync_thread_from_reply(state, &reply);
+                    let seq = state.lock().unwrap_or_else(PoisonError::into_inner).seq;
+                    vec![exit_success(id, json!({ "sequence": seq }))]
+                }
+                Err(error) => vec![exit_failure(id, &error)],
+            }
+        }
+        "thread.runtime-mode.set" => {
+            let mode = payload.get("runtimeMode").and_then(Value::as_str).unwrap_or("").to_string();
+            if mode.is_empty() {
+                return vec![exit_failure(id, "runtimeMode is required")];
+            }
+            if let Some(thread) =
+                state.lock().unwrap_or_else(PoisonError::into_inner).threads.get_mut(&thread_id)
+            {
+                thread.runtime_mode = mode.clone();
+            }
+            match host.call(json!({
+                "type": "update_thread_settings",
+                "threadId": thread_id,
+                "runtimeMode": mode,
+            })) {
+                Ok(reply) => {
+                    sync_thread_from_reply(state, &reply);
+                    let seq = state.lock().unwrap_or_else(PoisonError::into_inner).seq;
+                    vec![exit_success(id, json!({ "sequence": seq }))]
+                }
+                Err(error) => vec![exit_failure(id, &error)],
+            }
+        }
+        "thread.metadata.update" => {
+            let Some(title) = payload.get("title").and_then(Value::as_str) else {
+                let seq = state.lock().unwrap_or_else(PoisonError::into_inner).seq;
+                return vec![exit_success(id, json!({ "sequence": seq }))];
+            };
+            match host.call(json!({
+                "type": "rename_thread",
+                "threadId": thread_id,
+                "title": title
+            })) {
+                Ok(reply) => {
+                    sync_thread_from_reply(state, &reply);
+                    let seq = state.lock().unwrap_or_else(PoisonError::into_inner).seq;
+                    vec![exit_success(id, json!({ "sequence": seq }))]
+                }
+                Err(error) => vec![exit_failure(id, &error)],
+            }
+        }
+        "thread.archive" | "thread.unarchive" | "thread.delete" => {
+            let host_kind = match kind {
+                "thread.archive" => "archive_thread",
+                "thread.unarchive" => "unarchive_thread",
+                _ => "delete_thread",
+            };
+            match host.call(json!({ "type": host_kind, "threadId": thread_id })) {
+                Ok(reply) => {
+                    if kind == "thread.delete" {
+                        let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+                        if let Some(thread) = state.threads.get_mut(&thread_id) {
+                            thread.archived_ms = Some(now_ms());
+                        }
+                    } else {
+                        sync_thread_from_reply(state, &reply);
+                    }
+                    let seq = state.lock().unwrap_or_else(PoisonError::into_inner).seq;
+                    vec![exit_success(id, json!({ "sequence": seq }))]
+                }
+                Err(error) => vec![exit_failure(id, &error)],
+            }
+        }
+        "thread.fork" => {
+            let source_id =
+                payload.get("sourceThreadId").and_then(Value::as_str).unwrap_or("").to_string();
+            let target_id = payload
+                .get("targetThreadId")
+                .and_then(Value::as_str)
+                .map(str::to_owned)
+                .unwrap_or_default();
+            let title = payload.get("title").and_then(Value::as_str).map(str::trim).unwrap_or("");
+            let source_point = payload.get("sourcePoint");
+            let source_run = source_point
+                .filter(|point| point.get("type").and_then(Value::as_str) == Some("run"))
+                .and_then(|point| point.get("runId"))
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+            let message_count = source_run.as_ref().and_then(|run_id| {
+                let state = state.lock().unwrap_or_else(PoisonError::into_inner);
+                let source = state.threads.get(&source_id)?;
+                let ordinal = source.runs.iter().find(|run| &run.id == run_id)?.ordinal;
+                let mut count = 0usize;
+                for message in &source.messages {
+                    let message_ordinal = message
+                        .run_id
+                        .as_ref()
+                        .and_then(|run_id| source.runs.iter().find(|run| &run.id == run_id))
+                        .map(|run| run.ordinal)
+                        .unwrap_or(i64::MAX);
+                    if message_ordinal <= ordinal {
+                        count += 1;
+                    }
+                }
+                Some(count)
+            });
+            let mut request = json!({
+                "type": "fork_thread",
+                "sourceThreadId": source_id,
+            });
+            if !target_id.is_empty() {
+                request["targetThreadId"] = json!(target_id);
+            }
+            if !title.is_empty() {
+                request["title"] = json!(title);
+            }
+            if let Some(run_id) = source_run {
+                request["sourceRunId"] = json!(run_id);
+            }
+            if let Some(count) = message_count {
+                request["messageCount"] = json!(count);
+            }
+            match host.call(request) {
+                Ok(reply) if reply.get("type").and_then(Value::as_str) == Some("thread") => {
+                    sync_thread_from_reply(state, &reply);
+                    let seq = state.lock().unwrap_or_else(PoisonError::into_inner).seq;
+                    vec![exit_success(id, json!({ "sequence": seq }))]
+                }
+                Ok(reply) => {
+                    let message = reply
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("helmr-host refused to fork")
+                        .to_string();
+                    vec![exit_failure(id, &message)]
+                }
+                Err(error) => vec![exit_failure(id, &error)],
+            }
+        }
+        "queued-run.edit"
+        | "queued-run.cancel"
+        | "queued-run.reorder"
+        | "queued-message.promote-to-steer"
+        | "queued-run.start"
+        | "queue.resume" => {
+            let run_key =
+                if kind == "queued-message.promote-to-steer" { "queuedRunId" } else { "runId" };
+            let run_id = payload.get(run_key).and_then(Value::as_str).unwrap_or("");
+            let message_id = if kind == "queue.resume" {
+                String::new()
+            } else {
+                let state = state.lock().unwrap_or_else(PoisonError::into_inner);
+                let Some(thread) = state.threads.get(&thread_id) else {
+                    return vec![exit_failure(id, "unknown thread")];
+                };
+                let Some(message_id) = thread
+                    .queued_runs
+                    .iter()
+                    .find(|(_, run)| run.as_str() == run_id)
+                    .map(|(message, _)| message.clone())
+                else {
+                    return vec![exit_failure(
+                        id,
+                        "that queued run is not registered in the HelmR queue",
+                    )];
+                };
+                message_id
+            };
+            let host_request = match kind {
+                "queue.resume" => json!({
+                    "type": "queue_resume",
+                    "threadId": thread_id,
+                }),
+                "queued-run.edit" => {
+                    let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
+                    let selection = payload.get("modelSelection");
+                    let mut request = json!({
+                        "type": "queue_edit",
+                        "threadId": thread_id,
+                        "messageId": message_id,
+                        "text": text,
+                    });
+                    if let Some(attachments) = payload.get("attachments") {
+                        request["attachments"] = attachments.clone();
+                    }
+                    if let Some(provider) =
+                        selection.and_then(|value| value.get("instanceId")).and_then(Value::as_str)
+                    {
+                        request["provider"] = json!(provider);
+                    }
+                    if let Some(model) =
+                        selection.and_then(|value| value.get("model")).and_then(Value::as_str)
+                    {
+                        request["model"] = json!(model);
+                    }
+                    request
+                }
+                "queued-run.cancel" => json!({
+                    "type": "queue_cancel",
+                    "threadId": thread_id,
+                    "messageId": message_id,
+                }),
+                "queued-run.reorder" => {
+                    let before = payload
+                        .get("beforeRunId")
+                        .and_then(Value::as_str)
+                        .filter(|value| !value.is_empty());
+                    let before_message = if let Some(before_run) = before {
+                        let state = state.lock().unwrap_or_else(PoisonError::into_inner);
+                        state.threads.get(&thread_id).and_then(|thread| {
+                            thread
+                                .queued_runs
+                                .iter()
+                                .find(|(_, run)| run.as_str() == before_run)
+                                .map(|(message, _)| message.clone())
+                        })
+                    } else {
+                        None
+                    };
+                    if before.is_some() && before_message.is_none() {
+                        return vec![exit_failure(id, "unknown queued run to move before")];
+                    }
+                    let mut request = json!({
+                        "type": "queue_reorder",
+                        "threadId": thread_id,
+                        "messageId": message_id,
+                    });
+                    if let Some(before_message) = before_message {
+                        request["beforeMessageId"] = json!(before_message);
+                    }
+                    request
+                }
+                "queued-message.promote-to-steer" | "queued-run.start" => json!({
+                    "type": "queue_promote",
+                    "threadId": thread_id,
+                    "messageId": message_id,
+                }),
+                _ => unreachable!(),
+            };
+            match host.call(host_request) {
+                Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {
+                    let seq = state.lock().unwrap_or_else(PoisonError::into_inner).seq;
+                    vec![exit_success(id, json!({ "sequence": seq }))]
+                }
+                Ok(reply) => {
+                    let message = reply
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("helmr-host refused the queue change")
+                        .to_string();
+                    vec![exit_failure(id, &message)]
+                }
+                Err(error) => vec![exit_failure(id, &error)],
+            }
+        }
+        "runtime-request.respond" => {
+            let request_id =
+                payload.get("requestId").and_then(Value::as_str).unwrap_or_default().to_string();
+            let decision = payload.get("decision").and_then(Value::as_str).unwrap_or("decline");
+            let feedback = payload
+                .get("feedback")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(str::to_string);
+            let dialog = {
+                let state = state.lock().unwrap_or_else(PoisonError::into_inner);
+                state
+                    .threads
+                    .get(&thread_id)
+                    .and_then(|thread| thread.dialogs.get(&request_id))
+                    .cloned()
+            };
+            let Some(dialog) = dialog else {
+                return vec![exit_failure(id, "no pending permission request with that id")];
+            };
+            let mut request = json!({ "type": "decide", "dialogId": request_id });
+            let mut used_feedback = false;
+            if dialog.method == "confirm" {
+                let confirmed = matches!(decision, "accept" | "acceptAlways" | "acceptForSession");
+                request["confirmed"] = json!(confirmed);
+            } else if dialog.method == "select" {
+                let feedback_option = dialog
+                    .options
+                    .iter()
+                    .find(|option| {
+                        let lower = option.to_ascii_lowercase();
+                        lower.contains("deny") && lower.contains("feedback")
+                    })
+                    .cloned();
+                let option = match (&feedback, &feedback_option) {
+                    (Some(_), Some(label)) if matches!(decision, "decline" | "cancel") => {
+                        Some(label.clone())
+                    }
+                    _ => choose_option(&dialog.options, decision),
+                };
+                let Some(option) = option else {
+                    return vec![exit_failure(id, "this permission dialog has no matching option")];
+                };
+                request["value"] = json!(option);
+                if let Some(text) = &feedback {
+                    if Some(&option) == feedback_option.as_ref() {
+                        request["feedback"] = json!(text);
+                        used_feedback = true;
+                    }
+                }
+            } else if dialog.method == "question" {
+                let answers = payload
+                    .get("answers")
+                    .cloned()
+                    .or_else(|| feedback.clone().map(|text| json!({ "answer": text })))
+                    .unwrap_or(Value::Null);
+                match omo_question_answers(&dialog, &answers) {
+                    Ok(converted) => request["answers"] = converted,
+                    Err(message) => return vec![exit_failure(id, &message)],
+                }
+            } else if matches!(dialog.method.as_str(), "select_question" | "input" | "editor") {
+                let answers = payload.get("answers").cloned();
+                let value = answers
+                    .as_ref()
+                    .and_then(|answers| answers.as_object())
+                    .and_then(|map| map.values().next())
+                    .and_then(|value| match value {
+                        Value::String(text) => Some(text.clone()),
+                        Value::Array(items) => {
+                            items.first().and_then(Value::as_str).map(str::to_string)
+                        }
+                        _ => None,
+                    })
+                    .or_else(|| feedback.clone())
+                    .unwrap_or_default();
+                if value.trim().is_empty() {
+                    return vec![exit_failure(id, "an answer is required")];
+                }
+                request["value"] = json!(value);
+            } else {
+                return vec![exit_failure(id, "unsupported dialog method")];
+            }
+            if let Some(thread) =
+                state.lock().unwrap_or_else(PoisonError::into_inner).threads.get_mut(&thread_id)
+                && let Some(entry) = thread.requests.iter_mut().find(|entry| entry.id == request_id)
+            {
+                entry.decision = Some(decision.to_string());
+                if used_feedback {
+                    entry.feedback = feedback.clone();
+                }
+            }
+            match host.call(request) {
+                Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {
+                    let seq = state.lock().unwrap_or_else(PoisonError::into_inner).seq;
+                    vec![exit_success(id, json!({ "sequence": seq }))]
+                }
+                Ok(reply) => {
+                    let message = reply
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("helmr-host could not answer the request")
+                        .to_string();
+                    vec![exit_failure(id, &message)]
+                }
+                Err(error) => vec![exit_failure(id, &error)],
+            }
+        }
+        _ => {
+            eprintln!("helmr-t3shim: unhandled command type {kind}");
+            let seq = state.lock().unwrap_or_else(PoisonError::into_inner).seq;
+            vec![exit_success(id, json!({ "sequence": seq }))]
+        }
+    }
+}
+
+fn omo_question_answers(dialog: &DialogInfo, answers: &Value) -> Result<Value, String> {
+    let Some(map) = answers.as_object() else {
+        return Err("an answer is required".into());
+    };
+    let mut converted = serde_json::Map::new();
+    for (question_id, value) in map {
+        let question = dialog.questions.iter().find(|question| {
+            question.get("id").and_then(Value::as_str) == Some(question_id.as_str())
+        });
+        let option_values: Vec<String> = question
+            .and_then(|question| question.get("options"))
+            .and_then(Value::as_array)
+            .map(|items| {
+                items
+                    .iter()
+                    .filter_map(|option| {
+                        option.as_str().map(str::to_string).or_else(|| {
+                            option
+                                .get("value")
+                                .and_then(Value::as_str)
+                                .or_else(|| option.get("label").and_then(Value::as_str))
+                                .map(str::to_string)
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default();
+        let (selected, text): (Vec<String>, Option<String>) = match value {
+            Value::Array(items) => {
+                let mut selected = Vec::new();
+                let mut text = None;
+                for item in items {
+                    if let Some(value) = item.as_str() {
+                        if option_values.iter().any(|option| option == value) {
+                            selected.push(value.to_string());
+                        } else {
+                            text = Some(value.to_string());
+                        }
+                    }
+                }
+                (selected, text)
+            }
+            Value::String(value) => {
+                if option_values.iter().any(|option| option == value) {
+                    (vec![value.clone()], None)
+                } else {
+                    (Vec::new(), Some(value.clone()))
+                }
+            }
+            _ => (Vec::new(), None),
+        };
+        let mut answer = json!({ "selected": selected });
+        if let Some(text) = text.filter(|text| !text.trim().is_empty()) {
+            answer["text"] = json!(text);
+        }
+        converted.insert(question_id.clone(), answer);
+    }
+    Ok(Value::Object(converted))
+}
+
+fn choose_option(options: &[String], decision: &str) -> Option<String> {
+    let lower = |s: &String| s.to_ascii_lowercase();
+    match decision {
+        "accept" => options
+            .iter()
+            .find(|s| lower(s).contains("once"))
+            .or_else(|| {
+                options.iter().find(|s| lower(s).contains("allow") && !lower(s).contains("always"))
+            })
+            .or_else(|| options.first())
+            .cloned(),
+        "acceptAlways" | "acceptForSession" => options
+            .iter()
+            .find(|s| lower(s).contains("always"))
+            .or_else(|| options.get(1))
+            .or_else(|| options.first())
+            .cloned(),
+        _ => options
+            .iter()
+            .find(|s| lower(s).contains("deny") && !lower(s).contains("feedback"))
+            .or_else(|| options.iter().find(|s| lower(s).contains("deny")))
+            .or_else(|| {
+                options.iter().find(|s| lower(s).contains("cancel") || lower(s).contains("no"))
+            })
+            .or_else(|| options.last())
+            .cloned(),
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// State and wire projections
+
+#[derive(Clone)]
+struct ClientEntry {
+    id: u64,
+    tx: Option<mpsc::Sender<Value>>,
+    subs: Vec<Sub>,
+}
+
+#[derive(Clone)]
+struct Sub {
+    request_id: String,
+    kind: SubKind,
+}
+
+#[derive(Clone)]
+enum SubKind {
+    Shell,
+    Config,
+    Lifecycle,
+    Bots,
+    BotsInbound,
+    Thread(String),
+    Machines,
+    LinkedMachines,
+    Vcs,
+    TerminalMetadata,
+    Terminal { thread_id: String, terminal_id: String },
+    Other,
+}
+
+#[derive(Clone)]
+struct HistMsg {
+    id: String,
+    role: String,
+    text: String,
+    run_id: Option<String>,
+    at: u64,
+    attachments: Vec<Value>,
+}
+
+#[derive(Clone)]
+struct ItemInfo {
+    id: String,
+    kind: String,
+    status: String,
+    run_id: Option<String>,
+    ordinal: i64,
+    start_ms: u64,
+    end_ms: Option<u64>,
+    update_ms: u64,
+    body: Value,
+    streaming: bool,
+}
+
+#[derive(Clone)]
+struct RunInfo {
+    id: String,
+    ordinal: i64,
+    status: String,
+    request_ms: u64,
+    start_ms: Option<u64>,
+    end_ms: Option<u64>,
+    user_message_id: Option<String>,
+    queue_position: Option<i64>,
+    queue_held: bool,
+}
+
+#[derive(Clone)]
+struct ReqInfo {
+    id: String,
+    kind: String,
+    status: String,
+    created_ms: u64,
+    resolved_ms: Option<u64>,
+    decision: Option<String>,
+    feedback: Option<String>,
+    supports_feedback: bool,
+    node_id: String,
+}
+
+#[derive(Clone)]
+struct DialogInfo {
+    method: String,
+    options: Vec<String>,
+    questions: Vec<Value>,
+}
+
+struct ThreadState {
+    id: String,
+    title: String,
+    created_ms: u64,
+    updated_ms: u64,
+    running: bool,
+    hydrated: bool,
+    pending_user_message: Option<String>,
+    messages: Vec<HistMsg>,
+    items: Vec<ItemInfo>,
+    runs: Vec<RunInfo>,
+    requests: Vec<ReqInfo>,
+    dialogs: HashMap<String, DialogInfo>,
+    pending_request: Option<String>,
+    active_run: Option<String>,
+    active_assistant: Option<String>,
+    run_count: u64,
+    id_seq: u64,
+    next_ordinal: i64,
+    last_error: Option<String>,
+    last_error_class: Option<String>,
+    last_approval_prompt: Option<String>,
+    archived_ms: Option<u64>,
+    forked_from_thread_id: Option<String>,
+    forked_from_run_id: Option<String>,
+    queued_runs: HashMap<String, String>,
+    provider: String,
+    model: String,
+    runtime_mode: String,
+    project_id: String,
+    branch: Option<String>,
+    worktree_path: Option<String>,
+}
+
+impl ThreadState {
+    fn from_summary(summary: &Value, now: u64) -> Self {
+        let id = summary.get("id").and_then(Value::as_str).unwrap_or("thr-0").to_string();
+        let title =
+            summary.get("title").and_then(Value::as_str).unwrap_or("New thread").to_string();
+        let updated_ms = summary.get("updatedAt").and_then(Value::as_u64).unwrap_or(now);
+        let running = summary.get("status").and_then(Value::as_str) == Some("running");
+        let archived_ms = summary.get("archivedAt").and_then(Value::as_u64);
+        let forked_from_thread_id =
+            summary.get("forkedFromThreadId").and_then(Value::as_str).map(str::to_string);
+        let forked_from_run_id =
+            summary.get("forkedFromRunId").and_then(Value::as_str).map(str::to_string);
+        let provider = summary.get("provider").and_then(Value::as_str).unwrap_or("").to_string();
+        let model = summary.get("model").and_then(Value::as_str).unwrap_or("").to_string();
+        let runtime_mode =
+            summary.get("runtimeMode").and_then(Value::as_str).unwrap_or("").to_string();
+        let project_id = summary.get("projectId").and_then(Value::as_str).unwrap_or("").to_string();
+        let branch = summary.get("branch").and_then(Value::as_str).map(str::to_string);
+        let worktree_path = summary.get("worktreePath").and_then(Value::as_str).map(str::to_string);
+        Self {
+            id,
+            title,
+            created_ms: now,
+            updated_ms,
+            running,
+            hydrated: false,
+            pending_user_message: None,
+            messages: Vec::new(),
+            items: Vec::new(),
+            runs: Vec::new(),
+            requests: Vec::new(),
+            dialogs: HashMap::new(),
+            pending_request: None,
+            active_run: None,
+            active_assistant: None,
+            run_count: 0,
+            id_seq: 0,
+            next_ordinal: 0,
+            last_error: None,
+            last_error_class: None,
+            last_approval_prompt: None,
+            archived_ms,
+            forked_from_thread_id,
+            forked_from_run_id,
+            queued_runs: HashMap::new(),
+            provider,
+            model,
+            runtime_mode,
+            project_id,
+            branch,
+            worktree_path,
+        }
+    }
+
+    fn hydrate_from(&mut self, messages: &[Value]) {
+        if self.hydrated {
+            return;
+        }
+        self.hydrated = true;
+        self.messages.clear();
+        self.items.clear();
+        self.runs.clear();
+        self.next_ordinal = 0;
+        self.run_count = 0;
+        self.id_seq = 0;
+        let base = now_ms();
+        let mut current_run: Option<String> = None;
+        for (index, message) in messages.iter().enumerate() {
+            let role = message.get("role").and_then(Value::as_str).unwrap_or("");
+            let text = message.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+            if text.is_empty() && role != "assistant" {
+                continue;
+            }
+            let at = base + index as u64;
+            if role == "user" {
+                let intent =
+                    message.get("inputIntent").and_then(Value::as_str).unwrap_or("turn_start");
+                self.id_seq += 1;
+                let msg_id = format!("m-{}-{}", self.id, self.id_seq);
+                let run_id = if intent == "steer" && current_run.is_some() {
+                    current_run.clone().unwrap_or_default()
+                } else {
+                    self.run_count += 1;
+                    let run_id = format!("r-{}-{}", self.id, self.run_count);
+                    self.runs.push(RunInfo {
+                        id: run_id.clone(),
+                        ordinal: self.run_count as i64,
+                        status: "completed".into(),
+                        request_ms: at,
+                        start_ms: Some(at),
+                        end_ms: Some(at),
+                        user_message_id: Some(msg_id.clone()),
+                        queue_position: None,
+                        queue_held: false,
+                    });
+                    current_run = Some(run_id.clone());
+                    run_id
+                };
+                let run_opt = if run_id.is_empty() { None } else { Some(run_id) };
+                self.messages.push(HistMsg {
+                    id: msg_id.clone(),
+                    role: "user".into(),
+                    text: text.clone(),
+                    run_id: run_opt.clone(),
+                    at,
+                    attachments: Vec::new(),
+                });
+                let ordinal = self.next_ordinal;
+                self.next_ordinal += 1;
+                let item_id = format!("i-{}-{}", self.id, ordinal);
+                self.items.push(ItemInfo {
+                    id: item_id,
+                    kind: "user_message".into(),
+                    status: "completed".into(),
+                    run_id: run_opt,
+                    ordinal,
+                    start_ms: at,
+                    end_ms: Some(at),
+                    update_ms: at,
+                    body: json!({
+                        "messageId": msg_id,
+                        "createdBy": "user",
+                        "creationSource": "web",
+                        "inputIntent": intent,
+                        "text": text
+                    }),
+                    streaming: false,
+                });
+            } else if role == "assistant" {
+                let run_id =
+                    current_run.clone().or_else(|| self.runs.last().map(|run| run.id.clone()));
+                let ordinal = self.next_ordinal;
+                self.next_ordinal += 1;
+                let item_id = format!("i-{}-{}", self.id, ordinal);
+                self.messages.push(HistMsg {
+                    id: item_id.clone(),
+                    role: "assistant".into(),
+                    text: text.clone(),
+                    run_id: run_id.clone(),
+                    at,
+                    attachments: Vec::new(),
+                });
+                self.items.push(ItemInfo {
+                    id: item_id.clone(),
+                    kind: "assistant_message".into(),
+                    status: "completed".into(),
+                    run_id,
+                    ordinal,
+                    start_ms: at,
+                    end_ms: Some(at),
+                    update_ms: at,
+                    body: json!({
+                        "messageId": item_id,
+                        "text": text,
+                        "phase": "final_answer",
+                        "streaming": false
+                    }),
+                    streaming: false,
+                });
+            }
+        }
+        if self.running {
+            if let Some(run) = self.runs.last_mut() {
+                run.status = "running".into();
+                run.end_ms = None;
+                self.active_run = Some(run.id.clone());
+            }
+        }
+    }
+
+    fn ensure_active_run(&mut self, at: u64, user_message_id: Option<String>) -> String {
+        if let Some(id) = &self.active_run {
+            if let Some(run) = self.runs.iter_mut().find(|run| &run.id == id) {
+                if run.user_message_id.is_none() {
+                    run.user_message_id = user_message_id;
+                }
+                run.status = "running".into();
+                return id.clone();
+            }
+        }
+        self.run_count += 1;
+        let id = format!("r-{}-{}", self.id, self.run_count);
+        self.runs.push(RunInfo {
+            id: id.clone(),
+            ordinal: self.run_count as i64,
+            status: "running".into(),
+            request_ms: at,
+            start_ms: Some(at),
+            end_ms: None,
+            user_message_id,
+            queue_position: None,
+            queue_held: false,
+        });
+        self.active_run = Some(id.clone());
+        self.running = true;
+        id
+    }
+
+    fn push_item(&mut self, mut item: ItemInfo) -> String {
+        item.ordinal = self.next_ordinal;
+        self.next_ordinal += 1;
+        let id = item.id.clone();
+        self.items.push(item);
+        id
+    }
+
+    fn ensure_assistant_item(&mut self, at: u64) -> String {
+        if let Some(id) = &self.active_assistant {
+            return id.clone();
+        }
+        let run_id = self.ensure_active_run(at, None);
+        let id = format!("i-{}-{}", self.id, self.next_ordinal);
+        let item_id = id.clone();
+        self.push_item(ItemInfo {
+            id,
+            kind: "assistant_message".into(),
+            status: "running".into(),
+            run_id: Some(run_id.clone()),
+            ordinal: 0,
+            start_ms: at,
+            end_ms: None,
+            update_ms: at,
+            body: json!({
+                "messageId": item_id,
+                "text": "",
+                "phase": "final_answer",
+                "streaming": true
+            }),
+            streaming: true,
+        });
+        self.messages.push(HistMsg {
+            id: item_id.clone(),
+            role: "assistant".into(),
+            text: String::new(),
+            run_id: Some(run_id),
+            at,
+            attachments: Vec::new(),
+        });
+        self.active_assistant = Some(item_id.clone());
+        item_id
+    }
+
+    fn on_user_message(&mut self, text: &str, input_intent: &str, message_id: Option<String>) {
+        let at = now_ms();
+        let msg_id = message_id.or_else(|| self.pending_user_message.take()).unwrap_or_else(|| {
+            self.id_seq += 1;
+            format!("m-{}-{}", self.id, self.id_seq)
+        });
+        if let Some(existing_item) = self.items.iter().find(|item| {
+            item.kind == "user_message"
+                && item.body.get("messageId").and_then(Value::as_str) == Some(msg_id.as_str())
+        }) {
+            let existing_item = existing_item.id.clone();
+            if let Some(run_id) = self.queued_runs.remove(&msg_id) {
+                if let Some(run) = self.runs.iter_mut().find(|run| run.id == run_id)
+                    && run.status == "queued"
+                {
+                    run.status = "cancelled".into();
+                    run.end_ms = Some(at);
+                    run.queue_position = None;
+                }
+            }
+            let active = self.ensure_active_run(at, Some(msg_id.clone()));
+            if let Some(item) = self.items.iter_mut().find(|item| item.id == existing_item) {
+                item.body["inputIntent"] = json!(input_intent);
+                item.body["text"] = json!(text);
+                item.run_id = Some(active.clone());
+                item.update_ms = at;
+            }
+            if let Some(message) = self.messages.iter_mut().find(|message| message.id == msg_id) {
+                message.text = text.to_string();
+                message.run_id = Some(active);
+                message.at = at;
+            }
+            self.updated_ms = at;
+            self.running = true;
+            return;
+        }
+        let run_id = self.ensure_active_run(at, Some(msg_id.clone()));
+        self.messages.push(HistMsg {
+            id: msg_id.clone(),
+            role: "user".into(),
+            text: text.to_string(),
+            run_id: Some(run_id.clone()),
+            at,
+            attachments: Vec::new(),
+        });
+        let item_id = format!("i-{}-{}", self.id, self.next_ordinal);
+        self.push_item(ItemInfo {
+            id: item_id,
+            kind: "user_message".into(),
+            status: "completed".into(),
+            run_id: Some(run_id),
+            ordinal: 0,
+            start_ms: at,
+            end_ms: Some(at),
+            update_ms: at,
+            body: json!({
+                "messageId": msg_id,
+                "createdBy": "user",
+                "creationSource": "web",
+                "inputIntent": input_intent,
+                "text": text
+            }),
+            streaming: false,
+        });
+        self.updated_ms = at;
+        self.running = true;
+    }
+
+    fn on_queued_message(
+        &mut self,
+        text: &str,
+        message_id: Option<String>,
+        attachments: Vec<Value>,
+    ) -> (String, String, String) {
+        let at = now_ms();
+        let msg_id = message_id.unwrap_or_else(|| {
+            self.id_seq += 1;
+            format!("m-{}-{}", self.id, self.id_seq)
+        });
+        self.run_count += 1;
+        let run_id = format!("r-{}-{}", self.id, self.run_count);
+        self.runs.push(RunInfo {
+            id: run_id.clone(),
+            ordinal: self.run_count as i64,
+            status: "queued".into(),
+            request_ms: at,
+            start_ms: None,
+            end_ms: None,
+            user_message_id: Some(msg_id.clone()),
+            queue_position: Some(self.run_count as i64),
+            queue_held: false,
+        });
+        self.messages.push(HistMsg {
+            id: msg_id.clone(),
+            role: "user".into(),
+            text: text.to_string(),
+            run_id: Some(run_id.clone()),
+            at,
+            attachments: attachments.clone(),
+        });
+        let ordinal = self.next_ordinal;
+        self.next_ordinal += 1;
+        let item_id = format!("i-{}-{}", self.id, ordinal);
+        self.items.push(ItemInfo {
+            id: item_id.clone(),
+            kind: "user_message".into(),
+            status: "completed".into(),
+            run_id: Some(run_id.clone()),
+            ordinal,
+            start_ms: at,
+            end_ms: Some(at),
+            update_ms: at,
+            body: json!({
+                "messageId": msg_id,
+                "createdBy": "user",
+                "creationSource": "web",
+                "inputIntent": "queued_turn",
+                "text": text,
+                "attachments": attachments,
+            }),
+            streaming: false,
+        });
+        self.queued_runs.insert(msg_id.clone(), run_id.clone());
+        self.updated_ms = at;
+        (run_id, msg_id, item_id)
+    }
+
+    fn on_queued_turn_started(
+        &mut self,
+        message_id: Option<String>,
+    ) -> (Option<String>, Option<String>, Vec<String>, Option<String>) {
+        let at = now_ms();
+        let mut finished_run = None;
+        if let Some(run_id) = self.active_run.clone()
+            && let Some(run) = self.runs.iter_mut().find(|run| run.id == run_id)
+            && run.status == "running"
+        {
+            run.status = "completed".into();
+            run.end_ms = Some(at);
+            finished_run = Some(run_id);
+        }
+        let mut finalized_items = Vec::new();
+        if let Some(item_id) = self.active_assistant.take() {
+            if let Some(item) = self.items.iter_mut().find(|item| item.id == item_id) {
+                item.streaming = false;
+                item.status = "completed".into();
+                item.end_ms = Some(at);
+                item.update_ms = at;
+                item.body["streaming"] = json!(false);
+            }
+            finalized_items.push(item_id);
+        }
+        let queued_id =
+            message_id.as_ref().and_then(|id| self.queued_runs.remove(id)).or_else(|| {
+                let matching = self.runs.iter().rev().find(|run| {
+                    message_id
+                        .as_ref()
+                        .is_none_or(|id| run.user_message_id.as_deref() == Some(id.as_str()))
+                        && (run.status == "queued" || run.queue_position.is_some())
+                });
+                matching
+                    .or_else(|| self.runs.iter().rev().find(|run| run.status == "queued"))
+                    .map(|run| run.id.clone())
+            });
+        let user_item = message_id
+            .as_ref()
+            .and_then(|id| {
+                self.items.iter().find(|item| {
+                    item.body.get("messageId").and_then(Value::as_str) == Some(id.as_str())
+                })
+            })
+            .map(|item| item.id.clone());
+        if let Some(run_id) = queued_id.clone()
+            && let Some(run) = self.runs.iter_mut().find(|run| run.id == run_id)
+        {
+            run.status = "running".into();
+            run.start_ms = Some(at);
+            run.end_ms = None;
+            run.queue_position = None;
+            run.queue_held = false;
+        }
+        self.active_run = queued_id.clone();
+        self.running = true;
+        self.updated_ms = at;
+        (finished_run, queued_id, finalized_items, user_item)
+    }
+
+    fn on_queued_message_failed(
+        &mut self,
+        message_id: Option<String>,
+        _error: &str,
+    ) -> (Option<String>, Option<String>) {
+        let at = now_ms();
+        let run_id = message_id.as_ref().and_then(|id| self.queued_runs.remove(id));
+        if let Some(run_id) = run_id.as_ref()
+            && let Some(run) = self.runs.iter_mut().find(|run| &run.id == run_id)
+        {
+            run.status = "cancelled".into();
+            run.end_ms = Some(at);
+        }
+        let item_id = message_id.as_ref().and_then(|id| {
+            self.items
+                .iter()
+                .rev()
+                .find(|item| {
+                    item.body.get("messageId").and_then(Value::as_str) == Some(id.as_str())
+                })
+                .map(|item| item.id.clone())
+        });
+        self.updated_ms = at;
+        (run_id, item_id)
+    }
+
+    fn on_queue_changed(&mut self, queued: &[Value]) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let at = now_ms();
+        let mut kept: BTreeSet<String> = BTreeSet::new();
+        let mut changed_runs = Vec::new();
+        let mut changed_messages = Vec::new();
+        let mut changed_items = Vec::new();
+        let known: HashMap<String, String> = self.queued_runs.clone();
+        for (index, entry) in queued.iter().enumerate() {
+            let message_id =
+                entry.get("messageId").and_then(Value::as_str).unwrap_or("").to_string();
+            if message_id.is_empty() {
+                continue;
+            }
+            let text = entry.get("text").and_then(Value::as_str).unwrap_or("").to_string();
+            let held = entry.get("queueHeld").and_then(Value::as_bool).unwrap_or(false);
+            let attachments: Vec<Value> =
+                entry.get("attachments").and_then(Value::as_array).cloned().unwrap_or_default();
+            kept.insert(message_id.clone());
+            let Some(run_id) = known.get(&message_id).cloned() else {
+                let (run_id, created_message, item_id) =
+                    self.on_queued_message(&text, Some(message_id.clone()), attachments);
+                if let Some(run) = self.runs.iter_mut().find(|run| run.id == run_id) {
+                    run.queue_position = Some((index + 1) as i64);
+                    run.queue_held = held;
+                }
+                changed_runs.push(run_id);
+                changed_messages.push(created_message);
+                changed_items.push(item_id);
+                continue;
+            };
+            let position = Some((index + 1) as i64);
+            if let Some(run) = self.runs.iter_mut().find(|run| run.id == run_id) {
+                if run.status != "queued" {
+                    run.status = "queued".into();
+                    run.end_ms = None;
+                    run.start_ms = None;
+                }
+                run.queue_position = position;
+                run.queue_held = held;
+                changed_runs.push(run_id);
+            }
+            if let Some(message) = self.messages.iter_mut().find(|message| message.id == message_id)
+                && (message.text != text || message.attachments != attachments)
+            {
+                message.text = text.clone();
+                message.attachments = attachments.clone();
+                message.at = at;
+                changed_messages.push(message_id.clone());
+            }
+            for item in &mut self.items {
+                if item.kind == "user_message"
+                    && item.body.get("messageId").and_then(Value::as_str)
+                        == Some(message_id.as_str())
+                    && (item.body.get("text").and_then(Value::as_str) != Some(text.as_str())
+                        || item.body.get("attachments") != Some(&json!(attachments)))
+                {
+                    item.body["text"] = json!(text.clone());
+                    item.body["attachments"] = json!(attachments);
+                    item.update_ms = at;
+                    changed_items.push(item.id.clone());
+                }
+            }
+        }
+        let missing: Vec<String> =
+            self.queued_runs.keys().filter(|id| !kept.contains(*id)).cloned().collect();
+        for message_id in missing {
+            if let Some(run_id) = self.queued_runs.remove(&message_id)
+                && let Some(run) = self.runs.iter_mut().find(|run| run.id == run_id)
+                && run.status == "queued"
+            {
+                run.status = "cancelled".into();
+                run.end_ms = Some(at);
+                run.queue_position = None;
+                run.queue_held = false;
+                changed_runs.push(run_id);
+            }
+        }
+        self.updated_ms = at;
+        (changed_runs, changed_messages, changed_items)
+    }
+
+    /// Appends one streamed chunk. Returns the item id, whether the assistant item was just
+    /// created (so the UI still needs the first snapshot), and the UTF-16 offset before this chunk.
+    fn on_text_delta(&mut self, delta: &str) -> (String, bool, usize) {
+        let at = now_ms();
+        let created = self.active_assistant.is_none();
+        let item_id = self.ensure_assistant_item(at);
+        let mut next_text = String::new();
+        let mut run_id = None;
+        let mut offset_before = 0;
+        if let Some(item) = self.items.iter_mut().find(|item| item.id == item_id) {
+            let before = item.body.get("text").and_then(Value::as_str).unwrap_or("");
+            offset_before = utf16_len(before);
+            next_text = format!("{before}{delta}");
+            item.body["text"] = json!(next_text);
+            item.update_ms = at;
+            item.status = "running".into();
+            run_id = item.run_id.clone();
+        }
+        if let Some(message) = self.messages.iter_mut().find(|message| message.id == item_id) {
+            message.text = next_text;
+            message.at = at;
+        } else {
+            self.messages.push(HistMsg {
+                id: item_id.clone(),
+                role: "assistant".into(),
+                text: next_text,
+                run_id,
+                at,
+                attachments: Vec::new(),
+            });
+        }
+        self.updated_ms = at;
+        (item_id, created, offset_before)
+    }
+
+    fn on_assistant_final(&mut self, text: &str) {
+        let at = now_ms();
+        let item_id = match self.active_assistant.take() {
+            Some(id) => id,
+            None => self.ensure_assistant_item(at),
+        };
+        self.active_assistant = None;
+        if let Some(item) = self.items.iter_mut().find(|item| item.id == item_id) {
+            item.body["text"] = json!(text);
+            item.body["streaming"] = json!(false);
+            item.streaming = false;
+            item.status = "completed".into();
+            item.end_ms = Some(at);
+            item.update_ms = at;
+        }
+        if let Some(message) = self.messages.iter_mut().find(|message| message.id == item_id) {
+            message.text = text.to_string();
+            message.at = at;
+        } else {
+            self.messages.push(HistMsg {
+                id: item_id,
+                role: "assistant".into(),
+                text: text.to_string(),
+                run_id: self.active_run.clone(),
+                at,
+                attachments: Vec::new(),
+            });
+        }
+        self.updated_ms = at;
+    }
+
+    fn on_tool_start(&mut self, name: &str, call: &str) -> String {
+        let at = now_ms();
+        let run_id = self.ensure_active_run(at, None);
+        self.active_assistant = None;
+        let input = if name == "bash" {
+            self.last_approval_prompt.clone().unwrap_or_else(|| "bash".into())
+        } else if call.is_empty() {
+            name.to_string()
+        } else {
+            format!("{name} {call}")
+        };
+        let id = format!("i-{}-{}", self.id, self.next_ordinal);
+        self.push_item(ItemInfo {
+            id: id.clone(),
+            kind: "command_execution".into(),
+            status: "running".into(),
+            run_id: Some(run_id),
+            ordinal: 0,
+            start_ms: at,
+            end_ms: None,
+            update_ms: at,
+            body: json!({ "input": input, "description": name, "output": Value::Null }),
+            streaming: false,
+        });
+        self.updated_ms = at;
+        id
+    }
+
+    fn on_tool_end(&mut self, _name: &str, failed: bool) -> Option<String> {
+        let at = now_ms();
+        let mut changed = None;
+        if let Some(item) = self
+            .items
+            .iter_mut()
+            .rev()
+            .find(|item| item.kind == "command_execution" && item.status == "running")
+        {
+            item.status = if failed { "failed" } else { "completed" }.into();
+            item.end_ms = Some(at);
+            item.update_ms = at;
+            item.body["exitCode"] = json!(if failed { 1 } else { 0 });
+            item.body["output"] = json!(if failed { "command failed" } else { "completed" });
+            changed = Some(item.id.clone());
+        }
+        self.updated_ms = at;
+        changed
+    }
+
+    fn on_dialog(&mut self, event: &Value) -> (Option<String>, Option<String>) {
+        let at = now_ms();
+        let id = event.get("dialogId").and_then(Value::as_str).unwrap_or("").to_string();
+        if id.is_empty() {
+            return (None, None);
+        }
+        let method = event.get("method").and_then(Value::as_str).unwrap_or("select").to_string();
+        let options: Vec<String> = event
+            .get("options")
+            .and_then(Value::as_array)
+            .map(|items| items.iter().filter_map(Value::as_str).map(str::to_owned).collect())
+            .unwrap_or_default();
+        let title = event.get("title").and_then(Value::as_str).unwrap_or("Question").to_string();
+        let permission = event.get("permissionRequest").filter(|value| !value.is_null());
+        if method == "select" && permission.is_none() {
+            let question_options: Vec<Value> =
+                options.iter().map(|label| json!({ "label": label, "description": "" })).collect();
+            let questions = vec![json!({
+                "id": "answer",
+                "header": "Question",
+                "question": title,
+                "options": question_options,
+                "allowCustomAnswer": true
+            })];
+            let item_id = self.on_user_input_dialog(&id, "select_question", options, questions, at);
+            return (Some(item_id), Some(id));
+        }
+        if method == "question" {
+            let raw = event.get("questions").and_then(Value::as_array).cloned().unwrap_or_default();
+            let mut questions = Vec::new();
+            for (index, question) in raw.iter().enumerate() {
+                let qid = question
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .unwrap_or_else(|| format!("q{}", index + 1));
+                let header = question
+                    .get("header")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Question")
+                    .to_string();
+                let text = question
+                    .get("question")
+                    .and_then(Value::as_str)
+                    .or_else(|| question.get("message").and_then(Value::as_str))
+                    .unwrap_or("")
+                    .to_string();
+                let source_options =
+                    question.get("options").and_then(Value::as_array).cloned().unwrap_or_default();
+                let t3_options: Vec<Value> = source_options
+                    .iter()
+                    .map(|option| {
+                        if let Some(label) = option.as_str() {
+                            json!({ "label": label, "description": "" })
+                        } else {
+                            json!({
+                                "label": option.get("label").and_then(Value::as_str).unwrap_or("Option"),
+                                "description": option.get("description").and_then(Value::as_str).unwrap_or("")
+                            })
+                        }
+                    })
+                    .collect();
+                let multi = question
+                    .get("multiSelect")
+                    .or_else(|| question.get("multi_select"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let allow_custom = question
+                    .get("allowCustomAnswer")
+                    .or_else(|| question.get("allow_custom_answer"))
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                questions.push(json!({
+                    "id": qid,
+                    "header": header,
+                    "question": text,
+                    "options": t3_options,
+                    "multiSelect": multi,
+                    "allowCustomAnswer": allow_custom
+                }));
+            }
+            if questions.is_empty() {
+                questions.push(json!({
+                    "id": "answer",
+                    "header": "Question",
+                    "question": title,
+                    "options": [],
+                    "allowCustomAnswer": true
+                }));
+            }
+            let item_id = self.on_user_input_dialog(&id, "question", Vec::new(), questions, at);
+            return (Some(item_id), Some(id));
+        }
+        if method == "input" || method == "editor" {
+            let header = if method == "editor" { "Editor" } else { "Input" };
+            let message = event
+                .get("message")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty());
+            let question_text = message.unwrap_or(title.as_str()).to_string();
+            let mut question = json!({
+                "id": "answer",
+                "header": header,
+                "question": question_text,
+                "options": [],
+                "allowCustomAnswer": true
+            });
+            if method == "editor"
+                && let Some(prefill) = event.get("prefill").and_then(Value::as_str)
+            {
+                question["initialAnswer"] = json!(prefill);
+            }
+            let item_id = self.on_user_input_dialog(&id, &method, Vec::new(), vec![question], at);
+            return (Some(item_id), Some(id));
+        }
+        let target_kind = permission
+            .and_then(|value| value.get("target"))
+            .and_then(|value| value.get("kind"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let request_kind = if target_kind == "command" { "command" } else { "permission" };
+        let prompt = permission
+            .and_then(|value| value.get("target"))
+            .and_then(|value| value.get("values"))
+            .and_then(Value::as_array)
+            .and_then(|values| values.first())
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| {
+                permission
+                    .and_then(|value| value.get("preview"))
+                    .and_then(|value| value.get("text"))
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+            })
+            .unwrap_or_else(|| title.clone());
+        let reason = if prompt == title { None } else { Some(title.clone()) };
+        let supports_feedback = method == "select"
+            && options.iter().any(|option| {
+                let lower = option.to_ascii_lowercase();
+                lower.contains("deny") && lower.contains("feedback")
+            });
+        self.dialogs.insert(id.clone(), DialogInfo { method, options, questions: Vec::new() });
+        let item_id = format!("item-approval-{id}");
+        self.push_item(ItemInfo {
+            id: item_id.clone(),
+            kind: "approval_request".into(),
+            status: "pending".into(),
+            run_id: self.active_run.clone(),
+            ordinal: 0,
+            start_ms: at,
+            end_ms: None,
+            update_ms: at,
+            body: json!({
+                "requestId": id,
+                "requestKind": request_kind,
+                "prompt": prompt,
+                "reason": reason
+            }),
+            streaming: false,
+        });
+        self.requests.push(ReqInfo {
+            id: id.clone(),
+            kind: request_kind.to_string(),
+            status: "pending".into(),
+            created_ms: at,
+            resolved_ms: None,
+            decision: None,
+            feedback: None,
+            supports_feedback,
+            node_id: format!("node-{id}"),
+        });
+        self.pending_request = Some(id.clone());
+        self.last_approval_prompt = Some(prompt);
+        self.updated_ms = at;
+        (Some(item_id), Some(id))
+    }
+
+    fn on_user_input_dialog(
+        &mut self,
+        id: &str,
+        method: &str,
+        options: Vec<String>,
+        questions: Vec<Value>,
+        at: u64,
+    ) -> String {
+        self.dialogs.insert(
+            id.to_string(),
+            DialogInfo { method: method.to_string(), options, questions: questions.clone() },
+        );
+        let item_id = format!("item-question-{id}");
+        self.push_item(ItemInfo {
+            id: item_id.clone(),
+            kind: "user_input_request".into(),
+            status: "pending".into(),
+            run_id: self.active_run.clone(),
+            ordinal: 0,
+            start_ms: at,
+            end_ms: None,
+            update_ms: at,
+            body: json!({ "requestId": id, "questions": questions }),
+            streaming: false,
+        });
+        self.requests.push(ReqInfo {
+            id: id.to_string(),
+            kind: "user_input".into(),
+            status: "pending".into(),
+            created_ms: at,
+            resolved_ms: None,
+            decision: None,
+            feedback: None,
+            supports_feedback: false,
+            node_id: format!("node-{id}"),
+        });
+        self.pending_request = Some(id.to_string());
+        self.updated_ms = at;
+        item_id
+    }
+
+    fn on_dialog_closed(&mut self, dialog_id: &str) -> (Option<String>, Option<String>) {
+        let at = now_ms();
+        let mut request_id = None;
+        if let Some(request) =
+            self.requests.iter_mut().rev().find(|request| request.id == dialog_id)
+        {
+            request.status = "resolved".into();
+            request.resolved_ms = Some(at);
+            request_id = Some(request.id.clone());
+        }
+        let mut item_id = None;
+        if let Some(item) = self.items.iter_mut().rev().find(|item| {
+            matches!(item.kind.as_str(), "approval_request" | "user_input_request")
+                && item.body.get("requestId").and_then(Value::as_str) == Some(dialog_id)
+        }) {
+            item.status = "completed".into();
+            item.end_ms = Some(at);
+            item.update_ms = at;
+            item_id = Some(item.id.clone());
+        }
+        if self.pending_request.as_deref() == Some(dialog_id) {
+            self.pending_request = None;
+        }
+        self.dialogs.remove(dialog_id);
+        self.updated_ms = at;
+        (request_id, item_id)
+    }
+
+    fn on_notice(&mut self, text: &str, level: &str) {
+        if text.trim().is_empty() {
+            return;
+        }
+        let at = now_ms();
+        let id = format!("i-{}-{}", self.id, self.next_ordinal);
+        self.push_item(ItemInfo {
+            id,
+            kind: "system_notice".into(),
+            status: "completed".into(),
+            run_id: self.active_run.clone(),
+            ordinal: 0,
+            start_ms: at,
+            end_ms: Some(at),
+            update_ms: at,
+            body: json!({ "message": text, "level": level }),
+            streaming: false,
+        });
+        self.updated_ms = at;
+    }
+
+    fn on_run_finished(&mut self, reason: &str) -> (Vec<String>, Vec<String>, Vec<String>) {
+        let at = now_ms();
+        let status = match reason {
+            "completed" => "completed",
+            "stopped" => "interrupted",
+            _ => "failed",
+        };
+        let mut changed_runs = Vec::new();
+        if let Some(run_id) = self.active_run.take() {
+            if let Some(run) = self.runs.iter_mut().find(|run| run.id == run_id) {
+                run.status = status.into();
+                run.end_ms = Some(at);
+            }
+            changed_runs.push(run_id);
+        }
+        for run in &mut self.runs {
+            if run.status == "queued" {
+                run.status = "cancelled".into();
+                run.end_ms = Some(at);
+                changed_runs.push(run.id.clone());
+            }
+        }
+        self.queued_runs.clear();
+        let mut changed_items = Vec::new();
+        for item in &mut self.items {
+            if item.streaming {
+                item.streaming = false;
+                if let Some(body) = item.body.as_object_mut() {
+                    body.insert("streaming".into(), json!(false));
+                }
+                if item.status == "running" {
+                    item.status = "completed".into();
+                    item.end_ms = Some(at);
+                    item.update_ms = at;
+                }
+                changed_items.push(item.id.clone());
+            }
+            if item.kind == "command_execution" && item.status == "running" {
+                item.status = if reason == "error" { "failed" } else { "cancelled" }.into();
+                item.end_ms = Some(at);
+                item.update_ms = at;
+                item.body["exitCode"] = json!(if reason == "error" { 1 } else { 130 });
+                changed_items.push(item.id.clone());
+            }
+        }
+        let mut changed_requests = Vec::new();
+        for request in &mut self.requests {
+            if request.status == "pending" {
+                request.status = "cancelled".into();
+                request.resolved_ms = Some(at);
+                changed_requests.push(request.id.clone());
+            }
+            if let Some(item) = self.items.iter_mut().rev().find(|item| {
+                item.kind == "approval_request"
+                    && item.body.get("requestId").and_then(Value::as_str)
+                        == Some(request.id.as_str())
+            }) && item.status == "pending"
+            {
+                item.status = "cancelled".into();
+                item.end_ms = Some(at);
+                item.update_ms = at;
+                if !changed_items.contains(&item.id) {
+                    changed_items.push(item.id.clone());
+                }
+            }
+        }
+        self.pending_request = None;
+        self.dialogs.clear();
+        self.active_assistant = None;
+        self.running = false;
+        self.updated_ms = at;
+        if reason != "error" {
+            self.last_error = None;
+            self.last_error_class = None;
+        }
+        (changed_runs, changed_items, changed_requests)
+    }
+}
+
+struct DeltaUpdate {
+    thread_id: String,
+    item_id: String,
+    offset: usize,
+    chunk: String,
+    at_ms: u64,
+}
+
+enum DetailPlan {
+    Item(String),
+    Run(String),
+    Message(String),
+    Request(String),
+    Delta { item_id: String, offset: usize, chunk: String, at_ms: u64 },
+}
+
+enum ShellUpdate {
+    Thread(String),
+    Removed(String),
+}
+
+struct DetailChange {
+    thread_id: String,
+    kind: String,
+    payload: Value,
+    at_ms: u64,
+}
+
+struct ShimState {
+    project_name: String,
+    project_root: String,
+    projects: Vec<Value>,
+    default_project_id: String,
+    default_thread_env_mode: String,
+    project_settings_overrides: Value,
+    model: String,
+    default_provider: String,
+    default_model: String,
+    default_runtime_mode: String,
+    provider_catalog: Vec<Value>,
+    catalog_error: Option<String>,
+    /// Real paired-machine summary from helmr-host (config.helmrMachines for the sidebar badge).
+    helmr_machines: Option<Value>,
+    manager_id: String,
+    /// Events for a terminal whose attach snapshot has not been delivered yet.
+    pending_terminal: HashMap<String, Vec<Value>>,
+    engine: String,
+    token: String,
+    threads: BTreeMap<String, ThreadState>,
+    clients: Vec<ClientEntry>,
+    next_client: u64,
+    seq: u64,
+    detail_seq: u64,
+    dirty_shell: bool,
+    dirty_threads: BTreeSet<String>,
+    shell_updates: Vec<ShellUpdate>,
+    detail_changes: Vec<DetailChange>,
+    deltas: Vec<DeltaUpdate>,
+    pending_attachments: HashMap<String, Value>,
+    next_attachment_id: u64,
+    created_ms: u64,
+}
+
+impl ShimState {
+    fn new(hello: &Value, token: &str) -> Self {
+        let now = now_ms();
+        let projects = hello
+            .get("projects")
+            .and_then(Value::as_array)
+            .cloned()
+            .filter(|projects| !projects.is_empty())
+            .unwrap_or_else(|| {
+                vec![json!({
+                    "id": PROJECT_ID,
+                    "title": hello.get("project").and_then(|p| p.get("name")).and_then(Value::as_str).unwrap_or("workspace"),
+                    "workspaceRoot": hello.get("project").and_then(|p| p.get("root")).and_then(Value::as_str).unwrap_or("."),
+                })]
+            });
+        let default_project_id = hello
+            .get("project")
+            .and_then(|p| p.get("id"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| {
+                projects
+                    .first()
+                    .and_then(|project| project.get("id"))
+                    .and_then(Value::as_str)
+                    .unwrap_or(PROJECT_ID)
+                    .to_string()
+            });
+        let default_project = projects
+            .iter()
+            .find(|project| {
+                project.get("id").and_then(Value::as_str) == Some(default_project_id.as_str())
+            })
+            .or_else(|| projects.first());
+        let mut state = Self {
+            project_name: default_project
+                .and_then(|p| p.get("title"))
+                .and_then(Value::as_str)
+                .unwrap_or("workspace")
+                .to_string(),
+            project_root: default_project
+                .and_then(|p| p.get("workspaceRoot"))
+                .and_then(Value::as_str)
+                .unwrap_or(".")
+                .to_string(),
+            projects,
+            default_project_id,
+            default_thread_env_mode: hello
+                .get("defaultThreadEnvMode")
+                .and_then(Value::as_str)
+                .unwrap_or("local")
+                .to_string(),
+            project_settings_overrides: hello
+                .get("projectSettingsOverrides")
+                .cloned()
+                .unwrap_or_else(|| json!({})),
+            model: hello.get("model").and_then(Value::as_str).unwrap_or("default").to_string(),
+            default_provider: hello
+                .get("provider")
+                .and_then(Value::as_str)
+                .unwrap_or("opencode-go")
+                .to_string(),
+            default_model: hello
+                .get("model")
+                .and_then(Value::as_str)
+                .unwrap_or("default")
+                .to_string(),
+            default_runtime_mode: hello
+                .get("runtimeMode")
+                .and_then(Value::as_str)
+                .unwrap_or("full-access")
+                .to_string(),
+            provider_catalog: Vec::new(),
+            catalog_error: None,
+            helmr_machines: None,
+            manager_id: format!(
+                "helmr-host-{}",
+                hello.get("pid").and_then(Value::as_u64).unwrap_or(0)
+            ),
+            pending_terminal: HashMap::new(),
+            engine: hello.get("engine").and_then(Value::as_str).unwrap_or("omo").to_string(),
+            token: token.to_string(),
+            threads: BTreeMap::new(),
+            clients: Vec::new(),
+            next_client: 1,
+            seq: 1,
+            detail_seq: 1,
+            dirty_shell: false,
+            dirty_threads: BTreeSet::new(),
+            shell_updates: Vec::new(),
+            detail_changes: Vec::new(),
+            deltas: Vec::new(),
+            pending_attachments: HashMap::new(),
+            next_attachment_id: 1,
+            created_ms: now,
+        };
+        if let Some(threads) = hello.get("threads").and_then(Value::as_array) {
+            for summary in threads {
+                let mut thread = ThreadState::from_summary(summary, now);
+                if thread.provider.is_empty() {
+                    thread.provider = state.default_provider.clone();
+                }
+                if thread.model.is_empty() {
+                    thread.model = state.default_model.clone();
+                }
+                if thread.runtime_mode.is_empty() {
+                    thread.runtime_mode = state.default_runtime_mode.clone();
+                }
+                if thread.project_id.is_empty() {
+                    thread.project_id = state.default_project_id.clone();
+                }
+                if let Some(queued) = summary.get("queued").and_then(Value::as_array) {
+                    thread.on_queue_changed(queued);
+                }
+                state.threads.insert(thread.id.clone(), thread);
+            }
+        }
+        state
+    }
+
+    fn register_client(&mut self) -> u64 {
+        let id = self.next_client;
+        self.next_client += 1;
+        self.clients.push(ClientEntry { id, tx: None, subs: Vec::new() });
+        id
+    }
+
+    fn add_sub(&mut self, client_id: u64, request_id: &str, kind: SubKind) {
+        if let Some(client) = self.clients.iter_mut().find(|client| client.id == client_id) {
+            client.subs.push(Sub { request_id: request_id.to_string(), kind });
+        }
+    }
+
+    fn on_host_push(&mut self, value: &Value) {
+        match value.get("type").and_then(Value::as_str) {
+            Some("terminal_event") => {
+                let thread_id =
+                    value.get("threadId").and_then(Value::as_str).unwrap_or("").to_string();
+                let terminal_id =
+                    value.get("terminalId").and_then(Value::as_str).unwrap_or("").to_string();
+                let event = value.get("event").cloned().unwrap_or(Value::Null);
+                let key = format!("{thread_id}\u{1f}{terminal_id}");
+                if let Some(buffer) = self.pending_terminal.get_mut(&key) {
+                    buffer.push(event);
+                    return;
+                }
+                self.deliver_terminal(&thread_id, &terminal_id, event);
+            }
+            Some("terminal_meta") => {
+                let action = value.get("action").and_then(Value::as_str).unwrap_or("upsert");
+                let terminal_id =
+                    value.get("terminalId").and_then(Value::as_str).unwrap_or("").to_string();
+                let thread_id =
+                    value.get("threadId").and_then(Value::as_str).unwrap_or("").to_string();
+                let event = if action == "remove" {
+                    json!({
+                        "type": "remove",
+                        "terminalId": terminal_id,
+                        "threadId": thread_id,
+                    })
+                } else {
+                    json!({
+                        "type": "upsert",
+                        "terminal": value.get("terminal").cloned().unwrap_or(Value::Null),
+                    })
+                };
+                self.push_to_sub(|kind| matches!(kind, SubKind::TerminalMetadata), event);
+            }
+            Some("inbound_changed") => {
+                let event = json!({
+                    "inbound": wire_inbound_list(value.get("inbound")),
+                    "unread": value.get("unread").cloned().unwrap_or(json!(0)),
+                });
+                self.push_to_sub(|kind| matches!(kind, SubKind::BotsInbound), event);
+            }
+            Some("threads_changed") => {
+                let now = now_ms();
+                if let Some(summaries) = value.get("threads").and_then(Value::as_array) {
+                    let mut present = BTreeSet::new();
+                    for summary in summaries {
+                        let id =
+                            summary.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+                        if id.is_empty() {
+                            continue;
+                        }
+                        present.insert(id.clone());
+                        let thread = self
+                            .threads
+                            .entry(id.clone())
+                            .or_insert_with(|| ThreadState::from_summary(summary, now));
+                        if thread.id.is_empty() {
+                            thread.id = id.clone();
+                        }
+                        if let Some(title) = summary.get("title").and_then(Value::as_str) {
+                            thread.title = title.to_string();
+                        }
+                        if let Some(updated) = summary.get("updatedAt").and_then(Value::as_u64) {
+                            thread.updated_ms = thread.updated_ms.max(updated);
+                        }
+                        thread.running =
+                            summary.get("status").and_then(Value::as_str) == Some("running");
+                        thread.archived_ms = summary.get("archivedAt").and_then(Value::as_u64);
+                        thread.forked_from_thread_id = summary
+                            .get("forkedFromThreadId")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        thread.forked_from_run_id = summary
+                            .get("forkedFromRunId")
+                            .and_then(Value::as_str)
+                            .map(str::to_string);
+                        self.shell_updates.push(ShellUpdate::Thread(id));
+                    }
+                    let removed: Vec<String> =
+                        self.threads.keys().filter(|id| !present.contains(*id)).cloned().collect();
+                    for id in removed {
+                        self.threads.remove(&id);
+                        self.dirty_threads.remove(&id);
+                        self.shell_updates.push(ShellUpdate::Removed(id));
+                    }
+                }
+            }
+            Some("event") => {
+                let thread_id =
+                    value.get("threadId").and_then(Value::as_str).unwrap_or("").to_string();
+                let event = value.get("event").cloned().unwrap_or(Value::Null);
+                if thread_id.is_empty() {
+                    return;
+                }
+                let kind = event.get("type").and_then(Value::as_str).unwrap_or("");
+                let mut shell_dirty = false;
+                let mut thread_dirty = true;
+                let mut plans: Vec<DetailPlan> = Vec::new();
+                {
+                    let Some(thread) = self.threads.get_mut(&thread_id) else { return };
+                    match kind {
+                        "user_message" => {
+                            let text = event.get("text").and_then(Value::as_str).unwrap_or("");
+                            let intent = event
+                                .get("inputIntent")
+                                .and_then(Value::as_str)
+                                .unwrap_or("turn_start");
+                            let message_id =
+                                event.get("messageId").and_then(Value::as_str).map(str::to_string);
+                            thread.on_user_message(text, intent, message_id);
+                            shell_dirty = true;
+                        }
+                        "run_started" => {
+                            let at = now_ms();
+                            thread.running = true;
+                            let run_id = thread.ensure_active_run(at, None);
+                            thread.updated_ms = at;
+                            plans.push(DetailPlan::Run(run_id));
+                            shell_dirty = true;
+                            thread_dirty = false;
+                        }
+                        "text_delta" => {
+                            let chunk = event.get("delta").and_then(Value::as_str).unwrap_or("");
+                            let (item_id, created, offset) = thread.on_text_delta(chunk);
+                            if created {
+                                // The first chunk arrives with a fresh assistant item in a snapshot.
+                                thread_dirty = true;
+                            } else {
+                                thread_dirty = false;
+                                plans.push(DetailPlan::Delta {
+                                    item_id,
+                                    offset,
+                                    chunk: chunk.to_string(),
+                                    at_ms: now_ms(),
+                                });
+                            }
+                        }
+                        "assistant_final" => {
+                            thread.on_assistant_final(
+                                event.get("text").and_then(Value::as_str).unwrap_or(""),
+                            );
+                        }
+                        "tool_start" => {
+                            let item_id = thread.on_tool_start(
+                                event.get("name").and_then(Value::as_str).unwrap_or("tool"),
+                                event.get("toolCallId").and_then(Value::as_str).unwrap_or(""),
+                            );
+                            plans.push(DetailPlan::Item(item_id));
+                            thread_dirty = false;
+                        }
+                        "tool_end" => {
+                            if let Some(item_id) = thread.on_tool_end(
+                                event.get("name").and_then(Value::as_str).unwrap_or("tool"),
+                                event.get("isError").and_then(Value::as_bool).unwrap_or(false),
+                            ) {
+                                plans.push(DetailPlan::Item(item_id));
+                            }
+                            thread_dirty = false;
+                        }
+                        "dialog" => {
+                            let (item_id, request_id) = thread.on_dialog(&event);
+                            if let Some(request_id) = request_id {
+                                plans.push(DetailPlan::Request(request_id));
+                            }
+                            if let Some(item_id) = item_id {
+                                plans.push(DetailPlan::Item(item_id));
+                            }
+                            shell_dirty = true;
+                        }
+                        "dialog_closed" => {
+                            let (request_id, item_id) = thread.on_dialog_closed(
+                                event.get("dialogId").and_then(Value::as_str).unwrap_or(""),
+                            );
+                            if let Some(request_id) = request_id {
+                                plans.push(DetailPlan::Request(request_id));
+                            }
+                            if let Some(item_id) = item_id {
+                                plans.push(DetailPlan::Item(item_id));
+                            }
+                            shell_dirty = true;
+                        }
+                        "notice" => {
+                            thread.on_notice(
+                                event.get("text").and_then(Value::as_str).unwrap_or(""),
+                                event.get("level").and_then(Value::as_str).unwrap_or("info"),
+                            );
+                        }
+                        "run_error" => {
+                            thread.last_error = Some(
+                                event
+                                    .get("message")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("OmO turn failed")
+                                    .to_string(),
+                            );
+                            thread.last_error_class = Some("provider_error".into());
+                            shell_dirty = true;
+                        }
+                        "run_finished" => {
+                            let (runs, items, requests) = thread.on_run_finished(
+                                event.get("reason").and_then(Value::as_str).unwrap_or("completed"),
+                            );
+                            for run_id in runs {
+                                plans.push(DetailPlan::Run(run_id));
+                            }
+                            for item_id in items {
+                                plans.push(DetailPlan::Item(item_id));
+                            }
+                            for request_id in requests {
+                                plans.push(DetailPlan::Request(request_id));
+                            }
+                            shell_dirty = true;
+                            thread_dirty = false;
+                        }
+                        "queued_message" => {
+                            let text = event.get("text").and_then(Value::as_str).unwrap_or("");
+                            let message_id =
+                                event.get("messageId").and_then(Value::as_str).map(str::to_string);
+                            let attachments = event
+                                .get("attachments")
+                                .and_then(Value::as_array)
+                                .cloned()
+                                .unwrap_or_default();
+                            let (run_id, msg_id, item_id) =
+                                thread.on_queued_message(text, message_id, attachments);
+                            plans.push(DetailPlan::Run(run_id));
+                            plans.push(DetailPlan::Message(msg_id));
+                            plans.push(DetailPlan::Item(item_id));
+                            shell_dirty = true;
+                            thread_dirty = false;
+                        }
+                        "queued_turn_started" => {
+                            let message_id =
+                                event.get("messageId").and_then(Value::as_str).map(str::to_string);
+                            let (finished, queued, finalized, user_item) =
+                                thread.on_queued_turn_started(message_id);
+                            if let Some(run_id) = finished {
+                                plans.push(DetailPlan::Run(run_id));
+                            }
+                            if let Some(run_id) = queued {
+                                plans.push(DetailPlan::Run(run_id));
+                            }
+                            for item_id in finalized {
+                                plans.push(DetailPlan::Item(item_id));
+                            }
+                            if let Some(item_id) = user_item {
+                                plans.push(DetailPlan::Item(item_id));
+                            }
+                            shell_dirty = true;
+                            thread_dirty = false;
+                        }
+                        "queued_message_failed" => {
+                            let message_id =
+                                event.get("messageId").and_then(Value::as_str).map(str::to_string);
+                            let error = event.get("error").and_then(Value::as_str).unwrap_or("");
+                            let (run_id, item_id) =
+                                thread.on_queued_message_failed(message_id, error);
+                            if let Some(run_id) = run_id {
+                                plans.push(DetailPlan::Run(run_id));
+                            }
+                            if let Some(item_id) = item_id {
+                                plans.push(DetailPlan::Item(item_id));
+                            }
+                            shell_dirty = true;
+                            thread_dirty = false;
+                        }
+                        "queue_changed" => {
+                            let queued = event
+                                .get("queued")
+                                .and_then(Value::as_array)
+                                .cloned()
+                                .unwrap_or_default();
+                            let (runs, messages, items) = thread.on_queue_changed(&queued);
+                            for run_id in runs {
+                                plans.push(DetailPlan::Run(run_id));
+                            }
+                            for message_id in messages {
+                                plans.push(DetailPlan::Message(message_id));
+                            }
+                            for item_id in items {
+                                plans.push(DetailPlan::Item(item_id));
+                            }
+                            thread_dirty = false;
+                        }
+                        _ => {}
+                    }
+                }
+                let at = now_ms();
+                for plan in plans {
+                    match plan {
+                        DetailPlan::Delta { item_id, offset, chunk, at_ms } => {
+                            self.deltas.push(DeltaUpdate {
+                                thread_id: thread_id.clone(),
+                                item_id,
+                                offset,
+                                chunk,
+                                at_ms,
+                            });
+                        }
+                        DetailPlan::Item(item_id) => {
+                            let Some(thread) = self.threads.get(&thread_id) else { continue };
+                            let Some(item) = thread.items.iter().find(|item| item.id == item_id)
+                            else {
+                                continue;
+                            };
+                            let payload = self.item_json(thread, item);
+                            self.detail_changes.push(DetailChange {
+                                thread_id: thread_id.clone(),
+                                kind: "turn-item.updated".into(),
+                                payload,
+                                at_ms: at,
+                            });
+                        }
+                        DetailPlan::Run(run_id) => {
+                            let Some(thread) = self.threads.get(&thread_id) else { continue };
+                            let Some(run) = thread.runs.iter().find(|run| run.id == run_id) else {
+                                continue;
+                            };
+                            let payload = self.run_json(thread, run);
+                            self.detail_changes.push(DetailChange {
+                                thread_id: thread_id.clone(),
+                                kind: "run.updated".into(),
+                                payload,
+                                at_ms: at,
+                            });
+                        }
+                        DetailPlan::Message(msg_id) => {
+                            let Some(thread) = self.threads.get(&thread_id) else { continue };
+                            let Some(message) =
+                                thread.messages.iter().find(|message| message.id == msg_id)
+                            else {
+                                continue;
+                            };
+                            let payload = self.message_json(thread, message);
+                            self.detail_changes.push(DetailChange {
+                                thread_id: thread_id.clone(),
+                                kind: "message.updated".into(),
+                                payload,
+                                at_ms: at,
+                            });
+                        }
+                        DetailPlan::Request(request_id) => {
+                            let Some(thread) = self.threads.get(&thread_id) else { continue };
+                            let Some(request) =
+                                thread.requests.iter().find(|request| request.id == request_id)
+                            else {
+                                continue;
+                            };
+                            let payload = self.request_json(request);
+                            self.detail_changes.push(DetailChange {
+                                thread_id: thread_id.clone(),
+                                kind: "runtime-request.updated".into(),
+                                payload,
+                                at_ms: at,
+                            });
+                        }
+                    }
+                }
+                if thread_dirty {
+                    self.dirty_threads.insert(thread_id.clone());
+                }
+                if shell_dirty {
+                    self.shell_updates.push(ShellUpdate::Thread(thread_id));
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn take_frames(&mut self) -> Vec<(mpsc::Sender<Value>, Value)> {
+        let mut frames = Vec::new();
+        let shell_updates = std::mem::take(&mut self.shell_updates);
+        for update in shell_updates {
+            self.seq += 1;
+            let seq = self.seq;
+            let event = match update {
+                ShellUpdate::Thread(thread_id) => {
+                    let Some(thread) = self.threads.get(&thread_id) else { continue };
+                    json!({
+                        "kind": "thread.updated",
+                        "location": "active",
+                        "sequence": seq,
+                        "thread": self.thread_record(thread)
+                    })
+                }
+                ShellUpdate::Removed(thread_id) => json!({
+                    "kind": "thread.removed",
+                    "sequence": seq,
+                    "threadId": thread_id
+                }),
+            };
+            for client in &self.clients {
+                let Some(tx) = &client.tx else { continue };
+                for sub in &client.subs {
+                    if matches!(sub.kind, SubKind::Shell) {
+                        frames.push((tx.clone(), chunk(&sub.request_id, vec![event.clone()])));
+                    }
+                }
+            }
+        }
+        let changes = std::mem::take(&mut self.detail_changes);
+        for change in changes {
+            self.detail_seq += 1;
+            let seq = self.detail_seq;
+            let at = iso(change.at_ms);
+            let event = json!({
+                "kind": "event",
+                "sequence": seq,
+                "event": {
+                    "id": format!("e-{seq}"),
+                    "threadId": change.thread_id.clone(),
+                    "type": change.kind,
+                    "occurredAt": at,
+                    "payload": change.payload
+                }
+            });
+            for client in &self.clients {
+                let Some(tx) = &client.tx else { continue };
+                for sub in &client.subs {
+                    if let SubKind::Thread(id) = &sub.kind
+                        && id == &change.thread_id
+                    {
+                        frames.push((tx.clone(), chunk(&sub.request_id, vec![event.clone()])));
+                    }
+                }
+            }
+        }
+        if self.dirty_shell {
+            self.dirty_shell = false;
+            self.seq += 1;
+            let seq = self.seq;
+            let event = self.shell_event(seq);
+            for client in &self.clients {
+                let Some(tx) = &client.tx else { continue };
+                for sub in &client.subs {
+                    if matches!(sub.kind, SubKind::Shell) {
+                        frames.push((tx.clone(), chunk(&sub.request_id, vec![event.clone()])));
+                    }
+                }
+            }
+        }
+        let dirty = std::mem::take(&mut self.dirty_threads);
+        for thread_id in dirty {
+            self.detail_seq += 1;
+            let seq = self.detail_seq;
+            let Some(thread) = self.threads.get(&thread_id) else { continue };
+            let event = self.detail_event(thread, seq);
+            for client in &self.clients {
+                let Some(tx) = &client.tx else { continue };
+                for sub in &client.subs {
+                    if let SubKind::Thread(id) = &sub.kind
+                        && id == &thread_id
+                    {
+                        frames.push((tx.clone(), chunk(&sub.request_id, vec![event.clone()])));
+                    }
+                }
+            }
+        }
+        // Streamed text after the first chunk is a small text-delta event, not a full snapshot.
+        let deltas = std::mem::take(&mut self.deltas);
+        for update in deltas {
+            self.detail_seq += 1;
+            let seq = self.detail_seq;
+            let at = iso(update.at_ms);
+            let event = json!({
+                "kind": "text-delta",
+                "sequence": seq,
+                "target": "turn-item",
+                "id": update.item_id,
+                "mirrorItemId": Value::Null,
+                "offset": update.offset,
+                "chunk": update.chunk,
+                "occurredAt": at,
+                "updatedAt": at,
+                "done": false
+            });
+            for client in &self.clients {
+                let Some(tx) = &client.tx else { continue };
+                for sub in &client.subs {
+                    if let SubKind::Thread(id) = &sub.kind
+                        && id == &update.thread_id
+                    {
+                        frames.push((tx.clone(), chunk(&sub.request_id, vec![event.clone()])));
+                    }
+                }
+            }
+        }
+        frames
+    }
+
+    fn push_to_sub(&self, matches: impl Fn(&SubKind) -> bool, event: Value) {
+        for client in &self.clients {
+            let Some(tx) = &client.tx else { continue };
+            for sub in &client.subs {
+                if matches(&sub.kind) {
+                    let _ = tx.send(chunk(&sub.request_id, vec![event.clone()]));
+                }
+            }
+        }
+    }
+
+    fn deliver_terminal(&self, thread_id: &str, terminal_id: &str, event: Value) {
+        for client in &self.clients {
+            let Some(tx) = &client.tx else { continue };
+            for sub in &client.subs {
+                if let SubKind::Terminal { thread_id: t, terminal_id: id } = &sub.kind
+                    && t == thread_id
+                    && id == terminal_id
+                {
+                    let _ = tx.send(chunk(&sub.request_id, vec![event.clone()]));
+                }
+            }
+        }
+    }
+
+    fn project_json(&self, project: &Value) -> Value {
+        let field = |key: &str| project.get(key).and_then(Value::as_str).unwrap_or("").to_string();
+        let created = project.get("createdAt").and_then(Value::as_u64).unwrap_or(self.created_ms);
+        let updated = project.get("updatedAt").and_then(Value::as_u64).unwrap_or(now_ms());
+        json!({
+            "id": field("id"),
+            "title": field("title"),
+            "workspaceRoot": field("workspaceRoot"),
+            "repositoryIdentity": project.get("repositoryIdentity").cloned().unwrap_or(Value::Null),
+            "defaultModelSelection": Value::Null,
+            "defaultThreadEnvMode": project.get("defaultThreadEnvMode").cloned().unwrap_or(Value::Null),
+            "createdAt": iso(created),
+            "updatedAt": iso(updated),
+            "archivedAt": project.get("archivedAt").and_then(Value::as_u64).map(iso),
+        })
+    }
+
+    fn default_project(&self) -> Value {
+        self.projects
+            .iter()
+            .find(|project| {
+                project.get("id").and_then(Value::as_str) == Some(self.default_project_id.as_str())
+            })
+            .or_else(|| self.projects.first())
+            .cloned()
+            .unwrap_or_else(|| {
+                json!({
+                    "id": self.default_project_id,
+                    "title": self.project_name,
+                    "workspaceRoot": self.project_root,
+                })
+            })
+    }
+
+    /// Provider, model and runtime defaults for a new thread in this project, falling back to the
+    /// environment-wide defaults when the project has no override.
+    fn project_defaults(&self, project_id: Option<&str>) -> (String, String, String) {
+        let project =
+            project_id.filter(|id| !id.is_empty()).unwrap_or(self.default_project_id.as_str());
+        let overrides = self.project_settings_overrides.get(project);
+        let selection = overrides.and_then(|value| value.get("defaultModelSelection"));
+        let provider = selection
+            .and_then(|value| value.get("instanceId"))
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.default_provider.clone());
+        let model = selection
+            .and_then(|value| value.get("model"))
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.default_model.clone());
+        let runtime = overrides
+            .and_then(|value| value.get("defaultRuntimeMode"))
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| self.default_runtime_mode.clone());
+        (provider, model, runtime)
+    }
+
+    fn refresh_default_project_identity(&mut self) {
+        let default = self.default_project();
+        if let Some(title) = default.get("title").and_then(Value::as_str) {
+            self.project_name = title.to_string();
+        }
+        if let Some(root) = default.get("workspaceRoot").and_then(Value::as_str) {
+            self.project_root = root.to_string();
+        }
+    }
+
+    fn thread_record(&self, thread: &ThreadState) -> Value {
+        let last_run = thread.runs.last();
+        let active =
+            thread.active_run.as_ref().and_then(|id| thread.runs.iter().find(|run| &run.id == id));
+        let status = if thread.running {
+            "running"
+        } else {
+            last_run.map(|run| run.status.as_str()).unwrap_or("idle")
+        };
+        let pending = thread
+            .pending_request
+            .as_ref()
+            .and_then(|id| thread.requests.iter().find(|request| &request.id == id));
+        let last_message =
+            thread.messages.iter().rev().find(|message| !message.text.trim().is_empty());
+        json!({
+            "id": thread.id,
+            "projectId": if thread.project_id.is_empty() { self.default_project_id.clone() } else { thread.project_id.clone() },
+            "title": thread.title,
+            "createdBy": "user",
+            "creationSource": "web",
+            "providerInstanceId": thread.provider,
+            "modelSelection": { "instanceId": thread.provider, "model": thread.model },
+            "runtimeMode": thread.runtime_mode,
+            "interactionMode": "default",
+            "branch": thread.branch,
+            "worktreePath": thread.worktree_path,
+            "lineage": if let Some(parent) = &thread.forked_from_thread_id {
+                json!({
+                    "parentThreadId": parent,
+                    "relationshipToParent": "fork",
+                    "rootThreadId": parent
+                })
+            } else {
+                json!({ "rootThreadId": thread.id })
+            },
+            "forkedFrom": thread.forked_from_thread_id.as_ref().map(|parent| json!({
+                "type": "run",
+                "threadId": parent,
+                "runId": thread.forked_from_run_id
+            })),
+            "activeProviderThreadId": Value::Null,
+            "latestRunId": last_run.map(|run| run.id.clone()),
+            "latestRunRequestedAt": last_run.map(|run| iso(run.request_ms)),
+            "latestRunStartedAt": last_run.and_then(|run| run.start_ms.map(iso)),
+            "latestRunCompletedAt": last_run.and_then(|run| run.end_ms.map(iso)),
+            "activeRunId": if thread.running { active.map(|run| run.id.clone()) } else { None },
+            "activityRunStartedAt": if thread.running { active.and_then(|run| run.start_ms.map(iso)) } else { None },
+            "activityRunStatus": if thread.running { Some("running") } else { None },
+            "status": status,
+            "lastError": thread.last_error,
+            "lastErrorClass": thread.last_error_class,
+            "pendingRuntimeRequest": pending.map(|request| json!({
+                "id": request.id,
+                "kind": request.kind,
+                "createdAt": iso(request.created_ms)
+            })),
+            "latestVisibleMessage": last_message.map(|message| json!({
+                "id": message.id,
+                "role": message.role,
+                "text": message.text,
+                "updatedAt": iso(message.at)
+            })),
+            "latestUserMessageAt": thread.messages.iter().rev().find(|m| m.role == "user").map(|m| iso(m.at)),
+            "itemCount": thread.items.len() as u64,
+            "visibleItemCount": thread.items.len() as u64,
+            "archivedAt": thread.archived_ms.map(iso),
+            "createdAt": iso(thread.created_ms),
+            "updatedAt": iso(thread.updated_ms)
+        })
+    }
+
+    fn shell_event(&self, seq: u64) -> Value {
+        let threads: Vec<Value> =
+            self.threads.values().map(|thread| self.thread_record(thread)).collect();
+        json!({
+            "kind": "snapshot",
+            "sequence": seq,
+            "snapshot": {
+                "snapshotSequence": seq,
+                "eventLogId": "helmr-event-log",
+                "projects": self
+                    .projects
+                    .iter()
+                    .map(|project| self.project_json(project))
+                    .collect::<Vec<_>>(),
+                "threads": threads
+            }
+        })
+    }
+
+    fn item_json(&self, thread: &ThreadState, item: &ItemInfo) -> Value {
+        let mut base = json!({
+            "id": item.id,
+            "threadId": thread.id,
+            "runId": item.run_id,
+            "ordinal": item.ordinal,
+            "type": item.kind,
+            "status": item.status,
+            "startedAt": iso(item.start_ms),
+            "completedAt": item.end_ms.map(iso),
+            "updatedAt": iso(item.update_ms)
+        });
+        if let (Value::Object(base), Value::Object(body)) = (&mut base, &item.body) {
+            for (key, value) in body {
+                base.insert(key.clone(), value.clone());
+            }
+        }
+        base
+    }
+
+    fn message_json(&self, thread: &ThreadState, message: &HistMsg) -> Value {
+        let by = if message.role == "user" { "user" } else { "agent" };
+        let source = if message.role == "user" { "web" } else { "provider" };
+        json!({
+            "id": message.id,
+            "threadId": thread.id,
+            "runId": message.run_id,
+            "role": message.role,
+            "text": message.text,
+            "streaming": false,
+            "createdBy": by,
+            "creationSource": source,
+            "attachments": message.attachments,
+            "createdAt": iso(message.at),
+            "updatedAt": iso(message.at)
+        })
+    }
+
+    fn run_json(&self, thread: &ThreadState, run: &RunInfo) -> Value {
+        json!({
+            "id": run.id,
+            "threadId": thread.id,
+            "ordinal": run.ordinal,
+            "providerInstanceId": thread.provider,
+            "modelSelection": { "instanceId": thread.provider, "model": thread.model },
+            "userMessageId": run.user_message_id,
+            "status": run.status,
+            "requestedAt": iso(run.request_ms),
+            "startedAt": run.start_ms.map(iso),
+            "completedAt": run.end_ms.map(iso),
+            "queuePosition": run.queue_position,
+            "queueHeld": if run.queue_held { Some(true) } else { None },
+            "activeAttemptId": if run.status == "running" { Some(format!("attempt-{}", run.id)) } else { None }
+        })
+    }
+
+    fn request_json(&self, request: &ReqInfo) -> Value {
+        json!({
+            "id": request.id,
+            "nodeId": request.node_id,
+            "kind": request.kind,
+            "status": request.status,
+            "responseCapability": { "type": "live", "supportsFeedback": request.supports_feedback },
+            "createdAt": iso(request.created_ms),
+            "resolvedAt": request.resolved_ms.map(iso),
+            "decision": request.decision,
+            "feedback": request.feedback
+        })
+    }
+
+    fn turn_item(&self, thread_id: &str, item_id: &str) -> Option<Value> {
+        let thread = self.threads.get(thread_id)?;
+        let item = thread.items.iter().find(|item| item.id == item_id)?;
+        Some(self.item_json(thread, item))
+    }
+
+    fn messages_for_items(&self, thread: &ThreadState, items: &[&ItemInfo]) -> Vec<Value> {
+        let mut ids: BTreeSet<String> = BTreeSet::new();
+        for item in items {
+            ids.insert(item.id.clone());
+            if let Some(message_id) = item.body.get("messageId").and_then(Value::as_str) {
+                ids.insert(message_id.to_string());
+            }
+        }
+        thread
+            .messages
+            .iter()
+            .filter(|message| ids.contains(&message.id))
+            .map(|message| self.message_json(thread, message))
+            .collect()
+    }
+
+    fn history_page(&self, thread_id: &str, cursor: Option<&str>, limit: usize) -> Value {
+        let Some(thread) = self.threads.get(thread_id) else {
+            return json!({
+                "items": [],
+                "messages": [],
+                "subagents": [],
+                "nextCursor": Value::Null,
+                "hasMoreHistory": false
+            });
+        };
+        let all: Vec<&ItemInfo> = thread.items.iter().collect();
+        let end = match cursor {
+            Some(cursor) => all.iter().position(|item| item.id == cursor).unwrap_or(0),
+            None => all.len(),
+        };
+        let start = end.saturating_sub(limit);
+        let window = &all[start..end];
+        let rows: Vec<Value> = window
+            .iter()
+            .map(|item| {
+                json!({
+                    "item": self.item_json(thread, item),
+                    "visibility": "local",
+                    "sourceThreadId": thread.id
+                })
+            })
+            .collect();
+        let next_cursor = if start > 0 { window.first().map(|item| item.id.clone()) } else { None };
+        json!({
+            "items": rows,
+            "messages": self.messages_for_items(thread, window),
+            "subagents": [],
+            "nextCursor": next_cursor,
+            "hasMoreHistory": start > 0
+        })
+    }
+
+    fn detail_event(&self, thread: &ThreadState, seq: u64) -> Value {
+        let all: Vec<&ItemInfo> = thread.items.iter().collect();
+        let start = all.len().saturating_sub(HISTORY_WINDOW);
+        let window = &all[start..];
+        let items: Vec<Value> = window.iter().map(|item| self.item_json(thread, item)).collect();
+        let rows: Vec<Value> = items
+            .iter()
+            .map(|item| {
+                json!({
+                    "item": item,
+                    "visibility": "local",
+                    "sourceThreadId": thread.id
+                })
+            })
+            .collect();
+        let has_more = start > 0;
+        let history_cursor =
+            if has_more { window.first().map(|item| item.id.clone()) } else { None };
+        let latest_ordinal =
+            thread.items.last().map(|item| item.ordinal).unwrap_or(thread.next_ordinal - 1);
+        json!({
+            "kind": "snapshot",
+            "snapshotSequence": seq,
+            "hasMoreHistory": has_more,
+            "historyCursor": history_cursor,
+            "latestLocalTurnOrdinal": latest_ordinal,
+            "projection": {
+                "thread": self.thread_record(thread),
+                "updatedAt": iso(thread.updated_ms),
+                "visibleTurnItems": rows,
+                "turnItems": items,
+                "messages": self.messages_for_items(thread, window),
+                "runs": thread.runs.iter().map(|r| self.run_json(thread, r)).collect::<Vec<_>>(),
+                "attempts": [],
+                "nodes": [],
+                "subagents": [],
+                "providerSessions": [self.provider_session_json(thread)],
+                "providerThreads": [],
+                "providerTurns": self.provider_turn_jsons(thread),
+                "runtimeRequests": thread.requests.iter().map(|r| self.request_json(r)).collect::<Vec<_>>(),
+                "plans": [],
+                "checkpointScopes": [],
+                "checkpoints": [],
+                "contextTransfers": []
+            }
+        })
+    }
+
+    fn provider_session_json(&self, thread: &ThreadState) -> Value {
+        json!({
+            "id": format!("omo-{}", thread.id),
+            "driver": "omo",
+            "providerInstanceId": if thread.provider.is_empty() { "omo" } else { thread.provider.as_str() },
+            "status": if thread.running { "running" } else { "idle" },
+            "capabilities": {
+                "turns": {
+                    "supportsActiveSteering": true,
+                    "supportsInterrupt": true
+                }
+            }
+        })
+    }
+
+    fn provider_turn_jsons(&self, thread: &ThreadState) -> Vec<Value> {
+        thread
+            .runs
+            .iter()
+            .filter(|run| run.status == "running")
+            .map(|run| {
+                json!({
+                    "nodeId": format!("node-{}", run.id),
+                    "id": format!("turn-{}", run.id),
+                    "providerThreadId": format!("pt-{}", thread.id),
+                    "runAttemptId": format!("attempt-{}", run.id),
+                    "ordinal": 0,
+                    "status": "running",
+                    "startedAt": run.start_ms.map(iso),
+                    "completedAt": Value::Null
+                })
+            })
+            .collect()
+    }
+
+    fn config_snapshot(&self) -> Value {
+        let mut provider_instances = serde_json::Map::new();
+        let mut providers: Vec<Value> = Vec::new();
+        for provider in &self.provider_catalog {
+            let Some(id) = provider.get("id").and_then(Value::as_str) else { continue };
+            let name = provider.get("name").and_then(Value::as_str).unwrap_or(id);
+            provider_instances.insert(
+                id.to_string(),
+                json!({ "driver": "omo", "displayName": name, "enabled": true }),
+            );
+            let models: Vec<Value> = provider
+                .get("models")
+                .and_then(Value::as_array)
+                .map(|list| {
+                    list.iter()
+                        .filter_map(|model| {
+                            let slug = model.get("id").and_then(Value::as_str)?;
+                            let name = model.get("name").and_then(Value::as_str).unwrap_or(slug);
+                            Some(json!({
+                                "slug": slug,
+                                "name": name,
+                                "isDefault": id == self.default_provider && slug == self.default_model,
+                            }))
+                        })
+                        .collect()
+                })
+                .unwrap_or_default();
+            providers.push(json!({
+                "instanceId": id,
+                "driver": "omo",
+                "displayName": name,
+                "badgeLabel": if self.engine == "fixture" { Some("fixture") } else { None },
+                "enabled": true,
+                "installed": true,
+                "status": "ready",
+                "auth": { "status": "authenticated" },
+                "checkedAt": iso(now_ms()),
+                "models": models,
+                "slashCommands": [],
+                "skills": [],
+            }));
+        }
+        if providers.is_empty() && self.engine == "fixture" {
+            provider_instances.insert(
+                OMO.to_string(),
+                json!({ "driver": "omo", "displayName": "OmO", "enabled": true }),
+            );
+            providers.push(json!({
+                "instanceId": OMO,
+                "driver": "omo",
+                "displayName": "OmO",
+                "badgeLabel": "fixture",
+                "enabled": true,
+                "installed": true,
+                "status": "ready",
+                "auth": { "status": "authenticated" },
+                "checkedAt": iso(now_ms()),
+                "models": [{ "slug": self.default_model, "name": self.default_model, "isDefault": true }],
+                "slashCommands": [],
+                "skills": [],
+            }));
+        }
+        json!({
+            "type": "snapshot",
+            "config": {
+                "environment": {
+                    "id": ENV_ID,
+                    "label": "Helmr Host",
+                    "serverVersion": "helmr-0.1.0",
+                    "platform": { "os": "windows", "arch": "x86_64", "machine": "helmr-host" },
+                    "capabilities": {
+                        "issues": true,
+                        "pullRequestChecks": true
+                    }
+                },
+                "cwd": self.project_root,
+                "helmrMachines": self.helmr_machines,
+                "helmrCatalogError": self.catalog_error,
+                "newProjectsRoot": Value::Null,
+                "scratchWorkspaceRoot": Value::Null,
+                "availableEditors": [],
+                "featureFlags": {},
+                "issues": [],
+                "settings": {
+                    "providerInstances": provider_instances,
+                    "defaultModelSelection": {
+                        "instanceId": self.default_provider,
+                        "model": self.default_model
+                    },
+                    "defaultRuntimeMode": self.default_runtime_mode,
+                    "defaultThreadEnvMode": self.default_thread_env_mode,
+                    "botsEnabled": true,
+                    "machineHosts": [],
+                    "projectSettingsOverrides": self.project_settings_overrides,
+                    "fallbackModelSelection": Value::Null
+                },
+                "providers": providers,
+                "keybindings": default_keybindings()
+            }
+        })
+    }
+}
+
+/// The real T3 default keybinding table, generated from `crates/prefs/src/keys/defaults.rs`
+/// (which mirrors T3's `DEFAULT_KEYBINDINGS`) into the server's wire rule shape.
+fn default_keybindings() -> Value {
+    static RULES: std::sync::OnceLock<Value> = std::sync::OnceLock::new();
+    RULES
+        .get_or_init(|| {
+            serde_json::from_str(include_str!("default_keybindings.json"))
+                .unwrap_or_else(|_| json!([]))
+        })
+        .clone()
+}
+
+// ---------------------------------------------------------------------------------------------
+// Time helpers
+
+fn utf16_len(text: &str) -> usize {
+    if text.is_ascii() { text.len() } else { text.encode_utf16().count() }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+}
+
+fn iso(ms: u64) -> String {
+    let ms = ms as i64;
+    let (days, rem) = (ms.div_euclid(86_400_000), ms.rem_euclid(86_400_000));
+    let (year, month, day) = civil_from_days(days);
+    let (hour, minute, second) = (rem / 3_600_000, rem / 60_000 % 60, rem / 1000 % 60);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{:03}Z", rem % 1000)
+}
+
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let days = days + 719_468;
+    let era = days.div_euclid(146_097);
+    let day = days.rem_euclid(146_097);
+    let year = (day - day / 1460 + day / 36_524 - day / 146_096) / 365;
+    let of_year = day - (365 * year + year / 4 - year / 100);
+    let shifted = (5 * of_year + 2) / 153;
+    let month = if shifted < 10 { shifted + 3 } else { shifted - 9 };
+    let year = year + era * 400 + i64::from(month <= 2);
+    (year, month, of_year - (153 * shifted + 2) / 5 + 1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_keybindings_publish_the_full_real_t3_table() {
+        let rules = default_keybindings();
+        let rules = rules.as_array().expect("rules");
+        assert_eq!(rules.len(), 103);
+        let has = |command: &str, key: &str| {
+            rules.iter().any(|rule| rule["command"] == command && rule["shortcut"]["key"] == key)
+        };
+        assert!(rules.iter().any(|rule| rule["command"] == "commandPalette.toggle"
+            && rule["shortcut"]["key"] == "k"
+            && rule.get("whenAst").is_some()));
+        assert!(has("commandPalette.toggle", "k"));
+        assert!(has("projectSearch.toggle", "f"));
+        assert!(has("chat.new", "n"));
+        assert!(has("chat.find", "f"));
+        assert!(has("sidebar.toggle", "b"));
+        assert!(has("rightPanel.toggle", "b"));
+        assert!(has("composer.attach", "u"));
+        assert!(rules.iter().any(
+            |rule| rule["command"] == "workspace.focusNext" && rule["shortcut"]["key"] == "f6"
+        ));
+    }
+
+    #[test]
+    fn project_defaults_apply_only_to_the_selected_project() {
+        let hello = json!({
+            "project": {"id":"p1","name":"One","root":"."},
+            "projects": [{"id":"p1","title":"One","workspaceRoot":"."},{"id":"p2","title":"Two","workspaceRoot":"."}],
+            "provider": "global-provider",
+            "model": "global-model",
+            "runtimeMode": "full-access",
+            "projectSettingsOverrides": {
+                "p1": {
+                    "defaultModelSelection": {"instanceId":"p-one","model":"model-one"},
+                    "defaultRuntimeMode": "auto"
+                },
+                "p2": {
+                    "defaultModelSelection": {"instanceId":"p-two","model":"model-two"},
+                    "defaultRuntimeMode": "approval-required"
+                }
+            },
+            "threads": []
+        });
+        let state = ShimState::new(&hello, "token");
+        assert_eq!(
+            state.project_defaults(Some("p1")),
+            ("p-one".into(), "model-one".into(), "auto".into())
+        );
+        assert_eq!(
+            state.project_defaults(Some("p2")),
+            ("p-two".into(), "model-two".into(), "approval-required".into())
+        );
+        assert_eq!(
+            state.project_defaults(None),
+            ("p-one".into(), "model-one".into(), "auto".into())
+        );
+        assert_eq!(
+            state.project_defaults(Some("unknown")),
+            ("global-provider".into(), "global-model".into(), "full-access".into())
+        );
+    }
+
+    #[test]
+    fn queue_held_and_attachments_reach_runs_messages_and_runs_json() {
+        let mut thread = ThreadState::from_summary(
+            &json!({"id":"t-q","title":"Queue","status":"idle","updatedAt":1}),
+            1,
+        );
+        let attachment = json!({"type":"image","id":"att-1","name":"shot.png","mimeType":"image/png","sizeBytes":12});
+        let (run_id, message_id, _) =
+            thread.on_queued_message("look", Some("m-q".into()), vec![attachment.clone()]);
+        let (_, messages, _) = thread.on_queue_changed(&[json!({
+            "messageId":"m-q","text":"look again","attachments":[attachment],
+            "queueHeld":true
+        })]);
+        assert!(messages.contains(&"m-q".to_string()));
+        let mut state = state_with_thread(thread);
+        let thread = state.threads.get("t-q").unwrap();
+        let run = thread.runs.iter().find(|run| run.id == run_id).unwrap();
+        assert!(run.queue_held);
+        assert_eq!(state.run_json(thread, run)["queueHeld"], true);
+        let message = thread.messages.iter().find(|message| message.id == message_id).unwrap();
+        assert_eq!(state.message_json(thread, message)["attachments"][0]["id"], "att-1");
+        assert_eq!(message.text, "look again");
+        let (_, messages, _) = state.threads.get_mut("t-q").unwrap().on_queue_changed(&[json!({
+            "messageId":"m-q","text":"look again","attachments":[attachment],"queueHeld":false
+        })]);
+        assert!(
+            !messages.contains(&"m-q".to_string()),
+            "a held-flag-only change needs no message delta"
+        );
+        let thread = state.threads.get("t-q").unwrap();
+        let run = thread.runs.iter().find(|run| run.id == run_id).unwrap();
+        assert!(!run.queue_held);
+        assert_eq!(state.run_json(thread, run)["queueHeld"], Value::Null);
+    }
+
+    #[test]
+    fn pr_activity_maps_real_review_threads_and_read_only_reactions() {
+        let reply = json!({
+            "projectId": "p1",
+            "repository": "acme/shop",
+            "data": {
+                "author": {"login": "ada"},
+                "comments": [{"id": "c1", "author": {"login": "bob"}, "body": "Looks good", "createdAt": "2026-01-02T00:00:00Z", "url": "https://github.com/acme/shop/pull/7#issuecomment-1", "reactions": {"total_count": 2, "+1": 1, "heart": 1}}],
+                "reviews": [],
+                "latestReviews": [],
+                "commits": [],
+                "reviewComments": [
+                    {"id": 100, "user": {"login": "ada"}, "body": "Inline root", "path": "src/lib.rs", "line": 12, "original_line": 12, "side": "RIGHT", "created_at": "2026-01-02T00:00:00Z", "updated_at": "2026-01-02T00:00:00Z", "html_url": "https://github.com/acme/shop/pull/7#discussion_r100", "in_reply_to_id": null},
+                    {"id": 101, "user": {"login": "bob"}, "body": "Reply", "path": "src/lib.rs", "line": 12, "original_line": 12, "side": "RIGHT", "created_at": "2026-01-02T01:00:00Z", "updated_at": "2026-01-02T01:00:00Z", "html_url": "https://github.com/acme/shop/pull/7#discussion_r101", "in_reply_to_id": 100, "reactions": {"total_count": 1, "rocket": 1}}
+                ]
+            }
+        });
+        let activity = build_pr_activity(&reply);
+        assert_eq!(activity["comments"][0]["reactions"][0]["content"], "thumbs-up");
+        assert_eq!(activity["comments"][0]["reactions"][1]["content"], "heart");
+        let thread = &activity["reviewThreads"][0];
+        assert_eq!(thread["id"], "review-100");
+        assert_eq!(thread["path"], "src/lib.rs");
+        assert_eq!(thread["line"], 12);
+        assert_eq!(thread["side"], "right");
+        assert_eq!(thread["isResolved"], false);
+        assert_eq!(thread["canResolve"], false);
+        assert_eq!(thread["comments"].as_array().unwrap().len(), 2);
+        assert_eq!(thread["comments"][0]["kind"], "review-comment");
+        assert_eq!(thread["comments"][0]["canEdit"], false);
+        assert_eq!(thread["comments"][1]["reactions"][0]["content"], "rocket");
+    }
+
+    #[test]
+    fn pagination_cursors_and_diff_failure_mapping_are_honest() {
+        let issues = build_issue_list(&json!({
+            "results": [{"projectId":"p1","projectTitle":"Shop","repository":"acme/shop","items":[],"nextCursor":"2"}],
+            "errors": []
+        }));
+        assert_eq!(issues["nextCursors"]["github.com acme/shop"], "2");
+        let prs = build_pr_list(&json!({
+            "results": [{"projectId":"p1","projectTitle":"Shop","repository":"acme/shop","items":[],"truncated":true}],
+            "errors": []
+        }));
+        assert_eq!(prs["truncated"], true);
+        assert_eq!(prs["nextCursors"], json!({}));
+    }
+
+    #[test]
+    fn options_map_t3_decisions_to_omo_labels() {
+        let labels = vec![
+            "Allow once".to_string(),
+            "Allow always".to_string(),
+            "Deny".to_string(),
+            "Deny with feedback".to_string(),
+        ];
+        assert_eq!(choose_option(&labels, "accept").as_deref(), Some("Allow once"));
+        assert_eq!(choose_option(&labels, "acceptAlways").as_deref(), Some("Allow always"));
+        assert_eq!(choose_option(&labels, "decline").as_deref(), Some("Deny"));
+        assert_eq!(choose_option(&labels, "cancel").as_deref(), Some("Deny"));
+    }
+
+    #[test]
+    fn text_delta_reports_first_snapshot_then_offsets() {
+        let mut thread = ThreadState::from_summary(
+            &json!({"id":"t-1","title":"New thread","status":"idle","updatedAt":1}),
+            1,
+        );
+        thread.on_user_message("hi", "turn_start", None);
+        let (first_item, created, offset) = thread.on_text_delta("PO");
+        assert!(created);
+        assert_eq!(offset, 0);
+        let (second_item, created_again, offset) = thread.on_text_delta("NG");
+        assert_eq!(first_item, second_item);
+        assert!(!created_again);
+        assert_eq!(offset, 2);
+        let item = thread.items.iter().find(|item| item.id == first_item).unwrap();
+        assert_eq!(item.body["text"], "PONG");
+        assert_eq!(item.body["streaming"], true);
+    }
+
+    fn state_with_thread(thread: ThreadState) -> ShimState {
+        let hello = json!({
+            "project": { "name": "workspace", "root": "." },
+            "model": "test-model",
+            "engine": "omo",
+            "threads": []
+        });
+        let mut state = ShimState::new(&hello, "token");
+        state.threads.insert(thread.id.clone(), thread);
+        state
+    }
+
+    #[test]
+    fn get_turn_item_reads_hydrated_host_messages() {
+        let mut thread = ThreadState::from_summary(
+            &json!({"id":"t-1","title":"T","status":"idle","updatedAt":1}),
+            1,
+        );
+        thread.hydrate_from(&[
+            json!({"role":"user","text":"hi","inputIntent":"turn_start"}),
+            json!({"role":"assistant","text":"hello","inputIntent":null}),
+        ]);
+        let item_id = thread.items[1].id.clone();
+        let state = state_with_thread(thread);
+        let item = state.turn_item("t-1", &item_id).expect("turn item");
+        assert_eq!(item["type"], "assistant_message");
+        assert_eq!(item["text"], "hello");
+        assert!(state.turn_item("t-1", "missing").is_none());
+    }
+
+    #[test]
+    fn history_page_serves_items_before_the_cursor() {
+        let mut thread = ThreadState::from_summary(
+            &json!({"id":"t-1","title":"T","status":"idle","updatedAt":1}),
+            1,
+        );
+        let mut messages = Vec::new();
+        for turn in 0..8 {
+            messages
+                .push(json!({"role":"user","text":format!("u{turn}"),"inputIntent":"turn_start"}));
+            messages.push(json!({"role":"assistant","text":format!("a{turn}"),"inputIntent":null}));
+        }
+        thread.hydrate_from(&messages);
+        let state = state_with_thread(thread);
+        let thread = state.threads.get("t-1").unwrap();
+        let snapshot = state.detail_event(thread, 1);
+        assert_eq!(snapshot["hasMoreHistory"], true);
+        let cursor = snapshot["historyCursor"].as_str().unwrap().to_string();
+        let page = state.history_page("t-1", Some(&cursor), HISTORY_WINDOW);
+        assert_eq!(page["hasMoreHistory"], false);
+        assert_eq!(page["items"].as_array().unwrap().len(), 8);
+        assert!(page["nextCursor"].is_null());
+        assert_eq!(page["items"][0]["item"]["text"], "u0");
+        assert_eq!(page["messages"].as_array().unwrap().len(), 8);
+    }
+
+    #[test]
+    fn tool_and_run_events_queue_deltas_instead_of_thread_snapshots() {
+        let thread = ThreadState::from_summary(
+            &json!({"id":"t-1","title":"T","status":"idle","updatedAt":1}),
+            1,
+        );
+        let mut state = state_with_thread(thread);
+        state.on_host_push(&json!({
+            "type":"event","threadId":"t-1","event":{"type":"run_started"}
+        }));
+        assert!(state.dirty_threads.is_empty());
+        assert_eq!(state.detail_changes.len(), 1);
+        assert_eq!(state.detail_changes[0].kind, "run.updated");
+        assert_eq!(state.shell_updates.len(), 1);
+        state.detail_changes.clear();
+        state.shell_updates.clear();
+        state.on_host_push(&json!({
+            "type":"event","threadId":"t-1",
+            "event":{"type":"tool_start","name":"bash","toolCallId":"call-1"}
+        }));
+        assert!(state.dirty_threads.is_empty());
+        assert_eq!(state.detail_changes.len(), 1);
+        assert_eq!(state.detail_changes[0].kind, "turn-item.updated");
+        state.detail_changes.clear();
+        state.on_host_push(&json!({
+            "type":"event","threadId":"t-1","event":{"type":"tool_end","name":"bash","isError":false}
+        }));
+        assert!(state.dirty_threads.is_empty());
+        assert_eq!(state.detail_changes.len(), 1);
+        assert_eq!(state.detail_changes[0].kind, "turn-item.updated");
+        state.detail_changes.clear();
+        state.on_host_push(&json!({
+            "type":"event","threadId":"t-1","event":{"type":"text_delta","delta":"PO"}
+        }));
+        assert!(state.dirty_threads.contains("t-1"));
+        state.dirty_threads.clear();
+        state.on_host_push(&json!({
+            "type":"event","threadId":"t-1","event":{"type":"text_delta","delta":"NG"}
+        }));
+        assert!(state.dirty_threads.is_empty());
+        assert_eq!(state.deltas.len(), 1);
+        assert_eq!(state.deltas[0].chunk, "NG");
+    }
+
+    #[test]
+    fn iso_round_trips_a_known_timestamp() {
+        assert_eq!(iso(0), "1970-01-01T00:00:00.000Z");
+        assert_eq!(iso(86_400_000), "1970-01-02T00:00:00.000Z");
+    }
+    #[test]
+    fn non_permission_select_maps_to_question_card() {
+        let mut thread = ThreadState::from_summary(
+            &json!({"id":"t-1","title":"T","status":"running","updatedAt":1}),
+            1,
+        );
+        let (item_id, request_id) = thread.on_dialog(&json!({
+            "dialogId": "d1",
+            "method": "select",
+            "title": "Which color do you prefer?",
+            "options": ["Red", "Blue", "Other (type an answer)"],
+            "permissionRequest": null
+        }));
+        assert_eq!(request_id.as_deref(), Some("d1"));
+        let item =
+            thread.items.iter().find(|item| Some(item.id.as_str()) == item_id.as_deref()).unwrap();
+        assert_eq!(item.kind, "user_input_request");
+        assert_eq!(item.body["requestId"], "d1");
+        assert_eq!(item.body["questions"][0]["id"], "answer");
+        assert_eq!(item.body["questions"][0]["options"][1]["label"], "Blue");
+        assert_eq!(thread.requests[0].kind, "user_input");
+        assert_eq!(thread.dialogs["d1"].method, "select_question");
+    }
+
+    #[test]
+    fn permission_select_still_maps_to_approval_card() {
+        let mut thread = ThreadState::from_summary(
+            &json!({"id":"t-1","title":"T","status":"running","updatedAt":1}),
+            1,
+        );
+        let (item_id, _) = thread.on_dialog(&json!({
+            "dialogId": "p1",
+            "method": "select",
+            "title": "Permission required",
+            "options": ["Allow once", "Allow always", "Deny", "Deny with feedback"],
+            "permissionRequest": { "target": { "kind": "command", "values": ["echo hi"] } }
+        }));
+        let item =
+            thread.items.iter().find(|item| Some(item.id.as_str()) == item_id.as_deref()).unwrap();
+        assert_eq!(item.kind, "approval_request");
+        assert_eq!(item.body["requestKind"], "command");
+        assert_eq!(item.body["prompt"], "echo hi");
+        assert_eq!(thread.requests[0].kind, "command");
+        assert_eq!(thread.dialogs["p1"].method, "select");
+    }
+
+    #[test]
+    fn question_and_input_dialogs_map_to_t3_questions() {
+        let mut thread = ThreadState::from_summary(
+            &json!({"id":"t-1","title":"T","status":"running","updatedAt":1}),
+            1,
+        );
+        let (item_id, _) = thread.on_dialog(&json!({
+            "dialogId": "q1",
+            "method": "question",
+            "questions": [{
+                "id": "color",
+                "header": "Color",
+                "question": "Which color?",
+                "options": [{ "label": "Red", "description": "Warm" }],
+                "multiSelect": true
+            }]
+        }));
+        let item =
+            thread.items.iter().find(|item| Some(item.id.as_str()) == item_id.as_deref()).unwrap();
+        assert_eq!(item.kind, "user_input_request");
+        assert_eq!(item.body["questions"][0]["id"], "color");
+        assert_eq!(item.body["questions"][0]["header"], "Color");
+        assert_eq!(item.body["questions"][0]["options"][0]["description"], "Warm");
+        assert_eq!(item.body["questions"][0]["multiSelect"], true);
+        assert_eq!(thread.dialogs["q1"].method, "question");
+
+        let (item_id, _) = thread.on_dialog(&json!({
+            "dialogId": "i1",
+            "method": "input",
+            "title": "Which color do you prefer?",
+            "message": "Type the color"
+        }));
+        let item =
+            thread.items.iter().find(|item| Some(item.id.as_str()) == item_id.as_deref()).unwrap();
+        assert_eq!(item.kind, "user_input_request");
+        assert_eq!(item.body["questions"][0]["id"], "answer");
+        assert_eq!(item.body["questions"][0]["header"], "Input");
+        assert_eq!(item.body["questions"][0]["question"], "Type the color");
+        assert_eq!(thread.dialogs["i1"].method, "input");
+    }
+
+    #[test]
+    fn queue_changed_reorders_updates_and_cancels_queued_runs() {
+        let mut thread = ThreadState::from_summary(
+            &json!({"id":"t-1","title":"T","status":"running","updatedAt":1}),
+            1,
+        );
+        let (r1, _, _) = thread.on_queued_message("ONE", Some("m1".into()), Vec::new());
+        let (r2, _, _) = thread.on_queued_message("TWO", Some("m2".into()), Vec::new());
+        let (runs, messages, items) = thread.on_queue_changed(&[
+            json!({"messageId":"m2","text":"TWO edited"}),
+            json!({"messageId":"m1","text":"ONE"}),
+        ]);
+        assert!(runs.contains(&r1) && runs.contains(&r2));
+        assert!(messages.contains(&"m2".to_string()));
+        assert!(items.iter().any(|id| {
+            thread.items.iter().any(|item| item.id == *id && item.body["text"] == "TWO edited")
+        }));
+        let run1 = thread.runs.iter().find(|run| run.id == r1).unwrap();
+        let run2 = thread.runs.iter().find(|run| run.id == r2).unwrap();
+        assert_eq!(run2.queue_position, Some(1));
+        assert_eq!(run1.queue_position, Some(2));
+        let (_, _, _) = thread.on_queue_changed(&[json!({"messageId":"m1","text":"ONE"})]);
+        let run2 = thread.runs.iter().find(|run| run.id == r2).unwrap();
+        assert_eq!(run2.status, "cancelled");
+        assert!(!thread.queued_runs.contains_key("m2"));
+    }
+
+    #[test]
+    fn running_provider_session_advertises_active_steering() {
+        let mut thread = ThreadState::from_summary(
+            &json!({"id":"t-1","title":"T","status":"running","updatedAt":1,"provider":"opencode-go","model":"m"}),
+            1,
+        );
+        let run_id = thread.ensure_active_run(2, None);
+        let state = state_with_thread(thread);
+        let active = state.threads.get("t-1").unwrap();
+        let session = state.provider_session_json(active);
+        assert_eq!(session["capabilities"]["turns"]["supportsActiveSteering"], true);
+        let turns = state.provider_turn_jsons(active);
+        assert_eq!(turns[0]["status"], "running");
+        assert_eq!(turns[0]["runAttemptId"], format!("attempt-{run_id}"));
+        let run = active.runs.iter().find(|run| run.id == run_id).unwrap();
+        let run_json = state.run_json(active, run);
+        assert_eq!(run_json["activeAttemptId"], format!("attempt-{run_id}"));
+    }
+    #[test]
+    fn editor_and_confirm_dialog_mappings() {
+        let mut thread = ThreadState::from_summary(
+            &json!({"id":"t-1","title":"T","status":"running","updatedAt":1}),
+            1,
+        );
+        let (item_id, request_id) = thread.on_dialog(&json!({
+            "dialogId": "ed",
+            "method": "editor",
+            "title": "Commit message",
+            "message": "Write the message",
+            "prefill": "draft text"
+        }));
+        assert_eq!(request_id.as_deref(), Some("ed"));
+        let item =
+            thread.items.iter().find(|item| Some(item.id.as_str()) == item_id.as_deref()).unwrap();
+        assert_eq!(item.kind, "user_input_request");
+        assert_eq!(item.body["questions"][0]["header"], "Editor");
+        assert_eq!(item.body["questions"][0]["question"], "Write the message");
+        assert_eq!(item.body["questions"][0]["initialAnswer"], "draft text");
+        assert_eq!(thread.dialogs["ed"].method, "editor");
+
+        let (item_id, request_id) = thread.on_dialog(&json!({
+            "dialogId": "cf",
+            "method": "confirm",
+            "title": "Proceed with the action?",
+            "message": "This needs confirmation"
+        }));
+        assert_eq!(request_id.as_deref(), Some("cf"));
+        let item =
+            thread.items.iter().find(|item| Some(item.id.as_str()) == item_id.as_deref()).unwrap();
+        assert_eq!(item.kind, "approval_request");
+        assert_eq!(thread.dialogs["cf"].method, "confirm");
+        assert_eq!(thread.requests.last().unwrap().kind, "permission");
+    }
+
+    #[test]
+    fn omo_question_answers_translate_t3_answers() {
+        let dialog = DialogInfo {
+            method: "question".into(),
+            options: Vec::new(),
+            questions: vec![json!({
+                "id": "color",
+                "options": [
+                    {"label": "Red", "description": ""},
+                    {"label": "Blue", "description": ""}
+                ]
+            })],
+        };
+        let picked = omo_question_answers(&dialog, &json!({"color": "Blue"})).unwrap();
+        assert_eq!(picked["color"], json!({"selected": ["Blue"]}));
+        let typed = omo_question_answers(&dialog, &json!({"color": "Green"})).unwrap();
+        assert_eq!(typed["color"], json!({"selected": [], "text": "Green"}));
+        let multi = omo_question_answers(&dialog, &json!({"color": ["Red", "Blue"]})).unwrap();
+        assert_eq!(multi["color"], json!({"selected": ["Red", "Blue"]}));
+        assert!(omo_question_answers(&dialog, &json!("not-a-map")).is_err());
+    }
+
+    #[test]
+    fn github_pr_mapping_reads_list_detail_activity_and_honest_read_only_caps() {
+        let list_reply = json!({
+            "results": [{
+                "projectId": "p1",
+                "projectTitle": "Repo",
+                "workspaceRoot": "C:/repo",
+                "repository": "acme/shop",
+                "items": [{
+                    "number": 7,
+                    "title": "Fix checkout",
+                    "url": "https://github.com/acme/shop/pull/7",
+                    "state": "OPEN",
+                    "isDraft": false,
+                    "additions": 3,
+                    "deletions": 1,
+                    "author": {"login": "ada", "name": "Ada"},
+                    "headRefName": "fix",
+                    "baseRefName": "main",
+                    "createdAt": "2026-01-01T00:00:00Z",
+                    "updatedAt": "2026-01-02T00:00:00Z",
+                    "labels": [{"name": "bug", "color": "d73a4a"}],
+                    "reviewDecision": "APPROVED",
+                    "mergeable": "MERGEABLE",
+                    "statusCheckRollup": [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}]
+                }]
+            }],
+            "errors": []
+        });
+        let list = build_pr_list(&list_reply);
+        assert_eq!(list["entries"][0]["provider"], "github");
+        assert_eq!(list["entries"][0]["projectId"], "p1");
+        assert_eq!(list["entries"][0]["state"], "open");
+        assert_eq!(list["entries"][0]["reviewDecision"], "approved");
+        assert_eq!(list["entries"][0]["checksState"], "passing");
+        assert_eq!(list["providers"][0]["projectIds"][0], "p1");
+
+        let view_reply = json!({
+            "projectId": "p1",
+            "projectTitle": "Repo",
+            "workspaceRoot": "C:/repo",
+            "repository": "acme/shop",
+            "data": {
+                "number": 7,
+                "title": "Fix checkout",
+                "body": "Body",
+                "url": "https://github.com/acme/shop/pull/7",
+                "author": {"login": "ada"},
+                "state": "OPEN",
+                "isDraft": false,
+                "mergeable": "MERGEABLE",
+                "additions": 3,
+                "deletions": 1,
+                "changedFiles": 1,
+                "headRefName": "fix",
+                "headRefOid": "abc",
+                "headRepository": {"nameWithOwner": "acme/shop"},
+                "baseRefName": "main",
+                "createdAt": "2026-01-01T00:00:00Z",
+                "updatedAt": "2026-01-02T00:00:00Z",
+                "statusCheckRollup": [{"name": "ci", "status": "COMPLETED", "conclusion": "SUCCESS"}],
+                "comments": [{"id": "c1", "author": {"login": "bob"}, "body": "Looks good", "createdAt": "2026-01-02T00:00:00Z"}],
+                "reviews": [{"author": {"login": "carol"}, "state": "APPROVED", "body": "LGTM", "submittedAt": "2026-01-03T00:00:00Z"}],
+                "commits": [{"oid": "abc", "messageHeadline": "Fix it", "committedDate": "2026-01-01T00:00:00Z"}]
+            }
+        });
+        let detail = build_pr_detail(&view_reply);
+        assert_eq!(detail["capabilities"]["diff"], true);
+        assert_eq!(detail["capabilities"]["comment"], false);
+        assert_eq!(detail["capabilities"]["actions"], json!([]));
+        assert_eq!(detail["viewerPermissions"]["comment"], false);
+        assert_eq!(detail["checks"][0]["status"], "success");
+        assert_eq!(detail["changedFiles"], 1);
+        let activity = build_pr_activity(&view_reply);
+        assert_eq!(activity["comments"].as_array().unwrap().len(), 2);
+        assert_eq!(activity["commits"][0]["messageHeadline"], "Fix it");
+        assert_eq!(build_pr_checks(&view_reply)["checks"][0]["name"], "ci");
+        let page = build_pr_diff_page(&json!({"patch": "diff --git a/a b/a", "truncated": false}));
+        assert_eq!(page["patch"], "diff --git a/a b/a");
+    }
+
+    #[test]
+    fn machine_cards_include_local_telemetry_and_honest_remote_blanks() {
+        let reply = json!({
+            "local": {
+                "id": "local",
+                "name": "test-pc",
+                "host": "test-pc",
+                "osName": "Windows",
+                "version": "0.1.0",
+                "snapshot": {
+                    "sampledAt": 1,
+                    "uptimeSeconds": 2,
+                    "cpu": {"count": 8, "utilization": 0.25},
+                    "memory": {"totalBytes": 100, "availableBytes": 40},
+                    "disks": [{"mount": "C:\\", "freeBytes": 50, "totalBytes": 100, "isT3Storage": true}]
+                }
+            },
+            "machines": [{
+                "id": "m1", "name": "box", "host": "box", "state": "unreachable",
+                "version": "0.1.23", "sinceMs": 1, "why": "offline"
+            }]
+        });
+        let devices = json!({
+            "devices": [{
+                "id": "dev-peer", "name": "Peer PC", "state": "connected",
+                "version": "0.1.0", "osName": "Windows", "lastSeen": 123,
+                "address": "192.168.1.20:51234", "latencyMs": 7,
+                "telemetry": {
+                    "sampledAt": 1, "uptimeSeconds": 2,
+                    "cpu": {"count": 8, "utilization": 0.2},
+                    "memory": {"totalBytes": 100, "availableBytes": 60},
+                    "disks": [{"mount": "C:\\", "freeBytes": 40, "totalBytes": 100, "isT3Storage": true}]
+                }
+            }, {
+                "id": "dev-off", "name": "Away PC", "state": "offline",
+                "version": "0.1.0", "osName": "Windows", "lastSeen": 111,
+                "address": "192.168.1.21:51234",
+                "telemetry": {"cpu": {"count": 8}}
+            }]
+        });
+        let event = machines_cards_event_with_devices(&reply, &devices);
+        assert_eq!(event["type"], "cards");
+        assert_eq!(event["remoteOnly"], true);
+        let cards = event["cards"].as_array().unwrap();
+        assert_eq!(cards.len(), 4);
+        assert_eq!(cards[0]["id"], "local");
+        assert_eq!(cards[0]["kind"], "local");
+        assert_eq!(cards[0]["snapshot"]["memory"]["availableBytes"], 40);
+        assert_eq!(cards[0]["t3Version"], "0.1.0");
+        assert_eq!(cards[1]["id"], "lan-dev-peer");
+        assert_eq!(cards[1]["kind"], "lan");
+        assert_eq!(cards[1]["status"], "online");
+        assert_eq!(cards[1]["connectionState"], "connected");
+        assert_eq!(cards[1]["snapshot"]["memory"]["availableBytes"], 60);
+        assert_eq!(cards[1]["lastSeenMs"], 123);
+        assert_eq!(cards[1]["address"], "192.168.1.20:51234");
+        assert_eq!(cards[1]["latencyMs"], 7);
+        assert_eq!(cards[2]["kind"], "lan");
+        assert_eq!(cards[2]["status"], "offline");
+        assert_eq!(cards[2]["connectionState"], "offline");
+        assert_eq!(cards[2]["snapshot"], Value::Null);
+        assert_eq!(cards[3]["snapshot"], Value::Null);
+        assert_eq!(cards[3]["agentVersion"], "0.1.23");
+        assert_eq!(cards[3]["status"], "offline");
+    }
+
+    #[test]
+    fn github_issue_mapping_reads_real_shape_and_marks_read_only() {
+        let list_reply = json!({
+            "results": [{
+                "projectId": "p1",
+                "projectTitle": "Repo",
+                "repository": "acme/shop",
+                "items": [{
+                    "number": 5,
+                    "title": "Broken button",
+                    "html_url": "https://github.com/acme/shop/issues/5",
+                    "url": "https://api.github.com/repos/acme/shop/issues/5",
+                    "state": "open",
+                    "user": {"login": "ada", "name": "Ada"},
+                    "labels": [{"name": "bug", "color": "d73a4a"}],
+                    "assignees": [],
+                    "comments": 2,
+                    "created_at": "2026-01-01T00:00:00Z",
+                    "updated_at": "2026-01-02T00:00:00Z",
+                    "body": "Body"
+                }]
+            }],
+            "errors": []
+        });
+        let list = build_issue_list(&list_reply);
+        assert_eq!(list["entries"][0]["url"], "https://github.com/acme/shop/issues/5");
+        assert_eq!(list["entries"][0]["commentCount"], 2);
+        assert_eq!(list["entries"][0]["state"]["category"], "open");
+        assert_eq!(list["trackers"][0]["capabilities"]["create"], false);
+        assert_eq!(list["trackers"][0]["capabilities"]["comment"], false);
+        assert_eq!(list["trackers"][0]["capabilities"]["search"], false);
+        let detail_reply = json!({
+            "projectId": "p1",
+            "projectTitle": "Repo",
+            "repository": "acme/shop",
+            "data": {
+                "number": 5,
+                "title": "Broken button",
+                "body": "Body text",
+                "url": "https://github.com/acme/shop/issues/5",
+                "state": "OPEN",
+                "stateReason": null,
+                "author": {"login": "ada"},
+                "assignees": [],
+                "labels": [],
+                "createdAt": "2026-01-01T00:00:00Z",
+                "updatedAt": "2026-01-02T00:00:00Z",
+                "closedAt": null,
+                "comments": [{"id": "c1", "author": {"login": "bob"}, "body": "Confirmed", "createdAt": "2026-01-02T00:00:00Z"}]
+            }
+        });
+        let detail = build_issue_detail(&detail_reply);
+        assert_eq!(detail["body"], "Body text");
+        assert_eq!(detail["writable"], false);
+        assert_eq!(detail["viewerPermissions"]["comment"], false);
+        assert_eq!(detail["viewerPermissions"]["setState"], false);
+        assert_eq!(detail["comments"][0]["body"], "Confirmed");
+        assert_eq!(build_issues_comments(&detail_reply)["comments"][0]["author"]["login"], "bob");
+    }
+}

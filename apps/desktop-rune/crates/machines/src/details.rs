@@ -235,7 +235,10 @@ impl View<'_> {
                 .role("alert")
         });
         let mut content = col().w_full().gap(20.0).children(error).child(self.verdict());
-        if entry.kind == EntryKind::Environment {
+        // Paired machines come from the read-only remote-status source; the T3 environment
+        // connections page manages T3 servers, not these, so no dead manage link is shown.
+        let paired = entry.card.as_ref().is_some_and(|card| card.connection_state.is_some());
+        if entry.kind == EntryKind::Environment && !paired {
             content = content.child(self.links());
         }
         if let Some(snapshot) = entry.snapshot() {

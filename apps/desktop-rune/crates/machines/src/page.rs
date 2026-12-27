@@ -11,16 +11,31 @@ use t3_ui::{
 
 use crate::health::Level;
 use crate::live::{self, Machine, Machines};
-use crate::{add, card, details};
+use crate::{add, card, details, pair};
 
 pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     let c = &app.colors;
-    let groups = &app.get::<Machines>().groups;
+    let machines = app.get::<Machines>();
+    let groups = &machines.groups;
     let mut body = col().w_full().gap(24.0).px(24.0).pt(12.0).pb(48.0);
     if groups.iter().next().is_none() {
-        let nothing = t!(app, "No machines connected.");
-        let nothing = Empty::new(nothing).icon(Icon::Server).build(app);
-        body = body.child(nothing.key("empty").pt(80.0).transition(motion::rise()));
+        let (empty, key) = if machines.waiting {
+            (
+                Empty::new(t!(app, "Checking machines…")).icon(Icon::LoaderCircle).build(app),
+                "machines-loading",
+            )
+        } else if let Some(error) = &machines.error {
+            (
+                Empty::new(t!(app, "Could not check machines."))
+                    .description(error.clone())
+                    .icon(Icon::TriangleAlert)
+                    .build(app),
+                "machines-error",
+            )
+        } else {
+            (Empty::new(t!(app, "No paired machines.")).icon(Icon::Server).build(app), "empty")
+        };
+        body = body.child(empty.key(key).pt(80.0).transition(motion::rise()));
     } else {
         body = body.child(cards(app, cx));
     }
@@ -36,6 +51,7 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
         );
     }
     add::dialog(app);
+    pair::dialog(app);
     details::dialog(app, cx.window_width());
     col()
         .key("machines-page")
@@ -64,22 +80,36 @@ fn header(app: &App, cx: &Cx<App>) -> El {
     };
     let online = app.get::<Machines>().groups.iter().filter(is_online).count();
     let title = t_in(app, "page title, list of connected computers", "Machines", &[]);
-    let add_button = Button::new(t!(app, "Add machine"))
-        .key("machines-add")
-        .size(ButtonSize::Sm)
-        .primary()
-        .lead(Icon::Plus)
-        .build(app);
-    let add_menu = menu(app, "machines-add-menu", add_button, |menu| {
-        menu.placement(Placement::BottomEnd)
-            .item(MenuItem::new(t!(app, "T3 Code server")).on_select(|app, tx| {
-                app.emit(tx, Navigate(Route::Settings("connections")));
-            }))
-            .item(
-                MenuItem::new(t!(app, "SSH machine"))
-                    .disabled(!add::can_add(app))
-                    .on_select(add::start),
-            )
+    // HelmR remote status is read-only: pairing and SSH setup belong to the user's hc tooling,
+    // so the T3 "Add machine" controls are not rendered as dead buttons in HelmR mode.
+    let helmr = std::env::var("HELMR_ACTIVE").is_ok_and(|value| value == "1");
+    let add_device = helmr.then(|| {
+        Button::new(t!(app, "Add device"))
+            .key("machines-add-device")
+            .size(ButtonSize::Sm)
+            .primary()
+            .lead(Icon::Plus)
+            .on_press(pair::open_dialog)
+            .build(app)
+    });
+    let add_menu = (!helmr).then(|| {
+        let button = Button::new(t!(app, "Add machine"))
+            .key("machines-add")
+            .size(ButtonSize::Sm)
+            .primary()
+            .lead(Icon::Plus)
+            .build(app);
+        menu(app, "machines-add-menu", button, |menu| {
+            menu.placement(Placement::BottomEnd)
+                .item(MenuItem::new(t!(app, "T3 Code server")).on_select(|app, tx| {
+                    app.emit(tx, Navigate(Route::Settings("connections")));
+                }))
+                .item(
+                    MenuItem::new(t!(app, "SSH machine"))
+                        .disabled(!add::can_add(app))
+                        .on_select(add::start),
+                )
+        })
     });
     let bar = row()
         .w_full()
@@ -92,7 +122,16 @@ fn header(app: &App, cx: &Cx<App>) -> El {
         )
         .child(el().grow(1.0))
         .children(find_machine(app))
-        .child(add_menu);
+        .child(
+            Button::icon(Icon::RefreshCw, t!(app, "Refresh machines"))
+                .key("machines-refresh")
+                .size(ButtonSize::Sm)
+                .ghost()
+                .on_press(|app, tx| live::refresh_now(app, tx))
+                .build(app),
+        )
+        .children(add_device)
+        .children(add_menu);
     t3_sidebar_chrome::fit_bar(app, cx, "machines-bar", [24.0; 2], bar)
 }
 

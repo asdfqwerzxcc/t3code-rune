@@ -94,17 +94,22 @@ fn new_thread(app: &App) -> El {
 }
 
 fn pages(app: &App) -> El {
+    // HelmR carries projects/threads/OmO chat and real machine status; T3 Tasks and Automations
+    // are not served by helmr-host, so keep them out of the sidebar instead of linking to pages
+    // that cannot work.
+    let helmr = std::env::var("HELMR_ACTIVE").is_ok_and(|value| value == "1");
     let tasks = t_in(app, "sidebar link to the board of Plane work items", "Tasks", &[]);
     let automations = t_in(app, "sidebar link to scheduled and webhook tasks", "Automations", &[]);
     let machines = has_machines(app).then(|| {
         let label = t_in(app, "sidebar link to the list of connected computers", "Machines", &[]);
-        page(app, "machines", Icon::Monitor, label, scope::environments(app).len())
+        let count = if helmr { helmr_machine_count(app) } else { scope::environments(app).len() };
+        page(app, "machines", Icon::Monitor, label, count)
     });
     col()
         .w_full()
         .role("navigation")
-        .child(page(app, "tasks", Icon::SquareKanban, tasks, 0))
-        .child(page(app, "automations", Icon::CalendarClock, automations, 0))
+        .children((!helmr).then(|| page(app, "tasks", Icon::SquareKanban, tasks, 0)))
+        .children((!helmr).then(|| page(app, "automations", Icon::CalendarClock, automations, 0)))
         .children(machines)
 }
 
@@ -152,4 +157,16 @@ fn scope_chip(app: &App) -> Option<El> {
         .child(text(names).font(font::SMALL).color(c.text).truncate().grow(1.0).w(0.0))
         .child(icon(Icon::X, 14.0).color(c.text_faint).group_color(c.text));
     Some(chip)
+}
+
+/// HelmR mode reads the real paired-machine total sent by helmr-t3shim in the server config.
+/// Without it (not loaded yet, or hc unavailable) the badge stays empty instead of showing the
+/// T3 environment count.
+fn helmr_machine_count(app: &App) -> usize {
+    app.environments
+        .keys()
+        .filter_map(|environment| server::config(app, environment))
+        .filter_map(|config| config.get("helmrMachines")?.get("total")?.as_u64())
+        .max()
+        .unwrap_or(0) as usize
 }

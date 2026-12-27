@@ -73,6 +73,9 @@ pub struct Chat {
     pub read_until: Option<i64>,
     pub draft: TextEdit,
     pub reply: Option<Reply>,
+    pub inbound: Vec<InboundItem>,
+    pub inbound_selected: Option<Id>,
+    pub inbound_reply: TextEdit,
     pub selected_message: Option<Id>,
     /// Failures whose message is shown.
     pub explained: HashSet<Id>,
@@ -412,6 +415,9 @@ pub fn sync_chat(app: &mut App, tx: &mut Tx) {
         read_until: read_until.map(|at| at.0),
         draft: TextEdit::new(draft),
         reply: None,
+        inbound: Vec::new(),
+        inbound_selected: None,
+        inbound_reply: TextEdit::default(),
         selected_message: None,
         explained: HashSet::new(),
         asked: HashSet::new(),
@@ -433,9 +439,12 @@ pub fn sync_chat(app: &mut App, tx: &mut Tx) {
 }
 
 fn follow_chat(app: &mut App) {
-    for method in
-        ["bots.subscribeHiddenRuns", "bots.subscribeMessageReactions", "bots.subscribeOkCards"]
-    {
+    for method in [
+        "bots.subscribeHiddenRuns",
+        "bots.subscribeMessageReactions",
+        "bots.subscribeOkCards",
+        "bots.subscribeInbound",
+    ] {
         follow_in_chat(app, method);
     }
 }
@@ -443,7 +452,7 @@ fn follow_chat(app: &mut App) {
 fn follow_in_chat(app: &mut App, method: &'static str) {
     let Some(chat) = &bots(app).chat else { return };
     let thread = chat.thread.clone();
-    let payload = json!({ "threadId": thread.thread });
+    let payload = json!({ "threadId": thread.thread, "botId": chat.at.bot });
     let environment = thread.environment.clone();
     let stream = app.subscribe(&environment, method, payload, move |app, tx, event| {
         let Some(chat) = state(app).chat.as_mut().filter(|chat| chat.thread == thread) else {
@@ -455,6 +464,16 @@ fn follow_in_chat(app: &mut App, method: &'static str) {
                 match method {
                     "bots.subscribeHiddenRuns" => chat.hidden = read(value),
                     "bots.subscribeOkCards" => chat.cards = read_list(&mut value, "cards"),
+                    "bots.subscribeInbound" => {
+                        chat.inbound = read_list(&mut value, "inbound");
+                        if chat
+                            .inbound_selected
+                            .as_ref()
+                            .is_some_and(|id| !chat.inbound.iter().any(|item| &item.id == id))
+                        {
+                            chat.inbound_selected = None;
+                        }
+                    }
                     _ => {
                         chat.reactions.clear();
                         for reaction in read_list::<Reaction>(&mut value, "reactions") {

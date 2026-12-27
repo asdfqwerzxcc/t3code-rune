@@ -52,6 +52,31 @@ records! {
         /// The approval or question its own chat waits on.
         asking: Option<BotNotice>,
     }
+    /// One inbound message in the bot's persistent HelmR Inbound store.
+    InboundItem {
+        id: Id,
+        bot_id: Id,
+        source: String,
+        channel: String,
+        sender: String,
+        text: String,
+        received_at: Timestamp,
+        dedupe_key: String,
+        status: Id,
+        seen_at: Option<Timestamp>,
+        reply: Option<String>,
+        replied_at: Option<Timestamp>,
+        reply_status: Option<Id>,
+        reply_error: Option<String>,
+        reply_action: Option<Id>,
+        origin_device_id: Option<Id>,
+        origin_address: Option<String>,
+        origin_message_id: Option<Id>,
+        dori_push_status: Option<Id>,
+        dori_push_error: Option<String>,
+        dori_pushed_at: Option<Timestamp>,
+        duplicate: Option<bool>,
+    }
     BotNotice { at: Timestamp, run_id: Option<Id>, notice: RunNotice, }
     /// What a run is to tell the user, by `tag`.
     RunNotice {

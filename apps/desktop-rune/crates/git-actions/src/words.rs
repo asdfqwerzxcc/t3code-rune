@@ -85,6 +85,12 @@ pub(crate) fn menu_block(app: &App, step: Step, block: Block, term: &str) -> Str
             "Branch is behind upstream. Pull/rebase before creating a {term, select, \
              mr {merge request} cr {change request} other {pull request}}.",
         ),
+        (_, Block::PullRequestUnsupported) => {
+            t!(app, "Pull request creation is unavailable in HelmR.")
+        }
+        (_, Block::PublishUnsupported) => {
+            t!(app, "Publishing is unavailable in HelmR. Add a Git remote first.")
+        }
         _ => t!(app, "Worktree is clean. Make changes before committing."),
     }
 }

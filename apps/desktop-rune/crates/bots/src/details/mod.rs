@@ -213,6 +213,7 @@ fn read_list<T: DeserializeOwned + 'static>(
 
 pub fn panel(app: &App, at: &BotRef, bot: &Bot, inline: bool) -> El {
     let c = &app.colors;
+    let helmr = t3_prefs::server::is_helmr(app);
     let runs = bot.runs_today.filter(|runs| *runs > 0).map(|runs| {
         let count = ("count", Arg::from(i64::from(runs)));
         match bot.daily_run_cap {
@@ -233,20 +234,25 @@ pub fn panel(app: &App, at: &BotRef, bot: &Bot, inline: bool) -> El {
     let part = |part, mark, title: String, detail, content: &dyn Fn() -> El| {
         disclosure(app, part, mark, title, detail, content)
     };
-    let parts = col()
-        .key("parts")
-        .w_full()
-        .child(part(Part::Activity, Icon::Clock, t(app, "Activity", &[]), runs, &|| {
-            activity::view(app)
-        }))
-        .child(part(Part::Files, Icon::Folder, files, None, &|| files::view(app, at, bot)))
-        .child(part(Part::Memory, Icon::Brain, t(app, "Memory", &[]), None, &|| memory::view(app)))
-        .child(part(Part::Skills, Icon::Box, t(app, "Skills", &[]), None, &|| {
-            skills::view(app, at, bot)
-        }))
-        .child(part(Part::Secrets, Icon::KeyRound, t(app, "Secrets", &[]), None, &|| {
-            secrets::view(app)
-        }));
+    // The HelmR Dori adapter is a status/chat/Inbound surface; unsupported T3 bot tabs stay hidden.
+    let parts = (!helmr).then(|| {
+        col()
+            .key("parts")
+            .w_full()
+            .child(part(Part::Activity, Icon::Clock, t(app, "Activity", &[]), runs, &|| {
+                activity::view(app)
+            }))
+            .child(part(Part::Files, Icon::Folder, files, None, &|| files::view(app, at, bot)))
+            .child(part(Part::Memory, Icon::Brain, t(app, "Memory", &[]), None, &|| {
+                memory::view(app)
+            }))
+            .child(part(Part::Skills, Icon::Box, t(app, "Skills", &[]), None, &|| {
+                skills::view(app, at, bot)
+            }))
+            .child(part(Part::Secrets, Icon::KeyRound, t(app, "Secrets", &[]), None, &|| {
+                secrets::view(app)
+            }))
+    });
     let body = col()
         .key("details-scroll")
         .w_full()
@@ -262,10 +268,11 @@ pub fn panel(app: &App, at: &BotRef, bot: &Bot, inline: bool) -> El {
                 .child(now::portrait(app, at, bot))
                 .children(now::view(app, at, bot))
                 .children(now::needs_you(app, at, bot))
-                .child(sessions::view(app, at, bot))
-                .child(routines::view(app, at, bot))
-                .children(drawings)
-                .child(parts),
+                .children(crate::inbound::view(app, at, bot))
+                .children((!helmr).then(|| sessions::view(app, at, bot)))
+                .children((!helmr).then(|| routines::view(app, at, bot)))
+                .children((!helmr).then_some(drawings).flatten())
+                .children(parts),
         );
     let panel = col()
         .key("bot-details-panel")

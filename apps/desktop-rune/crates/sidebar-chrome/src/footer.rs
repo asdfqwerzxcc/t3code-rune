@@ -82,7 +82,7 @@ fn links(app: &App) -> Vec<El> {
         let label = t_in(app, "sidebar link to the list of issues", "Issues", &[]);
         links.push(link(Route::Page("issues"), Icon::CircleDot, label));
     }
-    if shows("usage") {
+    if shows("usage") && !server::is_helmr(app) {
         links.push(link(Route::Page("usage"), Icon::ChartNoAxesColumn, t(app, "Usage", &[])));
     }
     if server::any_capability(app, "wrappedHistory") {

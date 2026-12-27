@@ -22,7 +22,7 @@ const MAX_BYTES: u64 = 40 * 1024 * 1024;
 
 /// The working tree still has the new version, which a commit or an earlier turn may not.
 fn can_show(query: &Query, entry: &Entry) -> bool {
-    matches!(query, Query::Git { scope: Scope::Branch | Scope::Uncommitted, .. })
+    matches!(query, Query::Git { scope: Scope::Branch | Scope::Uncommitted | Scope::Staged, .. })
         && entry.patch == Patch::Ready
         && entry.status != FileStatus::Deleted
         && paths::is_image(&entry.path)

@@ -15,6 +15,7 @@ pub enum Scope {
     #[default]
     Branch,
     Uncommitted,
+    Staged,
     LatestTurn,
     /// The run whose changes to show.
     Turn(Arc<str>),
@@ -25,7 +26,7 @@ pub enum Scope {
 
 impl Scope {
     pub fn is_git(&self) -> bool {
-        matches!(self, Scope::Branch | Scope::Uncommitted | Scope::Commit(_))
+        matches!(self, Scope::Branch | Scope::Uncommitted | Scope::Staged | Scope::Commit(_))
     }
 }
 
@@ -34,6 +35,7 @@ const DEFAULT_SCOPE: &str = "diff.scope";
 pub fn default_scope(app: &App) -> Scope {
     match ui_state::get::<String>(app, DEFAULT_SCOPE).as_deref() {
         Some("unstaged") => Scope::Uncommitted,
+        Some("staged") => Scope::Staged,
         Some("latest") => Scope::LatestTurn,
         _ => Scope::Branch,
     }
@@ -44,6 +46,7 @@ pub fn remember_default(app: &mut App, scope: &Scope) {
     let name = match scope {
         Scope::Branch => "branch",
         Scope::Uncommitted => "unstaged",
+        Scope::Staged => "staged",
         Scope::LatestTurn => "latest",
         _ => return,
     };
@@ -130,7 +133,8 @@ impl Query {
                 });
                 match scope {
                     Scope::Commit(sha) => request["commitSha"] = json!(sha),
-                    Scope::Uncommitted => request["sourceKind"] = json!("working-tree"),
+                    Scope::Uncommitted => request["sourceKind"] = json!("unstaged"),
+                    Scope::Staged => request["sourceKind"] = json!("staged"),
                     _ => {
                         request["sourceKind"] = json!("branch-range");
                         if let Some(base) = base {
@@ -148,7 +152,8 @@ impl Query {
 
     pub fn source_kind(&self) -> &'static str {
         match self {
-            Query::Git { scope: Scope::Uncommitted, .. } => "working-tree",
+            Query::Git { scope: Scope::Uncommitted, .. } => "unstaged",
+            Query::Git { scope: Scope::Staged, .. } => "staged",
             Query::Git { scope: Scope::Commit(_), .. } => "commit",
             _ => "branch-range",
         }

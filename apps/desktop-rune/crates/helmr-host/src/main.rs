@@ -1,0 +1,5056 @@
+//! HelmR's minimal vertical-slice host.
+//!
+//! The host owns the thread list and drives the real `omo` CLI over its JSONL RPC mode
+//! (`omo --mode rpc`). The Rune UI talks to it over a localhost-only, newline-delimited JSON
+//! TCP protocol. Threads are stored under `--state-dir`; the OmO process is given its own
+//! isolated agent directory so no existing OmO/Dori sessions or settings are touched.
+//!
+//! `--fixture` swaps the real engine for a deterministic local streamer so the UI transport
+//! can be tested without a model call. Everything else (threads, protocol, UI) is identical.
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::process::{Child, ChildStdin, Command, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, mpsc};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+mod device_pair;
+mod git_support;
+mod github;
+mod inbound;
+mod projects;
+mod remote_status;
+mod terminal;
+mod workspace;
+mod worktree;
+
+const DEFAULT_ADDR: &str = "127.0.0.1:3765";
+const DEFAULT_PROVIDER: &str = "opencode-go";
+const DEFAULT_MODEL: &str = "deepseek-v4.1-flash";
+
+// ---------------------------------------------------------------------------------------------
+// Arguments
+
+#[derive(Clone)]
+struct Options {
+    addr: String,
+    state_dir: PathBuf,
+    cwd: PathBuf,
+    fixture: bool,
+    omo_bin: String,
+    omo_agent_dir: Option<PathBuf>,
+    provider: String,
+    model: String,
+    permission_preset: Option<String>,
+    exit_on_stdin_eof: bool,
+    no_seed_thread: bool,
+    dori_home: PathBuf,
+    dori_bin: String,
+    dori_bridge_target: Option<String>,
+}
+
+fn print_help() {
+    println!(
+        "helmr-host: local thread host for the HelmR Rune slice\n\
+         \n\
+         Usage: helmr-host [options]\n\
+         \n\
+         Options:\n\
+           --addr <host:port>       Listen address (default 127.0.0.1:3765; env HELMR_HOST_ADDR)\n\
+           --state-dir <dir>        Host state directory (threads.json; default temp/helmr-host)\n\
+           --cwd <dir>              Project/working directory shown in the UI and given to OmO\n\
+           --fixture                Use the deterministic fixture engine instead of real OmO\n\
+           --omo-bin <path>         OmO executable (default: omo from PATH)\n\
+           --omo-agent-dir <dir>    Isolated OmO agent dir (default: <state-dir>/omo-agent)\n\
+           --provider <name>        OmO provider (default {DEFAULT_PROVIDER})\n\
+           --model <pattern>        OmO model (default {DEFAULT_MODEL})\n\
+           --permission-preset <p>  OmO permission preset for the engine (e.g. read-only, ask)\n\
+           --exit-on-stdin-eof     Exit when the parent closes this process's stdin (managed child)\n\
+           --no-seed-thread         Start with no threads; create them through create_thread\n\
+           --dori-home <dir>        Dori state read-only source (default HELMR_DORI_HOME/DORI_HOME/~/.dori)\n\
+           --dori-bin <path>        Dori CLI used for the optional outbound bridge (default dori)\n\
+           --dori-bridge-target <t> Override target for Dori CLI sends (default: lead when Dori home exists)\n\
+           --help                   Show this help"
+    );
+}
+
+fn parse_args() -> Result<Options, String> {
+    let mut opts = Options {
+        addr: std::env::var("HELMR_HOST_ADDR").unwrap_or_else(|_| DEFAULT_ADDR.to_string()),
+        state_dir: std::env::temp_dir().join("helmr-host"),
+        cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
+        fixture: false,
+        omo_bin: std::env::var("HELMR_OMO_BIN").unwrap_or_else(|_| "omo".into()),
+        omo_agent_dir: std::env::var_os("HELMR_OMO_AGENT_DIR").map(PathBuf::from),
+        provider: std::env::var("HELMR_OMO_PROVIDER").unwrap_or_else(|_| DEFAULT_PROVIDER.into()),
+        model: std::env::var("HELMR_OMO_MODEL").unwrap_or_else(|_| DEFAULT_MODEL.into()),
+        permission_preset: std::env::var("HELMR_OMO_PERMISSION_PRESET").ok(),
+        exit_on_stdin_eof: false,
+        no_seed_thread: std::env::var_os("HELMR_NO_SEED_THREAD").is_some(),
+        dori_home: std::env::var_os("HELMR_DORI_HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(inbound::default_dori_home),
+        dori_bin: std::env::var("HELMR_DORI_BIN").unwrap_or_else(|_| "dori".into()),
+        dori_bridge_target: std::env::var("HELMR_DORI_BRIDGE_TARGET")
+            .ok()
+            .filter(|value| !value.trim().is_empty()),
+    };
+    let mut args = std::env::args().skip(1);
+    while let Some(arg) = args.next() {
+        let mut take = |name: &str| -> Result<String, String> {
+            args.next().ok_or_else(|| format!("{name} needs a value"))
+        };
+        match arg.as_str() {
+            "--addr" => opts.addr = take("--addr")?,
+            "--state-dir" => opts.state_dir = PathBuf::from(take("--state-dir")?),
+            "--cwd" => opts.cwd = PathBuf::from(take("--cwd")?),
+            "--fixture" => opts.fixture = true,
+            "--omo-bin" => opts.omo_bin = take("--omo-bin")?,
+            "--omo-agent-dir" => opts.omo_agent_dir = Some(PathBuf::from(take("--omo-agent-dir")?)),
+            "--provider" => opts.provider = take("--provider")?,
+            "--model" => opts.model = take("--model")?,
+            "--permission-preset" => opts.permission_preset = Some(take("--permission-preset")?),
+            "--exit-on-stdin-eof" => opts.exit_on_stdin_eof = true,
+            "--no-seed-thread" => opts.no_seed_thread = true,
+            "--dori-home" => opts.dori_home = PathBuf::from(take("--dori-home")?),
+            "--dori-bin" => opts.dori_bin = take("--dori-bin")?,
+            "--dori-bridge-target" => opts.dori_bridge_target = Some(take("--dori-bridge-target")?),
+            "--help" | "-h" => {
+                print_help();
+                std::process::exit(0);
+            }
+            other => return Err(format!("unknown argument: {other}")),
+        }
+    }
+    opts.cwd = std::fs::canonicalize(&opts.cwd).unwrap_or(opts.cwd);
+    Ok(opts)
+}
+
+// ---------------------------------------------------------------------------------------------
+// State
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Message {
+    role: String,
+    text: String,
+    #[serde(default)]
+    input_intent: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct QueuedTurn {
+    message_id: String,
+    text: String,
+    #[serde(default)]
+    attachments: Vec<Value>,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    runtime_mode: Option<String>,
+    #[serde(default)]
+    created_at: u64,
+    #[serde(default)]
+    omo_queued_id: Option<String>,
+    #[serde(default)]
+    omo_client_message_id: Option<String>,
+    #[serde(default)]
+    revision: Option<u64>,
+    #[serde(default)]
+    enqueue_order: Option<i64>,
+    /// A queue entry held behind a stop or failure until the user resumes the queue.
+    #[serde(default)]
+    held: bool,
+}
+
+impl QueuedTurn {
+    fn public_json(&self) -> Value {
+        json!({
+            "messageId": self.message_id,
+            "text": self.text,
+            "attachments": self.attachments,
+            "provider": self.provider,
+            "model": self.model,
+            "runtimeMode": self.runtime_mode,
+            "createdAt": self.created_at,
+            "queueHeld": self.held,
+        })
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+struct Thread {
+    id: String,
+    title: String,
+    updated_at: u64,
+    #[serde(default)]
+    messages: Vec<Message>,
+    #[serde(default)]
+    running: bool,
+    #[serde(default)]
+    archived_at: Option<u64>,
+    #[serde(default)]
+    forked_from_thread_id: Option<String>,
+    #[serde(default)]
+    forked_from_run_id: Option<String>,
+    #[serde(default)]
+    provider: Option<String>,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    runtime_mode: Option<String>,
+    #[serde(default)]
+    omo_session_id: Option<String>,
+    #[serde(default)]
+    project_id: Option<String>,
+    #[serde(default)]
+    branch: Option<String>,
+    #[serde(default)]
+    worktree_path: Option<String>,
+    #[serde(default)]
+    base_ref: Option<String>,
+    #[serde(default)]
+    queued: Vec<QueuedTurn>,
+}
+
+impl Thread {
+    fn summary(&self) -> Value {
+        let preview = self
+            .messages
+            .iter()
+            .rev()
+            .find(|m| !m.text.trim().is_empty())
+            .map(|m| truncate_chars(&collapse_ws(&m.text), 72))
+            .unwrap_or_default();
+        json!({
+            "id": self.id,
+            "title": self.title,
+            "status": if self.running { "running" } else { "idle" },
+            "preview": preview,
+            "updatedAt": self.updated_at,
+            "archivedAt": self.archived_at,
+            "forkedFromThreadId": self.forked_from_thread_id,
+            "forkedFromRunId": self.forked_from_run_id,
+            "provider": self.provider,
+            "model": self.model,
+            "runtimeMode": self.runtime_mode,
+            "projectId": self.project_id,
+            "branch": self.branch,
+            "worktreePath": self.worktree_path,
+            "queued": self.queued.iter().map(QueuedTurn::public_json).collect::<Vec<_>>(),
+        })
+    }
+
+    fn detail(&self) -> Value {
+        json!({
+            "id": self.id,
+            "title": self.title,
+            "status": if self.running { "running" } else { "idle" },
+            "updatedAt": self.updated_at,
+            "archivedAt": self.archived_at,
+            "forkedFromThreadId": self.forked_from_thread_id,
+            "forkedFromRunId": self.forked_from_run_id,
+            "provider": self.provider,
+            "model": self.model,
+            "runtimeMode": self.runtime_mode,
+            "projectId": self.project_id,
+            "branch": self.branch,
+            "worktreePath": self.worktree_path,
+            "queued": self.queued.iter().map(QueuedTurn::public_json).collect::<Vec<_>>(),
+            "messages": self.messages.iter().map(|message| json!({
+                "role": message.role,
+                "text": message.text,
+                "inputIntent": message.input_intent,
+            })).collect::<Vec<_>>(),
+        })
+    }
+}
+
+struct ClientSink {
+    id: u64,
+    tx: mpsc::Sender<String>,
+}
+
+struct OmoProc {
+    stdin: ChildStdin,
+    child: Child,
+    generation: u64,
+}
+
+struct FixtureRun {
+    seq: u64,
+    stop: Arc<AtomicBool>,
+}
+
+struct PendingDialog {
+    id: String,
+    method: String,
+}
+
+#[derive(Clone)]
+struct PendingInput {
+    id: String,
+    mode: String,
+    text: String,
+    message_id: Option<String>,
+}
+
+#[derive(Clone)]
+struct PendingPrompt {
+    text: String,
+    images: Vec<Value>,
+    command_id: String,
+    need_model: bool,
+    need_preset: bool,
+    target_provider: String,
+    target_model: String,
+    target_preset: String,
+}
+
+struct Core {
+    opts: Options,
+    project_root: PathBuf,
+    project_name: String,
+    projects: Vec<projects::Project>,
+    default_project_id: String,
+    default_thread_env_mode: String,
+    threads: Vec<Thread>,
+    next_thread_id: u64,
+    active_thread: Option<String>,
+    active_run: bool,
+    /// Monotonic id for the current run; stale engine responses are matched against it.
+    active_run_seq: u64,
+    /// The run a stop was requested for; a late abort response only finishes that run.
+    stopping_run_seq: Option<u64>,
+    /// Set once the engine reports `agent_start`/`turn_start` for the current prompt. It keeps a
+    /// late `agent_idle` from the previous turn from finishing a newly sent turn.
+    engine_started: bool,
+    /// Whether the newest assistant message is the one the current stream is filling.
+    current_assistant: bool,
+    clients: Vec<ClientSink>,
+    next_client_id: u64,
+    engine: &'static str,
+    omo: Option<OmoProc>,
+    omo_agent_prepared: bool,
+    fixture: Option<FixtureRun>,
+    run_seq: u64,
+    dialogs: Vec<PendingDialog>,
+    pending_inputs: VecDeque<PendingInput>,
+    /// The thread whose next local queued turn should start once the OmO reader sees idle.
+    autostart_thread: Option<String>,
+    pending_queue_ops: HashMap<String, mpsc::Sender<Value>>,
+    pending_feedback: Option<String>,
+    next_input_id: u64,
+    host_provider: String,
+    host_model: String,
+    host_runtime_mode: String,
+    /// Explicit permission preset (from --permission-preset or a T3 setting change). None derives
+    /// the preset from host_runtime_mode.
+    host_permission_preset: Option<String>,
+    provider_catalog: Option<Value>,
+    omo_provider: String,
+    omo_model: String,
+    omo_permission_preset: String,
+    pending_prompt: Option<PendingPrompt>,
+    next_queue_order: i64,
+    omo_thread_id: Option<String>,
+    omo_session_id: String,
+    next_omo_generation: u64,
+    pairing: Arc<device_pair::DevicePairing>,
+    inbound: inbound::BotStore,
+}
+
+fn copy_dir_recursive(source: &std::path::Path, target: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(target)?;
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let destination = target.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_recursive(&entry.path(), &destination)?;
+        } else {
+            std::fs::copy(entry.path(), destination)?;
+        }
+    }
+    Ok(())
+}
+
+fn copy_session_dir(
+    source: &std::path::Path,
+    target: &std::path::Path,
+    session_id: &str,
+) -> std::io::Result<()> {
+    std::fs::create_dir_all(target)?;
+    let file_suffix = format!("_{session_id}.jsonl");
+    let artifacts_suffix = format!("_{session_id}-artifacts");
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if !name.ends_with(&file_suffix) && !name.ends_with(&artifacts_suffix) {
+            continue;
+        }
+        let destination = target.join(entry.file_name());
+        if entry.file_type()?.is_dir() {
+            copy_dir_recursive(&entry.path(), &destination)?;
+        } else {
+            std::fs::copy(entry.path(), destination)?;
+        }
+    }
+    Ok(())
+}
+
+fn session_storage_key(thread_id: &str) -> String {
+    if !thread_id.is_empty()
+        && thread_id.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+    {
+        return thread_id.to_string();
+    }
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    std::hash::Hash::hash(thread_id, &mut hash);
+    let mut key: String = thread_id
+        .chars()
+        .map(|ch| if ch.is_ascii_alphanumeric() || ch == '-' || ch == '_' { ch } else { '_' })
+        .collect();
+    if key.is_empty() {
+        key.push_str("thread");
+    }
+    format!("{key}-{:x}", std::hash::Hasher::finish(&hash))
+}
+
+fn preset_for_runtime_mode(mode: &str) -> &'static str {
+    match mode {
+        "approval-required" => "ask",
+        "auto-accept-edits" => "accept-edits",
+        "auto" => "auto",
+        _ => "full-access",
+    }
+}
+
+fn runtime_mode_for_preset(preset: &str) -> &'static str {
+    match preset {
+        "ask" | "read-only" | "workspace" => "approval-required",
+        "accept-edits" => "auto-accept-edits",
+        "auto" => "auto",
+        _ => "full-access",
+    }
+}
+
+fn provider_display_name(id: &str) -> &str {
+    match id {
+        "opencode-go" => "OpenCode Go",
+        "chatgpt-subscription" => "ChatGPT Subscription",
+        "commandcode" => "Command Code",
+        other => other,
+    }
+}
+
+fn now_ms() -> u64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
+}
+
+fn truncate_chars(text: &str, max: usize) -> String {
+    let mut out = String::new();
+    for (i, ch) in text.chars().enumerate() {
+        if i >= max {
+            out.push('…');
+            break;
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn collapse_ws(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+fn write_json_line<W: Write>(w: &mut W, value: &Value) -> std::io::Result<()> {
+    let mut bytes = serde_json::to_vec(value).map_err(std::io::Error::other)?;
+    bytes.push(b'\n');
+    w.write_all(&bytes)?;
+    w.flush()
+}
+
+impl Core {
+    fn new(opts: Options) -> Self {
+        let opts_provider = opts.provider.clone();
+        let opts_model = opts.model.clone();
+        let project_name = opts
+            .cwd
+            .file_name()
+            .map(|name| name.to_string_lossy().into_owned())
+            .filter(|name| !name.is_empty())
+            .unwrap_or_else(|| "workspace".into());
+        let engine = if opts.fixture { "fixture" } else { "omo" };
+        let inbound = inbound::BotStore::new(
+            &opts.state_dir,
+            opts.dori_home.clone(),
+            opts.dori_bin.clone(),
+            opts.dori_bridge_target.clone(),
+        );
+        let pairing = Arc::new(device_pair::DevicePairing::new(&opts.state_dir));
+        let mut core = Self {
+            opts,
+            project_root: PathBuf::new(),
+            project_name,
+            projects: Vec::new(),
+            default_project_id: projects::DEFAULT_PROJECT_ID.into(),
+            default_thread_env_mode: "local".into(),
+            threads: Vec::new(),
+            next_thread_id: 1,
+            active_thread: None,
+            active_run: false,
+            active_run_seq: 0,
+            stopping_run_seq: None,
+            engine_started: false,
+            current_assistant: false,
+            clients: Vec::new(),
+            next_client_id: 1,
+            engine,
+            omo: None,
+            omo_agent_prepared: false,
+            fixture: None,
+            run_seq: 0,
+            dialogs: Vec::new(),
+            pending_inputs: VecDeque::new(),
+            autostart_thread: None,
+            pending_queue_ops: HashMap::new(),
+            pending_feedback: None,
+            next_input_id: 1,
+            host_provider: opts_provider,
+            host_model: opts_model,
+            host_runtime_mode: "full-access".into(),
+            host_permission_preset: None,
+            provider_catalog: None,
+            omo_provider: String::new(),
+            omo_model: String::new(),
+            omo_permission_preset: String::new(),
+            pending_prompt: None,
+            next_queue_order: 1000,
+            omo_thread_id: None,
+            omo_session_id: String::new(),
+            next_omo_generation: 0,
+            pairing,
+            inbound,
+        };
+        core.project_root = core.opts.cwd.clone();
+        core.projects = projects::load_or_initialize(&core.opts.state_dir, &core.opts.cwd);
+        if let Some(default) = core
+            .projects
+            .iter()
+            .find(|project| project.id == core.default_project_id)
+            .or_else(|| core.projects.first())
+        {
+            core.default_project_id = default.id.clone();
+            core.project_root = default.root_path();
+            core.project_name = default.title.clone();
+        }
+        core.load_host_settings();
+        core.load_threads();
+        if core.threads.is_empty() && !core.opts.no_seed_thread {
+            core.seed_thread();
+        }
+        if !core.opts.no_seed_thread {
+            core.ensure_dori_bot_thread();
+        }
+        core
+    }
+
+    fn dori_thread(&self) -> Option<&Thread> {
+        self.thread_index(inbound::DORI_BOT_THREAD).map(|index| &self.threads[index])
+    }
+
+    fn dori_last_reply(&self) -> (String, u64) {
+        if let Some(thread) = self.dori_thread()
+            && let Some(message) =
+                thread.messages.iter().rev().find(|message| message.role == "assistant")
+        {
+            return (message.text.clone(), thread.updated_at);
+        }
+        ("Dori status is loading.".into(), now_ms())
+    }
+
+    /// Ensures the Dori bot's own chat thread exists and keeps its first status message on the
+    /// latest real Dori state. User messages and replies are preserved.
+    fn ensure_dori_bot_thread(&mut self) -> bool {
+        let status = self.inbound.dori_status();
+        let summary = status["summary"].as_str().unwrap_or("Dori status unavailable").to_string();
+        let now = now_ms();
+        if let Some(index) = self.thread_index(inbound::DORI_BOT_THREAD) {
+            let thread = &mut self.threads[index];
+            let mut changed = false;
+            if let Some(message) = thread.messages.iter_mut().find(|message| {
+                message.role == "assistant" && message.text.starts_with("Dori status ·")
+            }) {
+                if message.text != summary {
+                    message.text = summary;
+                    changed = true;
+                }
+            } else {
+                thread.messages.insert(
+                    0,
+                    Message { role: "assistant".into(), text: summary, input_intent: None },
+                );
+                changed = true;
+            }
+            if changed {
+                thread.updated_at = now;
+                self.persist();
+                self.broadcast_threads();
+            }
+            return changed;
+        }
+        self.threads.push(Thread {
+            id: inbound::DORI_BOT_THREAD.into(),
+            title: "Dori".into(),
+            updated_at: now,
+            messages: vec![Message { role: "assistant".into(), text: summary, input_intent: None }],
+            running: false,
+            archived_at: None,
+            forked_from_thread_id: None,
+            forked_from_run_id: None,
+            provider: Some(self.host_provider.clone()),
+            model: Some(self.host_model.clone()),
+            runtime_mode: Some(self.host_runtime_mode.clone()),
+            omo_session_id: Some(inbound::DORI_BOT_THREAD.into()),
+            project_id: Some(self.default_project_id.clone()),
+            branch: None,
+            worktree_path: None,
+            base_ref: None,
+            queued: Vec::new(),
+        });
+        self.persist();
+        self.broadcast_threads();
+        true
+    }
+
+    fn broadcast_inbound(&mut self) {
+        let snapshot = self.inbound.snapshot();
+        let mut event = json!({ "type": "inbound_changed" });
+        if let (Some(target), Some(source)) = (event.as_object_mut(), snapshot.as_object()) {
+            for (key, value) in source {
+                target.insert(key.clone(), value.clone());
+            }
+        }
+        self.broadcast(&event);
+    }
+
+    /// Handles authenticated paired-device bot messages/replies received over E2EE.
+    fn on_paired_frame(&mut self, device_id: &str, payload: &Value) -> Result<Value, String> {
+        let kind = payload.get("t").and_then(Value::as_str).unwrap_or("");
+        let devices = self.pairing.devices_list();
+        let device = devices
+            .get("devices")
+            .and_then(Value::as_array)
+            .and_then(|rows| {
+                rows.iter().find(|row| row.get("id").and_then(Value::as_str) == Some(device_id))
+            })
+            .cloned()
+            .unwrap_or(Value::Null);
+        let device_name = device
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|value| !value.trim().is_empty())
+            .unwrap_or(device_id)
+            .to_string();
+        let device_address = device.get("address").and_then(Value::as_str).map(str::to_string);
+        match kind {
+            "bot_message" => {
+                let message_id = payload.get("messageId").and_then(Value::as_str).unwrap_or("");
+                if message_id.trim().is_empty() || message_id.chars().count() > 120 {
+                    return Err(
+                        "a paired message needs a messageId of at most 120 characters".into()
+                    );
+                }
+                let text = payload.get("text").and_then(Value::as_str).unwrap_or("");
+                let input = json!({
+                    "source": "paired-device",
+                    "channel": "paired-device",
+                    "sender": device_name,
+                    "text": text,
+                    "dedupeKey": format!("paired:{device_id}:{message_id}"),
+                    "originDeviceId": device_id,
+                    "originMessageId": message_id,
+                    "originAddress": device_address,
+                });
+                let (row, duplicate) = self.inbound.add(&input)?;
+                self.broadcast_inbound();
+                Ok(json!({
+                    "inboundId": row.get("id").cloned().unwrap_or(Value::Null),
+                    "status": row.get("status").cloned().unwrap_or(Value::Null),
+                    "duplicate": duplicate,
+                }))
+            }
+            "bot_message_ack" => {
+                let message_id = payload.get("messageId").and_then(Value::as_str).unwrap_or("");
+                let duplicate = payload.get("duplicate").and_then(Value::as_bool).unwrap_or(false);
+                let status = if duplicate { "duplicate" } else { "acked" };
+                self.inbound.update_outbound_by_message(device_id, message_id, status, None, None);
+                self.broadcast(&json!({
+                    "type": "paired_message_ack",
+                    "deviceId": device_id,
+                    "messageId": message_id,
+                    "status": status,
+                    "inboundId": payload.get("inboundId").cloned().unwrap_or(Value::Null),
+                }));
+                Ok(json!({ "ok": true }))
+            }
+            "bot_message_nack" => {
+                let message_id = payload.get("messageId").and_then(Value::as_str).unwrap_or("");
+                let error = payload
+                    .get("error")
+                    .and_then(Value::as_str)
+                    .unwrap_or("peer rejected the message");
+                self.inbound.update_outbound_by_message(
+                    device_id,
+                    message_id,
+                    "failed",
+                    None,
+                    Some(error),
+                );
+                self.broadcast(&json!({
+                    "type": "paired_message_nack",
+                    "deviceId": device_id,
+                    "messageId": message_id,
+                    "error": error,
+                }));
+                Ok(json!({ "ok": true }))
+            }
+            "bot_reply" => {
+                let inbound_id = payload.get("inboundId").and_then(Value::as_str).unwrap_or("");
+                let message_id = payload.get("messageId").and_then(Value::as_str).unwrap_or("");
+                let text = inbound::sanitize_text(
+                    payload.get("text").and_then(Value::as_str).unwrap_or(""),
+                    inbound::MAX_TEXT_CHARS,
+                );
+                if inbound_id.is_empty() && message_id.is_empty() {
+                    return Err("a bot reply needs an inboundId or messageId".into());
+                }
+                self.inbound.update_outbound_by_message(
+                    device_id,
+                    message_id,
+                    "replied",
+                    Some(&text),
+                    None,
+                );
+                self.inbound.update_outbound_by_inbound(inbound_id, "replied", Some(&text));
+                self.broadcast(&json!({
+                    "type": "paired_reply",
+                    "deviceId": device_id,
+                    "inboundId": inbound_id,
+                    "messageId": message_id,
+                    "text": text,
+                }));
+                Ok(json!({ "ok": true }))
+            }
+            other => Err(format!("unsupported paired message: {other}")),
+        }
+    }
+
+    /// Sends the Dori chat message as a real HelmR inbound source to Dori (state/inbound JSON
+    /// plus the real dori CLI lead push) and waits for a reply through the HelmR reply outbox.
+    fn dori_chat_send(&mut self, text: &str, message_id: Option<&str>) -> Result<Value, String> {
+        let raw = text.trim();
+        if raw.is_empty() {
+            return Err("the message is empty".into());
+        }
+        if raw.chars().count() > inbound::MAX_TEXT_CHARS {
+            return Err(format!("message exceeds {} characters", inbound::MAX_TEXT_CHARS));
+        }
+        let text = inbound::sanitize_text(raw, inbound::MAX_TEXT_CHARS);
+        let (record, duplicate) = self.inbound.add_helmr_chat(&text, message_id)?;
+        let inbound_id = record.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+        self.ensure_dori_bot_thread();
+        let index = self.thread_index(inbound::DORI_BOT_THREAD).ok_or("Dori thread is missing")?;
+        let now = now_ms();
+        {
+            let thread = &mut self.threads[index];
+            thread.messages.push(Message {
+                role: "user".into(),
+                text: text.clone(),
+                input_intent: Some("turn_start".into()),
+            });
+            thread.running = true;
+            thread.updated_at = now;
+        }
+        self.persist();
+        let mut user_event = json!({ "type": "user_message", "text": text });
+        if let Some(message_id) = message_id {
+            user_event["messageId"] = json!(message_id);
+        }
+        self.broadcast_event(inbound::DORI_BOT_THREAD, user_event);
+        self.broadcast_event(inbound::DORI_BOT_THREAD, json!({ "type": "run_started" }));
+        self.broadcast_threads();
+        let target = self.inbound.effective_target();
+        let target_label = target.as_deref().unwrap_or("lead");
+        let status: String;
+        let mut error: Option<String> = None;
+        let status_msg;
+        if duplicate {
+            let push = record
+                .get("doriPushStatus")
+                .and_then(Value::as_str)
+                .unwrap_or("pending")
+                .to_string();
+            status = push.clone();
+            if record.get("status").and_then(Value::as_str) == Some("answered")
+                && let Some(reply) = record.get("reply").and_then(Value::as_str)
+            {
+                status_msg = format!("Dori already replied: {reply}");
+            } else if push == "failed" {
+                let why = record
+                    .get("doriPushError")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Dori push failed");
+                status_msg = format!("Inbound {inbound_id} was not sent to Dori earlier: {why}");
+            } else {
+                status_msg =
+                    format!("Already sent as inbound {inbound_id}; waiting for Dori reply.");
+            }
+        } else {
+            let helper = self.inbound.ensure_reply_helper();
+            let written = match helper {
+                Ok(helper) => match self.inbound.write_dori_inbound(&record) {
+                    Ok(path) => self
+                        .inbound
+                        .dori_push_payload(&record, &path, &helper)
+                        .map(|payload| self.inbound.push_helmr_inbound(&payload)),
+                    Err(error) => Err(error),
+                },
+                Err(error) => Err(error),
+            };
+            match written {
+                Ok(inbound::DoriRoute::Delivered) => {
+                    status = "delivered".into();
+                    status_msg = format!(
+                        "Sent to Dori {target_label} (inbound {inbound_id}). Waiting for reply."
+                    );
+                }
+                Ok(inbound::DoriRoute::Queued) => {
+                    status = "queued".into();
+                    status_msg = format!(
+                        "Queued for Dori {target_label} (inbound {inbound_id}). Waiting for reply."
+                    );
+                }
+                Ok(inbound::DoriRoute::Failed(why)) => {
+                    status = "failed".into();
+                    error = Some(why.clone());
+                    status_msg = format!("Could not send to Dori {target_label}: {why}");
+                }
+                Err(why) => {
+                    status = "failed".into();
+                    error = Some(why.clone());
+                    status_msg = format!("Could not prepare HelmR inbound: {why}");
+                }
+            }
+            let _ = self.inbound.set_push_status(&inbound_id, &status, error.as_deref());
+            self.inbound.record_outbound(json!({
+                "kind": "dori-chat",
+                "target": target,
+                "inboundId": inbound_id,
+                "text": text,
+                "status": status,
+                "error": error,
+            }));
+            self.broadcast_inbound();
+        }
+        {
+            let thread = &mut self.threads[index];
+            thread.messages.push(Message {
+                role: "assistant".into(),
+                text: status_msg.clone(),
+                input_intent: None,
+            });
+            thread.running = false;
+            thread.updated_at = now_ms();
+        }
+        self.persist();
+        self.broadcast_event(
+            inbound::DORI_BOT_THREAD,
+            json!({ "type": "assistant_final", "text": status_msg }),
+        );
+        self.broadcast_event(
+            inbound::DORI_BOT_THREAD,
+            json!({ "type": "run_finished", "reason": "completed" }),
+        );
+        self.broadcast_threads();
+        Ok(json!({
+            "type": "dori_chat_send",
+            "ok": true,
+            "duplicate": duplicate,
+            "inboundId": inbound_id,
+            "reply": status_msg,
+            "status": status,
+            "target": target,
+        }))
+    }
+
+    /// Reads the HelmR-owned reply outbox and routes new Dori replies into the bot chat/inbound.
+    /// Processed reply ids persist in bot-inbound.json, so restarts and duplicate lines are safe.
+    fn poll_dori_replies(&mut self) -> usize {
+        let entries = self.inbound.reply_outbox_entries();
+        if entries.is_empty() {
+            return 0;
+        }
+        let mut applied = 0;
+        for entry in entries {
+            match self.inbound.apply_reply_entry(&entry) {
+                Ok(None) => continue,
+                Ok(Some(out)) => {
+                    if out.row.is_none() {
+                        eprintln!(
+                            "helmr-host: dori reply ignored for unknown inbound id={}",
+                            out.inbound_id
+                        );
+                        continue;
+                    }
+                    let text = out.text.clone();
+                    self.ensure_dori_bot_thread();
+                    if let Some(index) = self.thread_index(inbound::DORI_BOT_THREAD) {
+                        let thread = &mut self.threads[index];
+                        thread.messages.push(Message {
+                            role: "assistant".into(),
+                            text: text.clone(),
+                            input_intent: None,
+                        });
+                        thread.running = true;
+                        thread.updated_at = now_ms();
+                    }
+                    self.persist();
+                    self.broadcast_inbound();
+                    self.broadcast_event(
+                        inbound::DORI_BOT_THREAD,
+                        json!({ "type": "run_started" }),
+                    );
+                    self.broadcast_event(
+                        inbound::DORI_BOT_THREAD,
+                        json!({ "type": "assistant_final", "text": text }),
+                    );
+                    if let Some(index) = self.thread_index(inbound::DORI_BOT_THREAD) {
+                        let thread = &mut self.threads[index];
+                        thread.running = false;
+                        thread.updated_at = now_ms();
+                    }
+                    self.persist();
+                    self.broadcast_event(
+                        inbound::DORI_BOT_THREAD,
+                        json!({ "type": "run_finished", "reason": "completed" }),
+                    );
+                    self.broadcast_threads();
+                    eprintln!(
+                        "helmr-host: dori reply applied inbound={} replyId={}",
+                        out.inbound_id, out.reply_id
+                    );
+                    applied += 1;
+                }
+                Err(error) => eprintln!("helmr-host: dori reply entry skipped: {error}"),
+            }
+        }
+        applied
+    }
+
+    /// Routes an inbound answer to its original source and stores the real delivery state.
+    fn answer_inbound(&mut self, id: &str, text: &str, action: &str) -> Value {
+        let Some(row) = self.inbound.get(id) else {
+            return json!({ "type": "inbound_reply", "ok": false, "error": format!("unknown inbound item: {id}"), });
+        };
+        let source = row.get("source").and_then(Value::as_str).unwrap_or("helmr");
+        let raw_text = text.trim();
+        if raw_text.is_empty() {
+            return json!({ "type": "inbound_reply", "ok": false, "error": "reply text is empty" });
+        }
+        if raw_text.chars().count() > inbound::MAX_TEXT_CHARS {
+            return json!({ "type": "inbound_reply", "ok": false, "error": format!("reply exceeds {} characters", inbound::MAX_TEXT_CHARS) });
+        }
+        if source == "helmr" {
+            return json!({
+                "type": "inbound_reply",
+                "ok": false,
+                "error": "HelmR inbound is answered from the Dori chat or reply helper.",
+            });
+        }
+        let clean = inbound::sanitize_text(raw_text, inbound::MAX_TEXT_CHARS);
+        let (final_status, error) = match source {
+            "paired-device" => {
+                let device_id = row.get("originDeviceId").and_then(Value::as_str).unwrap_or("");
+                let message_id = row.get("originMessageId").and_then(Value::as_str).unwrap_or("");
+                match self.pairing.send_bot_reply(device_id, id, message_id, &clean) {
+                    Ok(()) => ("delivered", None),
+                    Err(error) => ("failed", Some(error)),
+                }
+            }
+            "dori" => match self.inbound.send_to_dori(&clean) {
+                inbound::DoriRoute::Delivered => ("delivered", None),
+                inbound::DoriRoute::Queued => ("queued", None),
+                inbound::DoriRoute::Failed(error) => ("failed", Some(error)),
+            },
+            _ => ("delivered", None),
+        };
+        match self.inbound.mark_reply(id, &clean, action, final_status, error.as_deref()) {
+            Ok(item) => {
+                self.broadcast_inbound();
+                let snapshot = self.inbound.snapshot();
+                let ok = final_status != "failed";
+                json!({
+                    "type": "inbound_reply",
+                    "ok": ok,
+                    "error": error,
+                    "item": item,
+                    "inbound": snapshot["inbound"].clone(),
+                    "unread": snapshot["unread"].clone(),
+                })
+            }
+            Err(error) => json!({ "type": "inbound_reply", "ok": false, "error": error }),
+        }
+    }
+
+    fn default_project_root(&self) -> PathBuf {
+        self.projects
+            .iter()
+            .find(|project| project.id == self.default_project_id)
+            .or_else(|| self.projects.first())
+            .map(projects::Project::root_path)
+            .unwrap_or_else(|| self.project_root.clone())
+    }
+
+    fn project_root_for(&self, project_id: Option<&str>) -> Option<(PathBuf, String)> {
+        projects::project_for_thread(&self.projects, project_id)
+            .map(|project| (project.root_path(), project.title.clone()))
+    }
+
+    fn thread_workspace_root(&self, index: usize) -> PathBuf {
+        let thread = &self.threads[index];
+        if let Some(path) = thread.worktree_path.as_deref().filter(|path| !path.trim().is_empty()) {
+            return PathBuf::from(path);
+        }
+        self.project_root_for(thread.project_id.as_deref())
+            .map(|(root, _)| root)
+            .unwrap_or_else(|| self.default_project_root())
+    }
+
+    /// Resolves a request's explicit `cwd` only when it names a real registered project root,
+    /// a real thread worktree, or the default project root. This keeps every workspace RPC
+    /// contained to workspaces the host actually owns.
+    fn resolve_workspace_root(&self, cwd: Option<&str>) -> Result<PathBuf, String> {
+        let Some(raw) = cwd.map(str::trim).filter(|cwd| !cwd.is_empty()) else {
+            return Ok(self.default_project_root());
+        };
+        let candidate = std::fs::canonicalize(raw)
+            .map_err(|error| format!("The workspace folder cannot be resolved: {raw} ({error})"))?;
+        let mut allowed: Vec<PathBuf> = self
+            .projects
+            .iter()
+            .filter_map(|project| std::fs::canonicalize(&project.workspace_root).ok())
+            .collect();
+        for thread in &self.threads {
+            if let Some(path) = thread.worktree_path.as_deref()
+                && let Ok(resolved) = std::fs::canonicalize(path)
+            {
+                allowed.push(resolved);
+            }
+        }
+        if allowed.contains(&candidate) {
+            Ok(candidate)
+        } else {
+            Err("The requested folder is outside the host's registered projects and worktrees."
+                .into())
+        }
+    }
+
+    fn request_root(&self, request: &Value) -> Result<PathBuf, String> {
+        if let Some(thread_id) = request.get("threadId").and_then(Value::as_str)
+            && let Some(index) = self.thread_index(thread_id)
+        {
+            return Ok(self.thread_workspace_root(index));
+        }
+        self.resolve_workspace_root(request.get("cwd").and_then(Value::as_str))
+    }
+
+    fn load_threads(&mut self) {
+        let path = self.opts.state_dir.join("threads.json");
+        let Ok(bytes) = std::fs::read(&path) else { return };
+        match serde_json::from_slice::<Vec<Thread>>(&bytes) {
+            Ok(mut threads) => {
+                // A host that crashed mid-turn must not reopen with an eternal spinner.
+                for thread in &mut threads {
+                    thread.running = false;
+                    // Held queue entries are durable host state and can resume after a restart.
+                    // Live OmO follow-ups only existed in the old engine process and are dropped.
+                    thread.queued.retain(|entry| entry.held);
+                    if thread.omo_session_id.is_none() {
+                        thread.omo_session_id = Some(thread.id.clone());
+                    }
+                    if thread.project_id.is_none() {
+                        thread.project_id = Some(self.default_project_id.clone());
+                    }
+                }
+                self.next_thread_id = threads
+                    .iter()
+                    .filter_map(|t| t.id.strip_prefix("thr-").and_then(|n| n.parse::<u64>().ok()))
+                    .max()
+                    .unwrap_or(0)
+                    + 1;
+                self.threads = threads;
+            }
+            Err(error) => eprintln!("helmr-host: ignoring unreadable {}: {error}", path.display()),
+        }
+    }
+
+    fn settings_path(&self) -> PathBuf {
+        self.opts.state_dir.join("settings.json")
+    }
+
+    fn load_host_settings(&mut self) {
+        let loaded = std::fs::read(self.settings_path())
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<Value>(&bytes).ok());
+        let Some(value) = loaded else {
+            // Preserve the --permission-preset override used by earlier milestones when no
+            // host-backed settings file exists yet.
+            if let Some(preset) = self.opts.permission_preset.clone() {
+                self.host_runtime_mode = runtime_mode_for_preset(&preset).to_string();
+                self.host_permission_preset = Some(preset);
+            }
+            return;
+        };
+        if let Some(provider) =
+            value.get("provider").and_then(Value::as_str).filter(|v| !v.is_empty())
+        {
+            self.host_provider = provider.to_string();
+        }
+        if let Some(model) = value.get("model").and_then(Value::as_str).filter(|v| !v.is_empty()) {
+            self.host_model = model.to_string();
+        }
+        if let Some(mode) =
+            value.get("runtimeMode").and_then(Value::as_str).filter(|v| !v.is_empty())
+        {
+            self.host_runtime_mode = mode.to_string();
+        }
+        // The runtime mode is the source of truth; permissionPreset in the file is only a
+        // record. An explicit --permission-preset remains a process-level force override so the
+        // earlier milestone verification modes still work.
+        self.host_permission_preset = self.opts.permission_preset.clone();
+        if !value.get("runtimeMode").and_then(Value::as_str).is_some_and(|v| !v.is_empty()) {
+            if let Some(preset) = value.get("permissionPreset").and_then(Value::as_str) {
+                self.host_runtime_mode = runtime_mode_for_preset(preset).to_string();
+            }
+        }
+        if let Some(mode) = value.get("defaultThreadEnvMode").and_then(Value::as_str)
+            && matches!(mode, "local" | "worktree")
+        {
+            self.default_thread_env_mode = mode.to_string();
+        }
+    }
+
+    fn persist_host_settings(&self) {
+        let value = json!({
+            "provider": self.host_provider,
+            "model": self.host_model,
+            "runtimeMode": self.host_runtime_mode,
+            "permissionPreset": self.current_permission_preset(),
+            "defaultThreadEnvMode": self.default_thread_env_mode,
+        });
+        if let Err(error) = std::fs::create_dir_all(&self.opts.state_dir) {
+            eprintln!("helmr-host: cannot create state dir for settings: {error}");
+            return;
+        }
+        let path = self.settings_path();
+        match serde_json::to_vec_pretty(&value) {
+            Ok(bytes) => {
+                if let Err(error) = std::fs::write(&path, bytes) {
+                    eprintln!("helmr-host: cannot write {}: {error}", path.display());
+                }
+            }
+            Err(error) => eprintln!("helmr-host: cannot encode settings: {error}"),
+        }
+    }
+
+    fn current_permission_preset(&self) -> String {
+        self.opts
+            .permission_preset
+            .clone()
+            .or_else(|| self.host_permission_preset.clone())
+            .unwrap_or_else(|| preset_for_runtime_mode(&self.host_runtime_mode).to_string())
+    }
+
+    fn provider_catalog(&mut self) -> Value {
+        if self.provider_catalog.is_none() {
+            let value = match self.compute_provider_catalog() {
+                Ok(providers) => json!({ "providers": providers, "error": Value::Null }),
+                Err(error) => json!({ "providers": [], "error": error }),
+            };
+            self.provider_catalog = Some(value);
+        }
+        self.provider_catalog
+            .clone()
+            .unwrap_or_else(|| json!({ "providers": [], "error": "provider catalog unavailable" }))
+    }
+
+    fn catalog_response(&mut self) -> Value {
+        let catalog = self.provider_catalog();
+        json!({
+            "type": "provider_catalog",
+            "providers": catalog.get("providers").cloned().unwrap_or_else(|| json!([])),
+            "error": catalog.get("error").cloned().unwrap_or(Value::Null),
+            "defaultProvider": self.host_provider,
+            "defaultModel": self.host_model,
+            "runtimeMode": self.host_runtime_mode,
+            "permissionPreset": self.current_permission_preset(),
+            "provider": self.opts.provider,
+            "model": self.opts.model,
+        })
+    }
+
+    fn compute_provider_catalog(&mut self) -> Result<Vec<Value>, String> {
+        let dir = self.prepare_omo_agent_dir()?;
+        let auth_bytes = std::fs::read(dir.join("auth.json")).map_err(|_| {
+            "isolated OmO auth.json is missing; no authenticated providers".to_string()
+        })?;
+        let auth: Value = serde_json::from_slice(&auth_bytes)
+            .map_err(|_| "isolated OmO auth.json is not valid JSON".to_string())?;
+        let auth_providers: BTreeSet<String> = auth
+            .as_object()
+            .map(|map| {
+                map.iter()
+                    .filter(|(_, value)| !value.is_null())
+                    .map(|(key, _)| key.clone())
+                    .collect()
+            })
+            .unwrap_or_default();
+        if auth_providers.is_empty() {
+            return Err("isolated OmO auth.json has no authenticated providers".into());
+        }
+        let mut command = Command::new(&self.opts.omo_bin);
+        command
+            .args(["--list-models"])
+            .current_dir(&self.project_root)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for name in [
+            "PI_SESSION_ID",
+            "PI_SESSION_FILE",
+            "PI_SESSION_CWD",
+            "PI_GOAL_STORE_FILE",
+            "PI_PROVIDER",
+            "PI_MODEL",
+            "PI_REASONING_LEVEL",
+            "OMO_BROWSER_ENGINE",
+        ] {
+            command.env_remove(name);
+        }
+        command
+            .env("OMO_CODING_AGENT_DIR", &dir)
+            .env("SENPI_CODING_AGENT_DIR", &dir)
+            .env("PI_CODING_AGENT_DIR", &dir)
+            .env("PI_OFFLINE", "1")
+            .env("PI_TELEMETRY", "0");
+        let output = command.output().map_err(|error| {
+            format!("could not run '{} --list-models': {error}", self.opts.omo_bin)
+        })?;
+        if !output.status.success() {
+            return Err(format!(
+                "'{} --list-models' failed with exit {:?}",
+                self.opts.omo_bin,
+                output.status.code()
+            ));
+        }
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let mut models: BTreeMap<String, BTreeSet<String>> = BTreeMap::new();
+        for line in stdout.lines() {
+            let mut parts = line.split_whitespace();
+            let (Some(provider), Some(model)) = (parts.next(), parts.next()) else { continue };
+            if provider == "provider" && model == "model" {
+                continue;
+            }
+            if !auth_providers.contains(provider) || provider == "opencode-go-alt" {
+                continue;
+            }
+            models.entry(provider.to_string()).or_default().insert(model.to_string());
+        }
+        let mut ids: Vec<String> = models.keys().cloned().collect();
+        ids.sort_by(|a, b| (a != &self.host_provider, a).cmp(&(b != &self.host_provider, b)));
+        let providers: Vec<Value> = ids
+            .into_iter()
+            .map(|id| {
+                let names: Vec<Value> = models[&id]
+                    .iter()
+                    .map(|model| {
+                        json!({
+                            "id": model,
+                            "name": model,
+                            "isDefault": id == self.host_provider && model == &self.host_model,
+                        })
+                    })
+                    .collect();
+                json!({
+                    "id": id,
+                    "name": provider_display_name(&id),
+                    "models": names,
+                })
+            })
+            .collect();
+        if providers.is_empty() {
+            return Err("OmO listed no models for the authenticated providers".into());
+        }
+        Ok(providers)
+    }
+
+    fn seed_thread(&mut self) {
+        let id = format!("thr-{}", self.next_thread_id);
+        self.next_thread_id += 1;
+        let omo_session_id = Some(id.clone());
+        self.threads.push(Thread {
+            id,
+            title: "New thread".into(),
+            updated_at: now_ms(),
+            messages: Vec::new(),
+            running: false,
+            archived_at: None,
+            forked_from_thread_id: None,
+            forked_from_run_id: None,
+            provider: None,
+            model: None,
+            runtime_mode: None,
+            omo_session_id,
+            project_id: Some(self.default_project_id.clone()),
+            branch: None,
+            worktree_path: None,
+            base_ref: None,
+            queued: Vec::new(),
+        });
+        self.persist();
+    }
+
+    fn persist(&self) {
+        if let Err(error) = std::fs::create_dir_all(&self.opts.state_dir) {
+            eprintln!("helmr-host: cannot create state dir: {error}");
+            return;
+        }
+        let path = self.opts.state_dir.join("threads.json");
+        let tmp = self.opts.state_dir.join(format!("threads.json.tmp-{}", std::process::id()));
+        let bytes = match serde_json::to_vec_pretty(&self.threads) {
+            Ok(bytes) => bytes,
+            Err(error) => {
+                eprintln!("helmr-host: cannot encode threads: {error}");
+                return;
+            }
+        };
+        if let Err(error) = std::fs::write(&tmp, bytes) {
+            eprintln!("helmr-host: cannot write {}: {error}", tmp.display());
+            return;
+        }
+        if std::fs::rename(&tmp, &path).is_err() {
+            let _ = std::fs::remove_file(&path);
+            if let Err(error) = std::fs::rename(&tmp, &path) {
+                eprintln!("helmr-host: cannot replace {}: {error}", path.display());
+            }
+        }
+    }
+
+    fn thread_summaries(&self) -> Vec<Value> {
+        self.threads.iter().map(Thread::summary).collect()
+    }
+
+    fn project_settings_overrides(&self) -> Value {
+        let mut map = serde_json::Map::new();
+        for project in &self.projects {
+            let mut entry = serde_json::Map::new();
+            if let Some(mode) = &project.default_thread_env_mode {
+                entry.insert("defaultThreadEnvMode".into(), json!(mode));
+            }
+            if let (Some(provider), Some(model)) =
+                (&project.default_provider, &project.default_model)
+            {
+                entry.insert(
+                    "defaultModelSelection".into(),
+                    json!({ "instanceId": provider, "model": model }),
+                );
+            }
+            if let Some(mode) = &project.default_runtime_mode {
+                entry.insert("defaultRuntimeMode".into(), json!(mode));
+            }
+            if !entry.is_empty() {
+                map.insert(project.id.clone(), Value::Object(entry));
+            }
+        }
+        Value::Object(map)
+    }
+
+    fn hello_message(&self) -> Value {
+        json!({
+            "type": "hello",
+            "host": "helmr-host",
+            "engine": self.engine,
+            "engineLabel": if self.engine == "omo" { "OmO (real engine)" } else { "OmO fixture (deterministic)" },
+            "project": { "id": self.default_project_id, "name": self.project_name, "root": self.project_root.display().to_string() },
+            "projects": self.projects.iter().map(project_summary).collect::<Vec<_>>(),
+            "provider": self.host_provider,
+            "model": self.host_model,
+            "runtimeMode": self.host_runtime_mode,
+            "defaultThreadEnvMode": self.default_thread_env_mode,
+            "projectSettingsOverrides": self.project_settings_overrides(),
+            "threads": self.thread_summaries(),
+        })
+    }
+
+    fn broadcast(&mut self, value: &Value) {
+        let line = match serde_json::to_string(value) {
+            Ok(line) => line,
+            Err(_) => return,
+        };
+        eprintln!("helmr-host: event {line}");
+        self.clients.retain(|client| client.tx.send(line.clone()).is_ok());
+    }
+
+    fn broadcast_event(&mut self, thread_id: &str, event: Value) {
+        self.broadcast(&json!({ "type": "event", "threadId": thread_id, "event": event }));
+    }
+
+    fn broadcast_threads(&mut self) {
+        let threads = self.thread_summaries();
+        self.broadcast(&json!({ "type": "threads_changed", "threads": threads }));
+    }
+
+    fn thread_index(&self, thread_id: &str) -> Option<usize> {
+        self.threads.iter().position(|thread| thread.id == thread_id)
+    }
+
+    fn apply_user_message(&mut self, index: usize, text: &str) {
+        let thread = &mut self.threads[index];
+        thread.messages.push(Message {
+            role: "user".into(),
+            text: text.to_string(),
+            input_intent: Some("turn_start".into()),
+        });
+        if thread.title == "New thread" || thread.title.trim().is_empty() {
+            let words = collapse_ws(text);
+            thread.title =
+                if words.is_empty() { "New thread".into() } else { truncate_chars(&words, 44) };
+        }
+        thread.updated_at = now_ms();
+        thread.running = true;
+    }
+
+    fn append_assistant_delta(&mut self, delta: &str) {
+        let Some(thread_id) = self.active_thread.clone() else { return };
+        let Some(index) = self.thread_index(&thread_id) else { return };
+        let thread = &mut self.threads[index];
+        let last_is_assistant = thread.messages.last().is_some_and(|m| m.role == "assistant");
+        if !self.current_assistant || !last_is_assistant {
+            thread.messages.push(Message {
+                role: "assistant".into(),
+                text: String::new(),
+                input_intent: None,
+            });
+            self.current_assistant = true;
+        }
+        if let Some(last) = thread.messages.last_mut() {
+            last.text.push_str(delta);
+        }
+        thread.updated_at = now_ms();
+        self.broadcast_event(&thread_id, json!({ "type": "text_delta", "delta": delta }));
+    }
+
+    fn finalize_assistant(&mut self, text: &str) {
+        let Some(thread_id) = self.active_thread.clone() else { return };
+        let current = self.current_assistant;
+        if let Some(index) = self.thread_index(&thread_id) {
+            let thread = &mut self.threads[index];
+            let last_is_assistant = thread.messages.last().is_some_and(|m| m.role == "assistant");
+            if current && last_is_assistant {
+                if let Some(last) = thread.messages.last_mut() {
+                    last.text = text.to_string();
+                }
+            } else {
+                thread.messages.push(Message {
+                    role: "assistant".into(),
+                    text: text.to_string(),
+                    input_intent: None,
+                });
+            }
+            thread.updated_at = now_ms();
+        }
+        self.current_assistant = false;
+        self.broadcast_event(&thread_id, json!({ "type": "assistant_final", "text": text }));
+    }
+
+    fn finish_run(&mut self, reason: &str) {
+        if !self.active_run {
+            return;
+        }
+        let thread_id = self.active_thread.take();
+        let mut autostart = false;
+        if let Some(id) = &thread_id {
+            if let Some(index) = self.thread_index(id) {
+                let thread = &mut self.threads[index];
+                thread.running = false;
+                thread.updated_at = now_ms();
+                if thread
+                    .messages
+                    .last()
+                    .is_some_and(|m| m.role == "assistant" && m.text.trim().is_empty())
+                {
+                    thread.messages.pop();
+                }
+                match reason {
+                    "completed" => {
+                        autostart = !thread.queued.is_empty()
+                            && thread.queued.iter().all(|entry| !entry.held);
+                    }
+                    "error" => {
+                        for entry in &mut thread.queued {
+                            entry.held = true;
+                        }
+                    }
+                    "stopped" => {
+                        thread.queued.retain(|entry| entry.held);
+                    }
+                    _ => thread.queued.clear(),
+                }
+            }
+        }
+        self.active_run = false;
+        self.engine_started = false;
+        self.stopping_run_seq = None;
+        self.current_assistant = false;
+        self.fixture = None;
+        self.dialogs.clear();
+        self.pending_feedback = None;
+        self.pending_inputs.clear();
+        self.pending_prompt = None;
+        self.autostart_thread = if autostart { thread_id.clone() } else { None };
+        self.persist();
+        if let Some(id) = thread_id {
+            self.broadcast_event(&id, json!({ "type": "run_finished", "reason": reason }));
+            self.broadcast_queue_changed(&id);
+        }
+        self.broadcast_threads();
+    }
+
+    fn take_autostart(&mut self) -> Option<(String, QueuedTurn)> {
+        let thread_id = self.autostart_thread.take()?;
+        if self.active_run {
+            self.autostart_thread = Some(thread_id);
+            return None;
+        }
+        let index = self.thread_index(&thread_id)?;
+        if self.threads[index].queued.is_empty()
+            || self.threads[index].queued.iter().any(|entry| entry.held)
+        {
+            return None;
+        }
+        let item = self.threads[index].queued.remove(0);
+        self.threads[index].updated_at = now_ms();
+        self.persist();
+        self.broadcast_queue_changed(&thread_id);
+        Some((thread_id, item))
+    }
+
+    fn restore_autostart(&mut self, thread_id: &str, item: QueuedTurn, error: &str) {
+        if let Some(index) = self.thread_index(thread_id) {
+            let mut item = item;
+            item.held = true;
+            self.threads[index].queued.insert(0, item);
+            self.threads[index].updated_at = now_ms();
+            self.persist();
+            self.broadcast_queue_changed(thread_id);
+        }
+        self.broadcast_event(
+            thread_id,
+            json!({
+                "type": "notice",
+                "text": format!("Could not start the next queued message: {error}"),
+                "level": "error",
+            }),
+        );
+    }
+
+    fn fail_run(&mut self, message: &str) {
+        let thread_id = self.active_thread.clone();
+        if let Some(id) = &thread_id {
+            self.broadcast_event(id, json!({ "type": "run_error", "message": message }));
+        }
+        self.finish_run("error");
+    }
+
+    fn stop_run(&mut self, thread_id: &str, hold_queue: bool) -> Result<(), String> {
+        if self.thread_index(thread_id).is_none() {
+            return Err(format!("unknown thread: {thread_id}"));
+        }
+        if hold_queue
+            && let Some(index) = self.thread_index(thread_id)
+            && !self.threads[index].queued.is_empty()
+        {
+            for entry in &mut self.threads[index].queued {
+                entry.held = true;
+            }
+            self.threads[index].updated_at = now_ms();
+            self.persist();
+            self.broadcast_queue_changed(thread_id);
+        }
+        if !self.active_run || self.active_thread.as_deref() != Some(thread_id) {
+            return Ok(());
+        }
+        if let Some(fixture) = &self.fixture {
+            fixture.stop.store(true, Ordering::Relaxed);
+            return Ok(());
+        }
+        let abort =
+            json!({ "type": "abort", "awaitIdle": true, "clearQueue": true, "graceMs": 5000 });
+        match self.omo.as_mut() {
+            Some(proc) => {
+                if let Err(error) = write_json_line(&mut proc.stdin, &abort) {
+                    let message = format!("could not send stop to OmO: {error}");
+                    self.fail_run(&message);
+                    return Err(message);
+                }
+                self.stopping_run_seq = Some(self.active_run_seq);
+                Ok(())
+            }
+            None => {
+                self.finish_run("stopped");
+                Ok(())
+            }
+        }
+    }
+
+    fn decide(&mut self, request: &Value) -> Result<(), String> {
+        let dialog_id = request.get("dialogId").and_then(Value::as_str).unwrap_or("");
+        let Some(index) = self.dialogs.iter().position(|dialog| dialog.id == dialog_id) else {
+            return Err("no pending dialog with that id".into());
+        };
+        let dialog = self.dialogs.remove(index);
+        let cancelled = request.get("cancelled").and_then(Value::as_bool).unwrap_or(false);
+        let feedback = request
+            .get("feedback")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|text| !text.is_empty())
+            .map(str::to_string);
+        let mut response = json!({ "type": "extension_ui_response", "id": dialog.id });
+        if cancelled {
+            response["cancelled"] = json!(true);
+        } else {
+            match dialog.method.as_str() {
+                "confirm" => {
+                    let confirmed = request
+                        .get("confirmed")
+                        .and_then(Value::as_bool)
+                        .ok_or("missing `confirmed` for a confirm dialog")?;
+                    response["confirmed"] = json!(confirmed);
+                }
+                "question" => {
+                    if let Some(answers) = request.get("answers") {
+                        response["answers"] = answers.clone();
+                    } else {
+                        let value = request.get("value").cloned().unwrap_or(Value::Null);
+                        if value.is_null() {
+                            return Err("missing `answers` for the question dialog".into());
+                        }
+                        response["answers"] = value;
+                    }
+                    if let Some(comment) = request
+                        .get("comment")
+                        .and_then(Value::as_str)
+                        .filter(|text| !text.is_empty())
+                    {
+                        response["comment"] = json!(comment);
+                    }
+                }
+                "select" | "input" | "editor" => {
+                    let value = request.get("value").cloned().unwrap_or(Value::Null);
+                    if value.is_null() {
+                        return Err("missing `value` for the dialog answer".into());
+                    }
+                    response["value"] = value;
+                }
+                other => return Err(format!("unsupported dialog method: {other}")),
+            }
+        }
+        let wants_feedback = dialog.method == "select"
+            && response.get("value").and_then(Value::as_str) == Some("Deny with feedback");
+        if wants_feedback {
+            if let Some(feedback) = feedback {
+                self.pending_feedback = Some(feedback);
+            }
+        }
+        if let Some(proc) = self.omo.as_mut() {
+            write_json_line(&mut proc.stdin, &response)
+                .map_err(|error| format!("could not answer OmO: {error}"))?;
+        }
+        if let Some(thread_id) = self.active_thread.clone() {
+            self.broadcast_event(
+                &thread_id,
+                json!({ "type": "dialog_closed", "dialogId": dialog.id }),
+            );
+        }
+        Ok(())
+    }
+
+    fn omo_agent_dir(&self) -> PathBuf {
+        self.opts.omo_agent_dir.clone().unwrap_or_else(|| self.opts.state_dir.join("omo-agent"))
+    }
+
+    fn prepare_omo_agent_dir(&mut self) -> Result<PathBuf, String> {
+        let dir = self.omo_agent_dir();
+        std::fs::create_dir_all(&dir).map_err(|error| {
+            format!("cannot create isolated OmO agent dir {}: {error}", dir.display())
+        })?;
+        if self.omo_agent_prepared {
+            return Ok(dir);
+        }
+        let source = std::env::var_os("HELMR_OMO_SOURCE_AGENT_DIR")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("OMO_CODING_AGENT_DIR").map(PathBuf::from))
+            .or_else(|| std::env::var_os("SENPI_CODING_AGENT_DIR").map(PathBuf::from))
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .map(|home| PathBuf::from(home).join(".omo").join("agent"))
+            });
+        if let Some(source) = source.filter(|source| source.is_dir()) {
+            // Only credentials and model catalogs are copied; sessions, projects, logs and state
+            // never leave the user's OmO directory.
+            for name in ["auth.json", "models.json", "models-store.json"] {
+                let dst = dir.join(name);
+                let src = source.join(name);
+                if !dst.exists() && src.is_file() {
+                    std::fs::copy(&src, &dst).map_err(|error| {
+                        format!("cannot copy {} into isolated dir: {error}", src.display())
+                    })?;
+                }
+            }
+        }
+        let settings = dir.join("settings.json");
+        if !settings.exists() {
+            let provider = self.host_provider.clone();
+            let model = self.host_model.clone();
+            let json = json!({
+                "theme": "dark",
+                "defaultProvider": provider,
+                "defaultModel": model,
+                "contextFiles": { "agentDirOnly": true },
+            });
+            std::fs::write(&settings, serde_json::to_vec_pretty(&json).unwrap_or_default())
+                .map_err(|error| format!("cannot write isolated settings.json: {error}"))?;
+        }
+        self.omo_agent_prepared = true;
+        Ok(dir)
+    }
+
+    fn omo_session_dir(&self, thread_id: &str) -> PathBuf {
+        self.opts.state_dir.join("sessions").join(session_storage_key(thread_id))
+    }
+
+    fn stop_omo_process(&mut self) {
+        if let Some(mut proc) = self.omo.take() {
+            let _ = proc.child.kill();
+            let _ = proc.child.wait();
+        }
+        self.omo_thread_id = None;
+        self.omo_session_id.clear();
+        self.omo_provider.clear();
+        self.omo_model.clear();
+        self.omo_permission_preset.clear();
+        self.pending_prompt = None;
+    }
+
+    fn ensure_omo(
+        &mut self,
+        mut feed: EngineFeed,
+        provider: &str,
+        model: &str,
+        permission_preset: &str,
+        thread_id: &str,
+        session_id: &str,
+        workspace_root: &std::path::Path,
+    ) -> Result<(), String> {
+        if self.omo.is_some() {
+            return Ok(());
+        }
+        let agent_dir = self.prepare_omo_agent_dir()?;
+        let session_dir = self.omo_session_dir(thread_id);
+        std::fs::create_dir_all(&session_dir).map_err(|error| {
+            format!("cannot create OmO session dir {}: {error}", session_dir.display())
+        })?;
+        self.next_omo_generation += 1;
+        let generation = self.next_omo_generation;
+        feed.generation = generation;
+        let mut command = Command::new(&self.opts.omo_bin);
+        let test_extension = std::env::var_os("HELMR_OMO_TEST_EXTENSION")
+            .map(PathBuf::from)
+            .filter(|path| path.is_file());
+        command.args(["--mode", "rpc", "--session-dir"]).arg(&session_dir).args([
+            "--session-id",
+            session_id,
+            // Isolated engine profile: no user extensions, skills or prompt templates are
+            // discovered, so nothing outside the temp agent dir is read or written.
+            "--no-extensions",
+            "--no-skills",
+            "--no-prompt-templates",
+            "--provider",
+            provider,
+            "--model",
+            model,
+            "--permission-preset",
+            permission_preset,
+        ]);
+        if let Some(extension) = &test_extension {
+            // Explicit, isolated verification extension for real OmO dialog triggers. It is
+            // never discovered from the user profile and only loads when the test env names it.
+            command.arg("--extension").arg(extension);
+        }
+        command
+            .current_dir(workspace_root)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for name in [
+            "PI_SESSION_ID",
+            "PI_SESSION_FILE",
+            "PI_SESSION_CWD",
+            "PI_GOAL_STORE_FILE",
+            "PI_PROVIDER",
+            "PI_MODEL",
+            "PI_REASONING_LEVEL",
+            "OMO_BROWSER_ENGINE",
+        ] {
+            command.env_remove(name);
+        }
+        command
+            .env("OMO_CODING_AGENT_DIR", &agent_dir)
+            .env("SENPI_CODING_AGENT_DIR", &agent_dir)
+            .env("PI_CODING_AGENT_DIR", &agent_dir)
+            .env("PI_OFFLINE", "1")
+            .env("PI_TELEMETRY", "0");
+        let mut child = command.spawn().map_err(|error| {
+            format!("could not start `{}` (is OmO on PATH?): {error}", self.opts.omo_bin)
+        })?;
+        let stdin = child.stdin.take().ok_or("OmO stdin was not piped")?;
+        let stdout = child.stdout.take().ok_or("OmO stdout was not piped")?;
+        let stderr = child.stderr.take().ok_or("OmO stderr was not piped")?;
+        std::thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                eprintln!("[omo] {line}");
+            }
+        });
+        let auto_shared = feed.shared.clone();
+        std::thread::spawn(move || {
+            let reader = BufReader::new(stdout);
+            let start_next = |shared: &Option<Arc<Shared>>| {
+                if let Some(shared) = shared {
+                    let Some((thread_id, item)) = ({
+                        let mut core =
+                            feed.core.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        core.take_autostart()
+                    }) else {
+                        return;
+                    };
+                    let result = shared.send(
+                        &thread_id,
+                        &item.text,
+                        "prompt",
+                        Some(item.message_id.clone()),
+                        item.provider.clone(),
+                        item.model.clone(),
+                        item.runtime_mode.clone(),
+                        &item.attachments,
+                    );
+                    if let Err(error) = result {
+                        let mut core =
+                            feed.core.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                        core.restore_autostart(&thread_id, item, &error);
+                    }
+                }
+            };
+            for line in reader.lines().map_while(Result::ok) {
+                let trimmed = line.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                match serde_json::from_str::<Value>(trimmed) {
+                    Ok(value) => {
+                        {
+                            let mut core =
+                                feed.core.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+                            core.on_omo_value(&value);
+                        }
+                        start_next(&auto_shared);
+                    }
+                    Err(error) => eprintln!(
+                        "[omo] non-json stdout ({error}): {}",
+                        truncate_chars(trimmed, 200)
+                    ),
+                }
+            }
+            let mut core = feed.core.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            core.on_omo_exit(feed.generation);
+        });
+        self.omo = Some(OmoProc { stdin, child, generation });
+        self.omo_provider = provider.to_string();
+        self.omo_model = model.to_string();
+        self.omo_permission_preset = permission_preset.to_string();
+        self.omo_thread_id = Some(thread_id.to_string());
+        self.omo_session_id = session_id.to_string();
+        eprintln!(
+            "helmr-host: started OmO ({}) provider={provider} model={model} preset={permission_preset} session={session_id} dir={} cwd={} with isolated agent dir {}",
+            self.opts.omo_bin,
+            session_dir.display(),
+            workspace_root.display(),
+            agent_dir.display()
+        );
+        Ok(())
+    }
+
+    fn on_omo_exit(&mut self, generation: u64) {
+        if self.omo.as_ref().map(|proc| proc.generation) != Some(generation) {
+            return;
+        }
+        self.omo = None;
+        self.omo_thread_id = None;
+        self.omo_agent_prepared = false;
+        if self.active_run && self.engine == "omo" {
+            let message = "the OmO engine process exited before the turn finished";
+            self.fail_run(message);
+        }
+    }
+
+    fn attachment_key(id: &str) -> Result<String, String> {
+        if id.is_empty()
+            || id.len() > 128
+            || !id.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+        {
+            return Err("invalid attachment id".into());
+        }
+        Ok(id.to_string())
+    }
+
+    fn attachment_dir(&self) -> PathBuf {
+        self.opts.state_dir.join("attachments")
+    }
+
+    fn attachment_put(&self, payload: &Value) -> Result<Value, String> {
+        let id = payload
+            .get("attachmentId")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing attachmentId".to_string())?;
+        let key = Self::attachment_key(id)?;
+        let mime = payload.get("mimeType").and_then(Value::as_str).unwrap_or("").to_string();
+        if !mime.starts_with("image/") {
+            return Err(
+                "HelmR passes only image attachments to OmO; the OmO RPC prompt schema has no generic file attachment field."
+                    .into(),
+            );
+        }
+        let data = payload
+            .get("dataBase64")
+            .and_then(Value::as_str)
+            .ok_or_else(|| "missing attachment bytes".to_string())?;
+        let bytes = workspace::base64_decode(data)?;
+        if bytes.len() > 10 * 1024 * 1024 {
+            return Err("image attachment exceeds the 10 MiB limit".into());
+        }
+        let name = payload
+            .get("name")
+            .and_then(Value::as_str)
+            .unwrap_or("image")
+            .chars()
+            .filter(|ch| !ch.is_control())
+            .collect::<String>();
+        let dir = self.attachment_dir();
+        std::fs::create_dir_all(&dir)
+            .map_err(|error| format!("could not create attachment storage: {error}"))?;
+        std::fs::write(dir.join(format!("{key}.bin")), &bytes)
+            .map_err(|error| format!("could not store image attachment: {error}"))?;
+        let meta = json!({
+            "attachmentId": key,
+            "name": name,
+            "mimeType": mime,
+            "sizeBytes": bytes.len(),
+        });
+        std::fs::write(dir.join(format!("{key}.json")), meta.to_string())
+            .map_err(|error| format!("could not store attachment metadata: {error}"))?;
+        Ok(json!({
+            "ok": true,
+            "attachmentId": key,
+            "sizeBytes": bytes.len(),
+        }))
+    }
+
+    fn attachment_load(&self, id: &str) -> Result<(Value, Vec<u8>), String> {
+        let key = Self::attachment_key(id)?;
+        let dir = self.attachment_dir();
+        let meta = std::fs::read_to_string(dir.join(format!("{key}.json")))
+            .ok()
+            .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+            .ok_or_else(|| "image attachment was not found on this host".to_string())?;
+        let bytes = std::fs::read(dir.join(format!("{key}.bin")))
+            .map_err(|_| "image attachment bytes were not found on this host".to_string())?;
+        Ok((meta, bytes))
+    }
+
+    fn attachment_get(&self, id: &str) -> Result<Value, String> {
+        let (meta, bytes) = self.attachment_load(id)?;
+        Ok(json!({
+            "ok": true,
+            "attachmentId": id,
+            "name": meta.get("name").cloned().unwrap_or(json!("image")),
+            "mimeType": meta.get("mimeType").cloned().unwrap_or(json!("image/png")),
+            "sizeBytes": bytes.len(),
+            "dataBase64": workspace::base64_encode(&bytes),
+        }))
+    }
+
+    fn attachment_delete(&self, id: &str) -> Result<(), String> {
+        let key = Self::attachment_key(id)?;
+        let dir = self.attachment_dir();
+        let _ = std::fs::remove_file(dir.join(format!("{key}.bin")));
+        let _ = std::fs::remove_file(dir.join(format!("{key}.json")));
+        Ok(())
+    }
+
+    fn attachment_images(&self, attachments: &[Value]) -> Result<Vec<Value>, String> {
+        if attachments.is_empty() {
+            return Ok(Vec::new());
+        }
+        if attachments.len() > 10 {
+            return Err("too many image attachments for one message".into());
+        }
+        let mut images = Vec::new();
+        let mut total = 0usize;
+        for item in attachments {
+            let kind =
+                item.get("type").or_else(|| item.get("kind")).and_then(Value::as_str).unwrap_or("");
+            if kind != "image" {
+                return Err(
+                    "Only image attachments are supported by the OmO RPC protocol; file attachments are disabled in HelmR."
+                        .into(),
+                );
+            }
+            let Some(id) =
+                item.get("id").or_else(|| item.get("attachmentId")).and_then(Value::as_str)
+            else {
+                return Err("an image attachment is missing its id".into());
+            };
+            let (meta, bytes) = self.attachment_load(id)?;
+            let mime =
+                meta.get("mimeType").and_then(Value::as_str).unwrap_or("image/png").to_string();
+            if !mime.starts_with("image/") {
+                return Err("only image attachments are supported by OmO".into());
+            }
+            total += bytes.len();
+            if total > 20 * 1024 * 1024 {
+                return Err("image attachments exceed the 20 MiB message limit".into());
+            }
+            images.push(json!({
+                "type": "image",
+                "data": workspace::base64_encode(&bytes),
+                "mimeType": mime,
+            }));
+        }
+        Ok(images)
+    }
+
+    fn queued_public(&self, thread_id: &str) -> Vec<Value> {
+        self.thread_index(thread_id)
+            .map(|index| {
+                self.threads[index].queued.iter().map(QueuedTurn::public_json).collect::<Vec<_>>()
+            })
+            .unwrap_or_default()
+    }
+
+    fn broadcast_queue_changed(&mut self, thread_id: &str) {
+        let queued = self.queued_public(thread_id);
+        self.broadcast_event(thread_id, json!({ "type": "queue_changed", "queued": queued }));
+    }
+
+    fn on_omo_value(&mut self, value: &Value) {
+        let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+        if kind == "response" {
+            let command_id = value.get("id").and_then(Value::as_str).unwrap_or("");
+            if let Some(tx) = self.pending_queue_ops.remove(command_id) {
+                let _ = tx.send(value.clone());
+                return;
+            }
+        }
+        match kind {
+            "message_update" => {
+                if !self.active_run {
+                    return;
+                }
+                let Some(assistant) = value.get("assistantMessageEvent") else { return };
+                if assistant.get("type").and_then(Value::as_str) == Some("text_delta") {
+                    if let Some(delta) = assistant.get("delta").and_then(Value::as_str) {
+                        if !delta.is_empty() {
+                            self.append_assistant_delta(delta);
+                        }
+                    }
+                }
+            }
+            "tool_execution_start" => {
+                if let Some(thread_id) = self.active_thread.clone() {
+                    self.current_assistant = false;
+                    let name = value.get("toolName").and_then(Value::as_str).unwrap_or("tool");
+                    let call = value.get("toolCallId").and_then(Value::as_str).unwrap_or("");
+                    self.broadcast_event(
+                        &thread_id,
+                        json!({ "type": "tool_start", "name": name, "toolCallId": call }),
+                    );
+                }
+            }
+            "tool_execution_end" => {
+                if let Some(thread_id) = self.active_thread.clone() {
+                    let name = value.get("toolName").and_then(Value::as_str).unwrap_or("tool");
+                    let failed = value.get("isError").and_then(Value::as_bool).unwrap_or(false);
+                    self.broadcast_event(
+                        &thread_id,
+                        json!({ "type": "tool_end", "name": name, "isError": failed }),
+                    );
+                }
+            }
+            "message_start" => {
+                let Some(message) = value.get("message") else { return };
+                if message.get("role").and_then(Value::as_str) == Some("user") {
+                    let text = assistant_text(message);
+                    if !text.is_empty() {
+                        self.on_omo_user_message(&text);
+                    }
+                }
+            }
+            "message_end" => {
+                let Some(message) = value.get("message") else { return };
+                if message.get("role").and_then(Value::as_str) != Some("assistant") {
+                    return;
+                }
+                let provider_error = message
+                    .get("errorMessage")
+                    .or_else(|| value.get("errorMessage"))
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| {
+                        (message.get("stopReason").and_then(Value::as_str) == Some("error"))
+                            .then(|| "provider returned an error".to_string())
+                    });
+                if let Some(error) = provider_error {
+                    if self.active_run {
+                        self.fail_run(&format!("OmO provider error: {error}"));
+                    }
+                    return;
+                }
+                let text = assistant_text(message);
+                if self.active_run && !text.is_empty() {
+                    self.finalize_assistant(&text);
+                } else {
+                    self.current_assistant = false;
+                }
+            }
+            "agent_start" | "turn_start" => {
+                if self.active_run {
+                    self.engine_started = true;
+                }
+            }
+            "agent_end" => {
+                if value.get("aborted").and_then(Value::as_bool) == Some(true) && self.active_run {
+                    self.finish_run("stopped");
+                }
+            }
+            "agent_settled" | "agent_idle" => {
+                if self.active_run && self.engine_started && self.engine == "omo" {
+                    self.finish_run("completed");
+                }
+            }
+            "response" => {
+                let command = value.get("command").and_then(Value::as_str).unwrap_or("");
+                let success = value.get("success").and_then(Value::as_bool).unwrap_or(false);
+                if matches!(command, "set_model" | "set_permission_preset") {
+                    if let Some(mut pending) = self.pending_prompt.take() {
+                        if !success {
+                            let message = response_error(value);
+                            self.fail_run(&format!(
+                                "OmO could not apply model or permissions: {message}"
+                            ));
+                            return;
+                        }
+                        if command == "set_model" {
+                            pending.need_model = false;
+                            self.omo_provider = pending.target_provider.clone();
+                            self.omo_model = pending.target_model.clone();
+                            eprintln!(
+                                "helmr-host: applied OmO model switch provider={} model={}",
+                                self.omo_provider, self.omo_model
+                            );
+                        } else {
+                            pending.need_preset = false;
+                            self.omo_permission_preset = pending.target_preset.clone();
+                            eprintln!(
+                                "helmr-host: applied OmO permission preset={}",
+                                self.omo_permission_preset
+                            );
+                        }
+                        if pending.need_model || pending.need_preset {
+                            self.pending_prompt = Some(pending);
+                        } else {
+                            let mut prompt = json!({
+                                "id": pending.command_id,
+                                "type": "prompt",
+                                "message": pending.text,
+                            });
+                            if !pending.images.is_empty() {
+                                prompt["images"] = json!(pending.images);
+                            }
+                            let write = match self.omo.as_mut() {
+                                Some(proc) => write_json_line(&mut proc.stdin, &prompt),
+                                None => Err(std::io::Error::other("OmO process is not running")),
+                            };
+                            if let Err(error) = write {
+                                self.fail_run(&format!("could not write to OmO: {error}"));
+                            }
+                        }
+                    }
+                    return;
+                }
+                match command {
+                    "prompt" if !success => {
+                        let message = response_error(value);
+                        if self.active_run {
+                            self.fail_run(&message);
+                        }
+                    }
+                    "abort" if success && self.active_run => {
+                        // `awaitIdle` answers after the turn is idle (or the grace window passed).
+                        // Only let it finish the run it was requested for; a late answer must not
+                        // end a newer turn started in the meantime.
+                        if self.stopping_run_seq == Some(self.active_run_seq) {
+                            self.finish_run("stopped");
+                        }
+                    }
+                    "steer" | "follow_up" if !success => {
+                        let command_id = value.get("id").and_then(Value::as_str).unwrap_or("");
+                        let refused = self
+                            .pending_inputs
+                            .iter()
+                            .position(|input| input.id == command_id)
+                            .and_then(|index| self.pending_inputs.remove(index));
+                        if let Some(input) = refused {
+                            let message = response_error(value);
+                            if input.mode == "follow_up" {
+                                if let Some(thread_id) = self.active_thread.clone() {
+                                    self.broadcast_event(
+                                        &thread_id,
+                                        json!({
+                                            "type": "queued_message_failed",
+                                            "messageId": input.message_id,
+                                            "error": message,
+                                        }),
+                                    );
+                                }
+                            } else if let Some(thread_id) = self.active_thread.clone() {
+                                self.broadcast_event(
+                                    &thread_id,
+                                    json!({
+                                        "type": "notice",
+                                        "text": format!("OmO refused steer: {message}"),
+                                        "level": "error",
+                                    }),
+                                );
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "queue_update" => {
+                // HelmR owns queued follow-ups locally, so OmO's queue is not the source of
+                // truth any more. Keep logging provider updates without overwriting our queue.
+                let ordered =
+                    value.get("ordered").and_then(Value::as_array).map(Vec::len).unwrap_or(0);
+                eprintln!("helmr-host: ignored OmO queue_update entries={ordered}");
+            }
+            "pending_input_update" => {}
+            "extension_ui_request" => self.on_extension_ui(value),
+            "auto_retry_start" => {
+                if let Some(thread_id) = self.active_thread.clone() {
+                    let attempt = value.get("attempt").and_then(Value::as_u64).unwrap_or(0);
+                    self.broadcast_event(
+                        &thread_id,
+                        json!({ "type": "notice", "text": format!("Retrying OmO request (attempt {attempt})…") }),
+                    );
+                }
+            }
+            "extension_error" => {
+                if let Some(thread_id) = self.active_thread.clone() {
+                    let text =
+                        value.get("error").or_else(|| value.get("message")).and_then(Value::as_str);
+                    if let Some(text) = text {
+                        self.broadcast_event(
+                            &thread_id,
+                            json!({ "type": "notice", "text": format!("OmO extension: {}", truncate_chars(text, 180)) }),
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn on_omo_user_message(&mut self, text: &str) {
+        let Some(index) =
+            self.pending_inputs.iter().position(|input| input.text.trim() == text.trim())
+        else {
+            return;
+        };
+        let Some(input) = self.pending_inputs.remove(index) else { return };
+        let Some(thread_id) = self.active_thread.clone() else { return };
+        let intent = if input.mode == "steer" { "steer" } else { "queued_turn" };
+        if let Some(thread) = self.threads.iter_mut().find(|thread| thread.id == thread_id) {
+            if input.mode == "follow_up" {
+                thread
+                    .queued
+                    .retain(|entry| Some(entry.message_id.as_str()) != input.message_id.as_deref());
+            }
+            thread.messages.push(Message {
+                role: "user".into(),
+                text: text.to_string(),
+                input_intent: Some(intent.into()),
+            });
+            thread.updated_at = now_ms();
+        }
+        self.persist();
+        if input.mode == "steer" {
+            self.broadcast_event(
+                &thread_id,
+                json!({
+                    "type": "user_message",
+                    "text": text,
+                    "inputIntent": "steer",
+                    "messageId": input.message_id,
+                }),
+            );
+        } else {
+            self.broadcast_event(
+                &thread_id,
+                json!({
+                    "type": "queued_turn_started",
+                    "text": text,
+                    "messageId": input.message_id,
+                    "inputIntent": "queued_turn",
+                }),
+            );
+        }
+        self.broadcast_threads();
+    }
+
+    fn on_extension_ui(&mut self, value: &Value) {
+        let method = value.get("method").and_then(Value::as_str).unwrap_or("");
+        if matches!(method, "input" | "editor") {
+            if let Some(feedback) = self.pending_feedback.take() {
+                let id = value.get("id").and_then(Value::as_str).unwrap_or("");
+                if !id.is_empty() {
+                    let response = json!({
+                        "type": "extension_ui_response",
+                        "id": id,
+                        "value": feedback,
+                    });
+                    if let Some(proc) = self.omo.as_mut() {
+                        let _ = write_json_line(&mut proc.stdin, &response);
+                    }
+                }
+                return;
+            }
+        }
+        match method {
+            "select" | "confirm" | "input" | "editor" | "question" => {
+                let id = value.get("id").and_then(Value::as_str).unwrap_or("");
+                if id.is_empty() {
+                    return;
+                }
+                let title = value.get("title").and_then(Value::as_str).unwrap_or("Decision needed");
+                let message = value.get("message").and_then(Value::as_str);
+                let options: Vec<String> = value
+                    .get("options")
+                    .and_then(Value::as_array)
+                    .map(|items| {
+                        items.iter().filter_map(Value::as_str).map(str::to_string).collect()
+                    })
+                    .unwrap_or_default();
+                self.dialogs.push(PendingDialog { id: id.to_string(), method: method.to_string() });
+                if let Some(thread_id) = self.active_thread.clone() {
+                    self.broadcast_event(
+                        &thread_id,
+                        json!({
+                            "type": "dialog",
+                            "dialogId": id,
+                            "method": method,
+                            "title": title,
+                            "message": message,
+                            "options": options,
+                            "requestId": value.get("requestId").cloned(),
+                            "toolCallId": value.get("toolCallId").cloned(),
+                            "questions": value.get("questions").cloned(),
+                            "placeholder": value.get("placeholder").cloned(),
+                            "prefill": value.get("prefill").cloned(),
+                            "secret": value.get("secret").cloned(),
+                            "permissionRequest": value.get("permissionRequest").cloned(),
+                        }),
+                    );
+                }
+            }
+            "notify" => {
+                if let Some(thread_id) = self.active_thread.clone() {
+                    let message = value.get("message").and_then(Value::as_str).unwrap_or("");
+                    let level = value.get("notifyType").and_then(Value::as_str).unwrap_or("info");
+                    if !message.is_empty() {
+                        self.broadcast_event(
+                            &thread_id,
+                            json!({ "type": "notice", "text": truncate_chars(message, 180), "level": level }),
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------------------------
+// Shared host state and engine bridge
+
+/// Cloneable reference to the shared core used by background threads.
+#[derive(Clone)]
+struct Shared {
+    core: Arc<Mutex<Core>>,
+    terminals: Arc<Mutex<terminal::TerminalManager>>,
+}
+
+/// Reference passed to the OmO stdout reader thread.
+struct EngineFeed {
+    core: Arc<Mutex<Core>>,
+    generation: u64,
+    shared: Option<Arc<Shared>>,
+}
+
+impl Shared {
+    fn new(opts: Options) -> Self {
+        let core = Arc::new(Mutex::new(Core::new(opts)));
+        let broadcast_core = Arc::clone(&core);
+        let broadcast: terminal::Broadcast = Arc::new(move |value: Value| {
+            let mut core = broadcast_core.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            core.broadcast(&value);
+        });
+        let terminals = Arc::new(Mutex::new(terminal::TerminalManager::new(broadcast)));
+        let pairing = core.lock().unwrap_or_else(|p| p.into_inner()).pairing.clone();
+        let weak = Arc::downgrade(&core);
+        pairing.set_message_handler(Arc::new(move |device_id, payload| {
+            let core = weak.upgrade().ok_or("helmr host is shutting down")?;
+            let mut core = core.lock().unwrap_or_else(|p| p.into_inner());
+            core.on_paired_frame(device_id, payload)
+        }));
+        let watcher_core = Arc::clone(&core);
+        let _ =
+            std::thread::Builder::new().name("helmr-dori-reply-watcher".into()).spawn(move || {
+                loop {
+                    std::thread::sleep(Duration::from_millis(250));
+                    let mut core = watcher_core.lock().unwrap_or_else(|p| p.into_inner());
+                    core.poll_dori_replies();
+                }
+            });
+        Self { core, terminals }
+    }
+
+    fn lock(&self) -> std::sync::MutexGuard<'_, Core> {
+        self.core.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn send(
+        self: &Arc<Self>,
+        thread_id: &str,
+        text: &str,
+        mode: &str,
+        message_id: Option<String>,
+        provider: Option<String>,
+        model: Option<String>,
+        runtime_mode: Option<String>,
+        attachments: &[Value],
+    ) -> Result<(), String> {
+        let text = text.trim().to_string();
+        if text.is_empty() && attachments.is_empty() {
+            return Err("the message is empty".into());
+        }
+        let mut mode = match mode {
+            "steer" => "steer",
+            "restart" => "restart",
+            "follow_up" | "queue" | "queue_after_active" => "follow_up",
+            _ => "prompt",
+        };
+        if mode == "restart" {
+            let active_here = {
+                let core = self.lock();
+                core.active_run && core.active_thread.as_deref() == Some(thread_id)
+            };
+            if active_here {
+                self.lock().stop_run(thread_id, false)?;
+                let shared = Arc::clone(self);
+                let thread_id = thread_id.to_string();
+                let text = text.clone();
+                let message_id = message_id.clone();
+                let provider = provider.clone();
+                let model = model.clone();
+                let runtime_mode = runtime_mode.clone();
+                let attachments = attachments.to_vec();
+                std::thread::spawn(move || {
+                    let deadline = std::time::Instant::now() + Duration::from_secs(15);
+                    loop {
+                        let idle = {
+                            let core = shared.lock();
+                            !(core.active_run
+                                && core.active_thread.as_deref() == Some(thread_id.as_str()))
+                        };
+                        if idle {
+                            break;
+                        }
+                        if std::time::Instant::now() >= deadline {
+                            let mut core = shared.lock();
+                            core.broadcast_event(
+                                &thread_id,
+                                json!({
+                                    "type": "notice",
+                                    "text": "Restart-to-send timed out waiting for the running turn to stop.",
+                                    "level": "error",
+                                }),
+                            );
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
+                    if let Err(error) = shared.send(
+                        &thread_id,
+                        &text,
+                        "prompt",
+                        message_id,
+                        provider,
+                        model,
+                        runtime_mode,
+                        &attachments,
+                    ) {
+                        let mut core = shared.lock();
+                        core.broadcast_event(
+                            &thread_id,
+                            json!({
+                                "type": "notice",
+                                "text": format!("Restart-to-send could not start the new turn: {error}"),
+                                "level": "error",
+                            }),
+                        );
+                    }
+                });
+                return Ok(());
+            }
+            mode = "prompt";
+        }
+        let mut core = self.lock();
+        let Some(index) = core.thread_index(thread_id) else {
+            return Err(format!("unknown thread: {thread_id}"));
+        };
+        let images = core.attachment_images(attachments)?;
+        let nonempty =
+            |value: Option<String>| value.map(|v| v.trim().to_string()).filter(|v| !v.is_empty());
+        let desired_provider = nonempty(provider)
+            .or_else(|| core.threads[index].provider.clone())
+            .unwrap_or_else(|| core.host_provider.clone());
+        let desired_model = nonempty(model)
+            .or_else(|| core.threads[index].model.clone())
+            .unwrap_or_else(|| core.host_model.clone());
+        let desired_runtime =
+            nonempty(runtime_mode).or_else(|| core.threads[index].runtime_mode.clone());
+        let desired_preset = if let Some(preset) = core.opts.permission_preset.clone() {
+            preset
+        } else if let Some(mode) = desired_runtime.as_deref() {
+            preset_for_runtime_mode(mode).to_string()
+        } else {
+            core.current_permission_preset()
+        };
+        if core.active_run {
+            if core.active_thread.as_deref() != Some(thread_id) {
+                return Err("another thread is running; stop it first".into());
+            }
+            if core.engine == "fixture" {
+                return Err("queue/steer requires the real OmO engine".into());
+            }
+            if mode == "prompt" {
+                return Err("a turn is already running; use steer or queue it".into());
+            }
+            let generated_id = format!("qmsg-{}-{}", thread_id, core.next_input_id);
+            let message_id = message_id.filter(|id| !id.trim().is_empty()).unwrap_or(generated_id);
+            if mode == "follow_up" {
+                // The host owns the queue so every entry keeps its own model, runtime and images
+                // until it is actually sent; OmO only sees the prompt when its turn starts.
+                let order = core.next_queue_order;
+                core.next_queue_order += 1000;
+                core.threads[index].queued.push(QueuedTurn {
+                    message_id: message_id.clone(),
+                    text: text.clone(),
+                    attachments: attachments.to_vec(),
+                    provider: Some(desired_provider.clone()),
+                    model: Some(desired_model.clone()),
+                    runtime_mode: desired_runtime.clone(),
+                    created_at: now_ms(),
+                    omo_queued_id: None,
+                    omo_client_message_id: Some(message_id.clone()),
+                    revision: Some(1),
+                    enqueue_order: Some(order),
+                    held: false,
+                });
+                core.persist();
+                core.broadcast_event(
+                    thread_id,
+                    json!({
+                        "type": "queued_message",
+                        "text": text,
+                        "messageId": message_id,
+                        "attachments": attachments,
+                        "inputIntent": "queued_turn",
+                    }),
+                );
+                core.broadcast_queue_changed(thread_id);
+                return Ok(());
+            }
+            let command_id = format!("q{}", core.next_input_id);
+            core.next_input_id += 1;
+            core.pending_inputs.push_back(PendingInput {
+                id: command_id.clone(),
+                mode: mode.to_string(),
+                text: text.clone(),
+                message_id: Some(message_id.clone()),
+            });
+            let mut command = json!({
+                "id": command_id,
+                "type": "steer",
+                "message": text.clone(),
+                "clientMessageId": message_id.clone(),
+            });
+            if !images.is_empty() {
+                command["images"] = json!(images);
+            }
+            let write = match core.omo.as_mut() {
+                Some(proc) => write_json_line(&mut proc.stdin, &command),
+                None => Err(std::io::Error::other("OmO process is not running")),
+            };
+            if let Err(error) = write {
+                core.pending_inputs.pop_back();
+                return Err(format!("could not write to OmO: {error}"));
+            }
+            return Ok(());
+        }
+        let session_id =
+            core.threads[index].omo_session_id.clone().unwrap_or_else(|| thread_id.to_string());
+        core.threads[index].omo_session_id = Some(session_id.clone());
+        if core.omo.is_some() && core.omo_thread_id.as_deref() != Some(thread_id) {
+            eprintln!(
+                "helmr-host: switching OmO session to thread {thread_id} session={session_id}"
+            );
+            core.stop_omo_process();
+        }
+        let command_id = format!("p{}", core.next_input_id);
+        core.next_input_id += 1;
+        if core.engine == "fixture" {
+            core.run_seq += 1;
+            let seq = core.run_seq;
+            let stop = Arc::new(AtomicBool::new(false));
+            core.fixture = Some(FixtureRun { seq, stop: Arc::clone(&stop) });
+            core.apply_user_message(index, &text);
+            core.active_thread = Some(thread_id.to_string());
+            core.active_run = true;
+            core.active_run_seq = seq;
+            core.stopping_run_seq = None;
+            core.engine_started = false;
+            core.current_assistant = false;
+            core.persist();
+            core.broadcast_event(thread_id, json!({ "type": "user_message", "text": text }));
+            core.broadcast_event(thread_id, json!({ "type": "run_started" }));
+            core.broadcast_threads();
+            drop(core);
+            let feed =
+                Shared { core: Arc::clone(&self.core), terminals: Arc::clone(&self.terminals) };
+            let thread_id = thread_id.to_string();
+            std::thread::spawn(move || fixture_worker(feed, thread_id, seq, stop));
+            return Ok(());
+        }
+        // Real OmO: start it if needed, apply model/permission switches through OmO's RPC
+        // before sending the prompt, then let the normal run/event path continue.
+        let mut write_prompt_now = true;
+        let workspace_root = core.thread_workspace_root(index);
+        if core.omo.is_none() {
+            let feed = EngineFeed {
+                core: Arc::clone(&self.core),
+                generation: 0,
+                shared: Some(Arc::clone(self)),
+            };
+            core.ensure_omo(
+                feed,
+                &desired_provider,
+                &desired_model,
+                &desired_preset,
+                thread_id,
+                &session_id,
+                &workspace_root,
+            )?;
+        } else {
+            let need_model =
+                core.omo_provider != desired_provider || core.omo_model != desired_model;
+            let need_preset = core.omo_permission_preset != desired_preset;
+            if need_model || need_preset {
+                let mut setup_error = None;
+                if need_model {
+                    let command = json!({
+                        "type": "set_model",
+                        "provider": desired_provider,
+                        "modelId": desired_model,
+                        "scope": "session",
+                    });
+                    if let Some(proc) = core.omo.as_mut() {
+                        if let Err(error) = write_json_line(&mut proc.stdin, &command) {
+                            setup_error = Some(format!("could not switch OmO model: {error}"));
+                        }
+                    }
+                }
+                if setup_error.is_none() && need_preset {
+                    let command = json!({
+                        "type": "set_permission_preset",
+                        "permissionPreset": desired_preset,
+                    });
+                    if let Some(proc) = core.omo.as_mut() {
+                        if let Err(error) = write_json_line(&mut proc.stdin, &command) {
+                            setup_error =
+                                Some(format!("could not switch OmO permission preset: {error}"));
+                        }
+                    }
+                }
+                if let Some(error) = setup_error {
+                    return Err(error);
+                }
+                core.pending_prompt = Some(PendingPrompt {
+                    text: text.clone(),
+                    images: images.clone(),
+                    command_id: command_id.clone(),
+                    need_model,
+                    need_preset,
+                    target_provider: desired_provider.clone(),
+                    target_model: desired_model.clone(),
+                    target_preset: desired_preset.clone(),
+                });
+                write_prompt_now = false;
+            }
+        }
+        if write_prompt_now {
+            let mut prompt = json!({ "id": command_id, "type": "prompt", "message": text });
+            if !images.is_empty() {
+                prompt["images"] = json!(images);
+            }
+            let write = match core.omo.as_mut() {
+                Some(proc) => write_json_line(&mut proc.stdin, &prompt),
+                None => Err(std::io::Error::other("OmO process is not running")),
+            };
+            if let Err(error) = write {
+                if let Some(mut proc) = core.omo.take() {
+                    let _ = proc.child.kill();
+                    let _ = proc.child.wait();
+                }
+                return Err(format!("could not write to OmO: {error}"));
+            }
+        }
+        core.apply_user_message(index, &text);
+        core.active_thread = Some(thread_id.to_string());
+        core.active_run = true;
+        core.run_seq += 1;
+        core.active_run_seq = core.run_seq;
+        core.stopping_run_seq = None;
+        core.engine_started = false;
+        core.current_assistant = false;
+        core.persist();
+        core.broadcast_event(thread_id, json!({ "type": "user_message", "text": text }));
+        core.broadcast_event(thread_id, json!({ "type": "run_started" }));
+        core.broadcast_threads();
+        Ok(())
+    }
+
+    fn queue_edit(
+        self: &Arc<Self>,
+        thread_id: &str,
+        message_id: &str,
+        text: &str,
+        attachments: Option<&[Value]>,
+        provider: Option<&str>,
+        model: Option<&str>,
+    ) -> Result<Value, String> {
+        let text = text.trim().to_string();
+        let mut core = self.lock();
+        let Some(index) = core.thread_index(thread_id) else {
+            return Err(format!("unknown thread: {thread_id}"));
+        };
+        let Some(qindex) =
+            core.threads[index].queued.iter().position(|entry| entry.message_id == message_id)
+        else {
+            return Err(format!("unknown queued message: {message_id}"));
+        };
+        if let Some(attachments) = attachments {
+            core.attachment_images(attachments)?;
+        }
+        let entry = &mut core.threads[index].queued[qindex];
+        let next_attachments_empty = attachments.is_none_or(|items| items.is_empty());
+        if text.is_empty() && next_attachments_empty && entry.attachments.is_empty() {
+            return Err("the edited queued message is empty".into());
+        }
+        entry.text = text;
+        if let Some(attachments) = attachments {
+            entry.attachments = attachments.to_vec();
+        }
+        if let Some(provider) = provider.map(str::trim).filter(|value| !value.is_empty()) {
+            entry.provider = Some(provider.to_string());
+        }
+        if let Some(model) = model.map(str::trim).filter(|value| !value.is_empty()) {
+            entry.model = Some(model.to_string());
+        }
+        entry.revision = Some(entry.revision.unwrap_or(0) + 1);
+        core.threads[index].updated_at = now_ms();
+        core.persist();
+        core.broadcast_queue_changed(thread_id);
+        let queued = core.queued_public(thread_id);
+        Ok(json!({ "type": "queue_op_result", "ok": true, "queued": queued }))
+    }
+
+    fn queue_cancel(self: &Arc<Self>, thread_id: &str, message_id: &str) -> Result<Value, String> {
+        let mut core = self.lock();
+        let Some(index) = core.thread_index(thread_id) else {
+            return Err(format!("unknown thread: {thread_id}"));
+        };
+        let before = core.threads[index].queued.len();
+        core.threads[index].queued.retain(|entry| entry.message_id != message_id);
+        if core.threads[index].queued.len() == before {
+            return Err(format!("unknown queued message: {message_id}"));
+        }
+        core.threads[index].updated_at = now_ms();
+        core.persist();
+        core.broadcast_queue_changed(thread_id);
+        let queued = core.queued_public(thread_id);
+        Ok(json!({ "type": "queue_op_result", "ok": true, "queued": queued }))
+    }
+
+    fn queue_promote(self: &Arc<Self>, thread_id: &str, message_id: &str) -> Result<Value, String> {
+        let (entry, index, qindex, active_here) = {
+            let core = self.lock();
+            let Some(index) = core.thread_index(thread_id) else {
+                return Err(format!("unknown thread: {thread_id}"));
+            };
+            let Some(qindex) =
+                core.threads[index].queued.iter().position(|entry| entry.message_id == message_id)
+            else {
+                return Err(format!("unknown queued message: {message_id}"));
+            };
+            if core.active_run && core.active_thread.as_deref() != Some(thread_id) {
+                return Err("another thread is running; stop it first".into());
+            }
+            (
+                core.threads[index].queued[qindex].clone(),
+                index,
+                qindex,
+                core.active_run && core.active_thread.as_deref() == Some(thread_id),
+            )
+        };
+        if active_here {
+            let mut core = self.lock();
+            let images = match core.attachment_images(&entry.attachments) {
+                Ok(images) => images,
+                Err(message) => {
+                    return Ok(json!({
+                        "type": "queue_op_result",
+                        "ok": false,
+                        "error": message,
+                        "queued": core.queued_public(thread_id),
+                    }));
+                }
+            };
+            core.threads[index].queued.remove(qindex);
+            let command_id = format!("q{}", core.next_input_id);
+            core.next_input_id += 1;
+            core.pending_inputs.push_back(PendingInput {
+                id: command_id.clone(),
+                mode: "steer".into(),
+                text: entry.text.clone(),
+                message_id: Some(message_id.to_string()),
+            });
+            let mut command = json!({
+                "id": command_id,
+                "type": "steer",
+                "message": entry.text,
+                "clientMessageId": message_id,
+            });
+            if !images.is_empty() {
+                command["images"] = json!(images);
+            }
+            let write = match core.omo.as_mut() {
+                Some(proc) => write_json_line(&mut proc.stdin, &command),
+                None => Err(std::io::Error::other("OmO process is not running")),
+            };
+            if let Err(error) = write {
+                core.pending_inputs.pop_back();
+                let restore_at = qindex.min(core.threads[index].queued.len());
+                core.threads[index].queued.insert(restore_at, entry);
+                return Ok(json!({
+                    "type": "queue_op_result",
+                    "ok": false,
+                    "error": format!("could not send steer to OmO: {error}"),
+                    "queued": core.queued_public(thread_id),
+                }));
+            }
+            core.threads[index].updated_at = now_ms();
+            core.persist();
+            core.broadcast_queue_changed(thread_id);
+            let queued = core.queued_public(thread_id);
+            return Ok(json!({ "type": "queue_op_result", "ok": true, "queued": queued }));
+        }
+        {
+            let mut core = self.lock();
+            core.threads[index].queued.remove(qindex);
+            core.threads[index].updated_at = now_ms();
+            core.persist();
+            core.broadcast_queue_changed(thread_id);
+        }
+        if let Err(error) = self.send(
+            thread_id,
+            &entry.text,
+            "prompt",
+            Some(entry.message_id.clone()),
+            entry.provider.clone(),
+            entry.model.clone(),
+            entry.runtime_mode.clone(),
+            &entry.attachments,
+        ) {
+            let mut core = self.lock();
+            if let Some(index) = core.thread_index(thread_id) {
+                let restore_at = qindex.min(core.threads[index].queued.len());
+                core.threads[index].queued.insert(restore_at, entry);
+                core.persist();
+                core.broadcast_queue_changed(thread_id);
+            }
+            return Ok(json!({
+                "type": "queue_op_result",
+                "ok": false,
+                "error": error,
+                "queued": core.queued_public(thread_id),
+            }));
+        }
+        let queued = self.lock().queued_public(thread_id);
+        Ok(json!({ "type": "queue_op_result", "ok": true, "queued": queued }))
+    }
+
+    fn queue_resume(self: &Arc<Self>, thread_id: &str) -> Result<Value, String> {
+        let (entry, position, prior_held) = {
+            let mut core = self.lock();
+            let Some(index) = core.thread_index(thread_id) else {
+                return Err(format!("unknown thread: {thread_id}"));
+            };
+            if core.active_run && core.active_thread.as_deref() != Some(thread_id) {
+                return Err("another thread is running; stop it first".into());
+            }
+            if core.active_run {
+                return Err("a turn is already running; stop it before resuming the queue".into());
+            }
+            let Some(position) = core.threads[index]
+                .queued
+                .iter()
+                .position(|entry| entry.held)
+                .or_else(|| (!core.threads[index].queued.is_empty()).then_some(0))
+            else {
+                return Err("there is no held queue to resume".into());
+            };
+            let prior_held: Vec<(String, bool)> = core.threads[index]
+                .queued
+                .iter()
+                .map(|entry| (entry.message_id.clone(), entry.held))
+                .collect();
+            for entry in &mut core.threads[index].queued {
+                entry.held = false;
+            }
+            let entry = core.threads[index].queued.remove(position);
+            core.threads[index].updated_at = now_ms();
+            core.persist();
+            core.broadcast_queue_changed(thread_id);
+            (entry, position, prior_held)
+        };
+        if let Err(error) = self.send(
+            thread_id,
+            &entry.text,
+            "prompt",
+            Some(entry.message_id.clone()),
+            entry.provider.clone(),
+            entry.model.clone(),
+            entry.runtime_mode.clone(),
+            &entry.attachments,
+        ) {
+            let mut core = self.lock();
+            if let Some(index) = core.thread_index(thread_id) {
+                let mut entry = entry;
+                entry.held = prior_held
+                    .iter()
+                    .find(|(id, _)| id == &entry.message_id)
+                    .map(|(_, held)| *held)
+                    .unwrap_or(true);
+                let restore_at = position.min(core.threads[index].queued.len());
+                core.threads[index].queued.insert(restore_at, entry);
+                for entry in &mut core.threads[index].queued {
+                    if let Some((_, held)) =
+                        prior_held.iter().find(|(id, _)| id == &entry.message_id)
+                    {
+                        entry.held = *held;
+                    }
+                }
+                core.persist();
+                core.broadcast_queue_changed(thread_id);
+            }
+            return Err(error);
+        }
+        let queued = self.lock().queued_public(thread_id);
+        Ok(json!({ "type": "queue_op_result", "ok": true, "queued": queued }))
+    }
+
+    fn queue_reorder(
+        self: &Arc<Self>,
+        thread_id: &str,
+        message_id: &str,
+        before: Option<&str>,
+    ) -> Result<Value, String> {
+        let mut core = self.lock();
+        let Some(index) = core.thread_index(thread_id) else {
+            return Err(format!("unknown thread: {thread_id}"));
+        };
+        let Some(position) =
+            core.threads[index].queued.iter().position(|entry| entry.message_id == message_id)
+        else {
+            return Err(format!("unknown queued message: {message_id}"));
+        };
+        if before == Some(message_id) {
+            let queued = core.queued_public(thread_id);
+            return Ok(json!({ "type": "queue_op_result", "ok": true, "queued": queued }));
+        }
+        let mut entry = core.threads[index].queued.remove(position);
+        let insert_at = match before {
+            Some(before) => core.threads[index]
+                .queued
+                .iter()
+                .position(|entry| entry.message_id == before)
+                .ok_or_else(|| format!("unknown queued message to move before: {before}"))?,
+            None => core.threads[index].queued.len(),
+        };
+        entry.revision = Some(entry.revision.unwrap_or(0) + 1);
+        core.threads[index].queued.insert(insert_at, entry);
+        for (position, entry) in core.threads[index].queued.iter_mut().enumerate() {
+            entry.enqueue_order = Some((position as i64 + 1) * 1000);
+        }
+        core.threads[index].updated_at = now_ms();
+        core.persist();
+        core.broadcast_queue_changed(thread_id);
+        let queued = core.queued_public(thread_id);
+        Ok(json!({ "type": "queue_op_result", "ok": true, "queued": queued }))
+    }
+}
+
+fn fixture_worker(shared: Shared, thread_id: String, seq: u64, stop: Arc<AtomicBool>) {
+    let reply = "This is a deterministic fixture stream from the HelmR host. \
+                 It proves the Rune UI -> localhost JSON protocol -> host thread store path \
+                 without calling a model. The real OmO engine test is separate.";
+    let mut chunks: Vec<String> = Vec::new();
+    let mut rest = reply;
+    while !rest.is_empty() {
+        let cut = rest.char_indices().nth(7).map(|(i, _)| i).unwrap_or(rest.len());
+        let (head, tail) = rest.split_at(cut);
+        chunks.push(head.to_string());
+        rest = tail;
+    }
+    for chunk in chunks {
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(90));
+        if stop.load(Ordering::Relaxed) {
+            break;
+        }
+        let mut core = shared.lock();
+        let current = core.fixture.as_ref().map(|run| run.seq) == Some(seq);
+        if !current || !core.active_run || core.active_thread.as_deref() != Some(thread_id.as_str())
+        {
+            return;
+        }
+        core.append_assistant_delta(&chunk);
+    }
+    let mut core = shared.lock();
+    if core.fixture.as_ref().map(|run| run.seq) != Some(seq) {
+        return;
+    }
+    let stopped = stop.load(Ordering::Relaxed);
+    core.finish_run(if stopped { "stopped" } else { "completed" });
+}
+
+fn assistant_text(message: &Value) -> String {
+    match message.get("content") {
+        Some(Value::String(text)) => text.clone(),
+        Some(Value::Array(blocks)) => blocks
+            .iter()
+            .filter_map(|block| {
+                if block.get("type").and_then(Value::as_str) == Some("text") {
+                    block.get("text").and_then(Value::as_str)
+                } else {
+                    None
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(""),
+        _ => String::new(),
+    }
+}
+
+fn response_error(value: &Value) -> String {
+    let error = value.get("error").or_else(|| value.get("message"));
+    if let Some(text) = error.and_then(Value::as_str) {
+        return text.to_string();
+    }
+    if let Some(error) = error {
+        return error.to_string();
+    }
+    for key in ["errorMessage", "detail", "code"] {
+        if let Some(text) = value.get(key).and_then(Value::as_str) {
+            return text.to_string();
+        }
+    }
+    "OmO refused the request".into()
+}
+
+// ---------------------------------------------------------------------------------------------
+// TCP server
+
+fn serve(shared: Arc<Shared>, listener: TcpListener) {
+    eprintln!("helmr-host: ready; waiting for clients");
+    for stream in listener.incoming() {
+        match stream {
+            Ok(stream) => {
+                let shared = Arc::clone(&shared);
+                std::thread::spawn(move || {
+                    if let Err(error) = handle_client(shared, stream) {
+                        eprintln!("helmr-host: client error: {error}");
+                    }
+                });
+            }
+            Err(error) => eprintln!("helmr-host: accept error: {error}"),
+        }
+    }
+}
+
+fn handle_client(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> {
+    let _ = stream.set_nodelay(true);
+    let mut writer = stream.try_clone()?;
+    let (tx, rx) = mpsc::channel::<String>();
+    let client_id = {
+        let mut core = shared.lock();
+        let client_id = core.next_client_id;
+        core.next_client_id += 1;
+        core.clients.push(ClientSink { id: client_id, tx: tx.clone() });
+        let hello = core.hello_message();
+        let _ = tx.send(hello.to_string());
+        client_id
+    };
+    let write_thread = std::thread::spawn(move || {
+        while let Ok(line) = rx.recv() {
+            let value: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
+            if let Err(error) = write_json_line(&mut writer, &value) {
+                eprintln!("helmr-host: client write failed: {error}");
+                break;
+            }
+        }
+    });
+    let mut shutdown = false;
+    let reader = BufReader::new(stream);
+    for line in reader.lines() {
+        let line = match line {
+            Ok(line) => line,
+            Err(_) => break,
+        };
+        if line.trim().is_empty() {
+            continue;
+        }
+        let request: Value = match serde_json::from_str(&line) {
+            Ok(value) => value,
+            Err(error) => {
+                let error_line =
+                    json!({ "type": "error", "message": format!("invalid JSON: {error}") });
+                let _ = tx.send(error_line.to_string());
+                continue;
+            }
+        };
+        let kind = request.get("type").and_then(Value::as_str).unwrap_or("");
+        if let Some(response) = dispatch(&shared, &request) {
+            let _ = tx.send(response.to_string());
+        }
+        if kind == "shutdown" {
+            shutdown = true;
+            break;
+        }
+    }
+    {
+        let mut core = shared.lock();
+        core.clients.retain(|client| client.id != client_id);
+    }
+    drop(tx);
+    let _ = write_thread.join();
+    if shutdown {
+        // Let the ack leave the writer thread before the process goes away.
+        std::thread::sleep(Duration::from_millis(80));
+        std::process::exit(0);
+    }
+    Ok(())
+}
+
+fn request_root_or_error(shared: &Arc<Shared>, request: &Value) -> Result<PathBuf, Value> {
+    let id = request.get("id").cloned().unwrap_or(Value::Null);
+    shared.lock().request_root(request).map_err(|message| {
+        json!({
+            "id": id,
+            "type": "workspace_error",
+            "failure": "workspace_path_outside_root",
+            "operation": "workspace",
+            "message": message,
+        })
+    })
+}
+
+fn delete_project_now<F>(
+    core: &mut Core,
+    project_id: &str,
+    owned_threads: &[String],
+    reply: &F,
+) -> Value
+where
+    F: Fn(&Core, bool, Option<String>, Option<String>) -> Value,
+{
+    let mut removed_ids = Vec::new();
+    let mut cleanups = Vec::new();
+    for thread_id in owned_threads {
+        let Some(index) = core.thread_index(thread_id) else { continue };
+        if core.omo_thread_id.as_deref() == Some(thread_id) {
+            core.stop_omo_process();
+        }
+        let removed = core.threads.remove(index);
+        let shared_worktree = removed.worktree_path.as_deref().is_some_and(|path| {
+            core.threads.iter().any(|thread| thread.worktree_path.as_deref() == Some(path))
+        });
+        let cleanup = match (removed.worktree_path.as_deref(), shared_worktree) {
+            (Some(_), true) => json!({ "removed": false, "reason": "shared_by_another_thread" }),
+            (Some(path), false) => {
+                let project_root = core
+                    .project_root_for(removed.project_id.as_deref())
+                    .map(|(root, _)| root)
+                    .unwrap_or_else(|| core.default_project_root());
+                let result = worktree::cleanup_worktree(&project_root, &core.opts.state_dir, path);
+                eprintln!(
+                    "helmr-host: project delete thread={thread_id} worktree cleanup={result}"
+                );
+                result
+            }
+            (None, _) => json!({ "removed": false, "reason": "none" }),
+        };
+        let dir = core.omo_session_dir(&removed.id);
+        let sessions_root = core.opts.state_dir.join("sessions");
+        if dir.starts_with(&sessions_root)
+            && let Err(error) = std::fs::remove_dir_all(&dir)
+            && error.kind() != std::io::ErrorKind::NotFound
+        {
+            eprintln!("helmr-host: could not remove session dir {}: {error}", dir.display());
+        }
+        cleanups.push(json!({ "threadId": thread_id, "cleanup": cleanup }));
+        removed_ids.push(thread_id.clone());
+    }
+    let removed_project = match projects::remove_project(&mut core.projects, project_id) {
+        Ok(removed) => removed,
+        Err(error) => return reply(core, false, None, Some(error)),
+    };
+    if let Err(error) = projects::persist(&core.opts.state_dir, &core.projects) {
+        return reply(core, false, None, Some(error));
+    }
+    if core.default_project_id == project_id
+        && let Some(first) = core.projects.first()
+    {
+        core.default_project_id = first.id.clone();
+        core.project_root = first.root_path();
+        core.project_name = first.title.clone();
+    }
+    core.persist();
+    core.broadcast_threads();
+    eprintln!(
+        "helmr-host: project removed id={} folder kept at {} threadsRemoved={}",
+        removed_project.id,
+        removed_project.workspace_root,
+        removed_ids.len()
+    );
+    let mut value = reply(core, true, Some(removed_project.id), None);
+    value["removedThreadIds"] = json!(removed_ids);
+    value["worktreeCleanup"] = json!(cleanups);
+    value["defaultProjectId"] = json!(core.default_project_id);
+    value
+}
+
+fn project_summary(project: &projects::Project) -> Value {
+    let mut summary = project.summary();
+    summary["repositoryIdentity"] =
+        github::repository_identity_for(&project.root_path()).unwrap_or(Value::Null);
+    summary
+}
+
+fn dispatch(shared: &Arc<Shared>, request: &Value) -> Option<Value> {
+    let id = request.get("id").cloned();
+    let kind = request.get("type").and_then(Value::as_str).unwrap_or("");
+    let mut response = match kind {
+        "ping" => json!({ "type": "pong" }),
+        "list_threads" => {
+            let core = shared.lock();
+            json!({
+                "type": "threads",
+                "project": { "id": core.default_project_id, "name": core.project_name, "root": core.project_root.display().to_string() },
+                "projects": core.projects.iter().map(project_summary).collect::<Vec<_>>(),
+                "engine": core.engine,
+                "threads": core.thread_summaries(),
+            })
+        }
+        "project_create" | "project_update" | "project_delete" => {
+            let mut core = shared.lock();
+            let reply =
+                |core: &Core, ok: bool, project_id: Option<String>, message: Option<String>| {
+                    let mut value = json!({
+                        "type": "projects_result",
+                        "ok": ok,
+                        "projectId": project_id,
+                        "projects": core.projects.iter().map(project_summary).collect::<Vec<_>>(),
+                    });
+                    if let Some(message) = message {
+                        value["message"] = json!(message);
+                    }
+                    value
+                };
+            match kind {
+                "project_create" => {
+                    let root = request.get("workspaceRoot").and_then(Value::as_str).unwrap_or("");
+                    let title = request.get("title").and_then(Value::as_str);
+                    let requested_id = request.get("projectId").and_then(Value::as_str);
+                    match projects::create_project(&mut core.projects, requested_id, title, root) {
+                        Ok(project_id) => {
+                            match projects::persist(&core.opts.state_dir, &core.projects) {
+                                Ok(()) => {
+                                    eprintln!(
+                                        "helmr-host: project created id={project_id} root={root}"
+                                    );
+                                    let view = core.projects.iter().find(|p| p.id == project_id).map(|p| json!({"id": p.id, "title": p.title, "workspaceRoot": p.workspace_root}));
+                                    let mut value = reply(&core, true, Some(project_id), None);
+                                    value["project"] = view.unwrap_or(Value::Null);
+                                    value
+                                }
+                                Err(error) => reply(&core, false, None, Some(error)),
+                            }
+                        }
+                        Err(error) => reply(&core, false, None, Some(error)),
+                    }
+                }
+                "project_update" => {
+                    let project_id = request.get("projectId").and_then(Value::as_str).unwrap_or("");
+                    match projects::update_project(&mut core.projects, project_id, request) {
+                        Ok(()) => match projects::persist(&core.opts.state_dir, &core.projects) {
+                            Ok(()) => {
+                                if project_id == core.default_project_id
+                                    && let Some((root, title)) = core
+                                        .projects
+                                        .iter()
+                                        .find(|p| p.id == project_id)
+                                        .map(|p| (p.root_path(), p.title.clone()))
+                                {
+                                    core.project_root = root;
+                                    core.project_name = title;
+                                }
+                                reply(&core, true, Some(project_id.to_string()), None)
+                            }
+                            Err(error) => reply(&core, false, None, Some(error)),
+                        },
+                        Err(error) => reply(&core, false, None, Some(error)),
+                    }
+                }
+                _ => {
+                    let project_id = request.get("projectId").and_then(Value::as_str).unwrap_or("");
+                    let Some(project_index) = core.projects.iter().position(|p| p.id == project_id)
+                    else {
+                        return Some(
+                            json!({"id": request.get("id").cloned().unwrap_or(Value::Null), "type": "error", "message": format!("Unknown project: {project_id}")}),
+                        );
+                    };
+                    let _ = project_index;
+                    let owned_threads: Vec<String> = core
+                        .threads
+                        .iter()
+                        .filter(|thread| thread.project_id.as_deref() == Some(project_id))
+                        .map(|thread| thread.id.clone())
+                        .collect();
+                    if core.threads.iter().any(|thread| {
+                        thread.project_id.as_deref() == Some(project_id) && thread.running
+                    }) {
+                        reply(
+                            &core,
+                            false,
+                            None,
+                            Some("Stop running turns in this project before deleting it.".into()),
+                        )
+                    } else if core.projects.len() <= 1 {
+                        reply(
+                            &core,
+                            false,
+                            None,
+                            Some("The last HelmR project cannot be deleted.".into()),
+                        )
+                    } else if !owned_threads.is_empty()
+                        && !request.get("force").and_then(Value::as_bool).unwrap_or(false)
+                    {
+                        reply(&core, false, None, Some("The project still has threads; confirm project deletion in T3 first.".into()))
+                    } else if let Some(expected) =
+                        request.get("expectedThreadIds").and_then(Value::as_array)
+                    {
+                        let mut expected_ids: Vec<&str> =
+                            expected.iter().filter_map(Value::as_str).collect();
+                        let mut actual_ids: Vec<&str> =
+                            owned_threads.iter().map(String::as_str).collect();
+                        expected_ids.sort_unstable();
+                        actual_ids.sort_unstable();
+                        if expected_ids != actual_ids {
+                            reply(&core, false, None, Some("The project's threads changed since confirmation; refresh and try again.".into()))
+                        } else {
+                            delete_project_now(&mut core, project_id, &owned_threads, &reply)
+                        }
+                    } else {
+                        delete_project_now(&mut core, project_id, &owned_threads, &reply)
+                    }
+                }
+            }
+        }
+        "create_thread" => {
+            let title = request
+                .get("title")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|title| !title.is_empty())
+                .unwrap_or("New thread")
+                .to_string();
+            let requested = request
+                .get("threadId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string);
+            let mut core = shared.lock();
+            if let Some(existing) = requested.as_ref().and_then(|id| core.thread_index(id)) {
+                let detail = core.threads[existing].detail();
+                return Some(json!({
+                    "id": request.get("id").cloned().unwrap_or(Value::Null),
+                    "type": "thread",
+                    "thread": detail
+                }));
+            }
+            let id = match requested {
+                Some(id) => id,
+                None => {
+                    let id = format!("thr-{}", core.next_thread_id);
+                    core.next_thread_id += 1;
+                    id
+                }
+            };
+            let opt = |key: &str| {
+                request
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|v| !v.is_empty())
+                    .map(str::to_string)
+            };
+            let project_id = opt("projectId")
+                .or_else(|| Some(core.default_project_id.clone()))
+                .unwrap_or_default();
+            let Some((project_root, _)) = core.project_root_for(Some(&project_id)) else {
+                return Some(
+                    json!({ "id": request.get("id").cloned().unwrap_or(Value::Null), "type": "error", "message": format!("unknown project: {project_id}") }),
+                );
+            };
+            let strategy = request.get("workspaceStrategy").filter(|value| value.is_object());
+            let strategy_kind = strategy
+                .and_then(|value| value.get("type"))
+                .and_then(Value::as_str)
+                .unwrap_or("root");
+            let strategy_branch = strategy
+                .and_then(|value| value.get("branch"))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .map(str::to_string)
+                .or_else(|| opt("branch"));
+            let mut branch = strategy_branch.clone();
+            let mut worktree_path: Option<String> = None;
+            let mut base_ref: Option<String> = None;
+            match strategy_kind {
+                "worktree" => {
+                    let base = strategy
+                        .and_then(|value| value.get("baseRef"))
+                        .and_then(Value::as_str)
+                        .map(str::to_string);
+                    let start_from_origin = strategy
+                        .and_then(|value| value.get("startFromOrigin"))
+                        .and_then(Value::as_bool)
+                        .or_else(|| request.get("startFromOrigin").and_then(Value::as_bool))
+                        .unwrap_or(false);
+                    eprintln!(
+                        "helmr-host: creating worktree project={project_id} base={:?} branch={:?} startFromOrigin={start_from_origin}",
+                        base, strategy_branch
+                    );
+                    match worktree::create_worktree(
+                        &project_root,
+                        &core.opts.state_dir,
+                        &project_id,
+                        &id,
+                        &title,
+                        base.as_deref(),
+                        strategy_branch.as_deref(),
+                        start_from_origin,
+                    ) {
+                        Ok(record) => {
+                            branch = Some(record.branch);
+                            worktree_path = Some(record.path);
+                            base_ref = record.base_ref;
+                        }
+                        Err(message) => {
+                            return Some(
+                                json!({ "id": request.get("id").cloned().unwrap_or(Value::Null), "type": "error", "message": message }),
+                            );
+                        }
+                    }
+                }
+                "existing_worktree" => {
+                    let raw_path = strategy
+                        .and_then(|value| value.get("worktreePath"))
+                        .and_then(Value::as_str)
+                        .or_else(|| request.get("worktreePath").and_then(Value::as_str))
+                        .unwrap_or("");
+                    match worktree::validate_existing_worktree(
+                        &project_root,
+                        raw_path,
+                        strategy_branch.as_deref(),
+                    ) {
+                        Ok(record) => {
+                            branch = Some(record.branch);
+                            worktree_path = Some(record.path);
+                            base_ref = record.base_ref;
+                        }
+                        Err(message) => {
+                            return Some(json!({ "type": "error", "message": message }));
+                        }
+                    }
+                }
+                _ => {
+                    if let Some(path) = opt("worktreePath").or_else(|| {
+                        strategy
+                            .and_then(|value| value.get("worktreePath"))
+                            .and_then(Value::as_str)
+                            .map(str::to_string)
+                    }) {
+                        match worktree::validate_existing_worktree(
+                            &project_root,
+                            &path,
+                            branch.as_deref(),
+                        ) {
+                            Ok(record) => {
+                                branch = Some(record.branch);
+                                worktree_path = Some(record.path);
+                            }
+                            Err(message) => {
+                                return Some(json!({ "type": "error", "message": message }));
+                            }
+                        }
+                    }
+                }
+            }
+            let project_defaults =
+                core.projects.iter().find(|project| project.id == project_id).cloned();
+            let omo_session_id = Some(id.clone());
+            let thread = Thread {
+                id,
+                title,
+                updated_at: now_ms(),
+                messages: Vec::new(),
+                running: false,
+                archived_at: None,
+                forked_from_thread_id: None,
+                forked_from_run_id: None,
+                provider: opt("provider")
+                    .or_else(|| project_defaults.as_ref().and_then(|p| p.default_provider.clone())),
+                model: opt("model")
+                    .or_else(|| project_defaults.as_ref().and_then(|p| p.default_model.clone())),
+                runtime_mode: opt("runtimeMode").or_else(|| {
+                    project_defaults.as_ref().and_then(|p| p.default_runtime_mode.clone())
+                }),
+                omo_session_id,
+                project_id: Some(project_id),
+                branch,
+                worktree_path,
+                base_ref,
+                queued: Vec::new(),
+            };
+            let detail = thread.detail();
+            eprintln!(
+                "helmr-host: thread created id={} project={} branch={:?} worktree={:?}",
+                detail["id"], detail["projectId"], detail["branch"], detail["worktreePath"]
+            );
+            core.threads.push(thread);
+            core.persist();
+            core.broadcast_threads();
+            json!({ "type": "thread", "thread": detail })
+        }
+        "open_thread" => {
+            let core = shared.lock();
+            let thread_id = request.get("threadId").and_then(Value::as_str).unwrap_or("");
+            match core.thread_index(thread_id) {
+                Some(index) => {
+                    json!({ "type": "thread_detail", "thread": core.threads[index].detail() })
+                }
+                None => {
+                    json!({ "type": "error", "message": format!("unknown thread: {thread_id}") })
+                }
+            }
+        }
+        "dori_status" => {
+            let mut core = shared.lock();
+            core.ensure_dori_bot_thread();
+            let mut value = core.inbound.dori_status();
+            if let Some(object) = value.as_object_mut() {
+                let (last_reply, updated_at) = core.dori_last_reply();
+                object.insert("lastReply".into(), json!(last_reply));
+                object.insert("updatedAt".into(), json!(updated_at));
+            }
+            value
+        }
+        "dori_chat_send" => {
+            let text = request.get("text").and_then(Value::as_str).unwrap_or("");
+            let message_id = request.get("messageId").and_then(Value::as_str);
+            let mut core = shared.lock();
+            match core.dori_chat_send(text, message_id) {
+                Ok(value) => value,
+                Err(error) => json!({ "type": "dori_chat_send", "ok": false, "error": error }),
+            }
+        }
+        "inbound_list" => {
+            let core = shared.lock();
+            let mut value = json!({ "type": "inbound_list" });
+            if let Some(target) = value.as_object_mut() {
+                let snapshot = core.inbound.snapshot();
+                for (key, value) in snapshot.as_object().into_iter().flatten() {
+                    target.insert(key.clone(), value.clone());
+                }
+            }
+            value
+        }
+        "inbound_sync_dori" => {
+            let limit = request.get("limit").and_then(Value::as_u64).map(|n| n as usize);
+            let mut core = shared.lock();
+            match core.inbound.sync_dori_inbound(limit) {
+                Ok(mut value) => {
+                    core.broadcast_inbound();
+                    value["type"] = json!("inbound_sync");
+                    value["ok"] = json!(true);
+                    value
+                }
+                Err(error) => json!({ "type": "inbound_sync", "ok": false, "error": error }),
+            }
+        }
+        "inbound_add" => {
+            let mut core = shared.lock();
+            match core.inbound.add(request) {
+                Ok((item, duplicate)) => {
+                    core.broadcast_inbound();
+                    let snapshot = core.inbound.snapshot();
+                    json!({
+                        "type": "inbound_result",
+                        "ok": true,
+                        "duplicate": duplicate,
+                        "item": item,
+                        "inbound": snapshot["inbound"],
+                        "unread": snapshot["unread"],
+                    })
+                }
+                Err(error) => json!({ "type": "inbound_result", "ok": false, "error": error }),
+            }
+        }
+        "inbound_seen" => {
+            let id = request
+                .get("itemId")
+                .or_else(|| request.get("inboundId"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let mut core = shared.lock();
+            match core.inbound.mark_seen(id) {
+                Ok(item) => {
+                    core.broadcast_inbound();
+                    let snapshot = core.inbound.snapshot();
+                    json!({
+                        "type": "inbound_result",
+                        "ok": true,
+                        "item": item,
+                        "inbound": snapshot["inbound"],
+                        "unread": snapshot["unread"],
+                    })
+                }
+                Err(error) => json!({ "type": "inbound_result", "ok": false, "error": error }),
+            }
+        }
+        "inbound_ignore" => {
+            let id = request
+                .get("itemId")
+                .or_else(|| request.get("inboundId"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let mut core = shared.lock();
+            match core.inbound.mark_ignored(id) {
+                Ok(item) => {
+                    core.broadcast_inbound();
+                    let snapshot = core.inbound.snapshot();
+                    json!({
+                        "type": "inbound_result",
+                        "ok": true,
+                        "item": item,
+                        "inbound": snapshot["inbound"],
+                        "unread": snapshot["unread"],
+                    })
+                }
+                Err(error) => json!({ "type": "inbound_result", "ok": false, "error": error }),
+            }
+        }
+        "inbound_reply" => {
+            let id = request
+                .get("itemId")
+                .or_else(|| request.get("inboundId"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            let text = request.get("text").and_then(Value::as_str).unwrap_or("");
+            let action = request.get("action").and_then(Value::as_str).unwrap_or("reply");
+            shared.lock().answer_inbound(id, text, action)
+        }
+        "inbound_outbox" | "device_outbound" => {
+            let core = shared.lock();
+            json!({ "type": "inbound_outbox", "outbound": core.inbound.outbound() })
+        }
+        "device_send_message" => {
+            let device_id = request.get("deviceId").and_then(Value::as_str).unwrap_or("");
+            let text = request.get("text").and_then(Value::as_str).unwrap_or("");
+            let message_id = request
+                .get("messageId")
+                .and_then(Value::as_str)
+                .filter(|value| !value.trim().is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    format!("helmr-{}-{}", now_ms(), shared.lock().inbound.outbound().len() + 1)
+                });
+            let mut reply = json!({
+                "type": "device_message_result",
+                "deviceId": device_id,
+                "messageId": message_id,
+            });
+            if text.trim().is_empty() {
+                reply["ok"] = json!(false);
+                reply["error"] = json!("message text is empty");
+                reply
+            } else if text.chars().count() > inbound::MAX_TEXT_CHARS {
+                reply["ok"] = json!(false);
+                reply["error"] =
+                    json!(format!("message exceeds {} characters", inbound::MAX_TEXT_CHARS));
+                reply
+            } else {
+                let clean = inbound::sanitize_text(text, inbound::MAX_TEXT_CHARS);
+                let mut core = shared.lock();
+                match core.pairing.send_bot_message(device_id, &message_id, &clean) {
+                    Ok(()) => {
+                        core.inbound.record_outbound(json!({
+                            "kind": "paired-message",
+                            "deviceId": device_id,
+                            "messageId": message_id,
+                            "text": clean,
+                            "status": "sent",
+                        }));
+                        reply["ok"] = json!(true);
+                        reply
+                    }
+                    Err(error) => {
+                        reply["ok"] = json!(false);
+                        reply["error"] = json!(error);
+                        reply
+                    }
+                }
+            }
+        }
+        "remote_status" => match remote_status::read_remote_status() {
+            Ok(status) => status,
+            Err(message) => json!({ "type": "error", "message": message }),
+        },
+        "pair_status" => shared.lock().pairing.status(),
+        "pair_start" => {
+            let pairing = shared.lock().pairing.clone();
+            let ttl = request.get("ttlSecs").and_then(Value::as_u64);
+            match pairing.start_accept(ttl) {
+                Ok(status) => status,
+                Err(message) => json!({ "type": "error", "message": message }),
+            }
+        }
+        "pair_cancel" => shared.lock().pairing.cancel(),
+        "pair_discover" => {
+            let pairing = shared.lock().pairing.clone();
+            let timeout = request.get("timeoutMs").and_then(Value::as_u64);
+            pairing.discover(timeout)
+        }
+        "pair_connect" => {
+            let pairing = shared.lock().pairing.clone();
+            let address = request.get("address").and_then(Value::as_str).unwrap_or("");
+            let code = request.get("code").and_then(Value::as_str).unwrap_or("");
+            let name = request.get("name").and_then(Value::as_str);
+            match pairing.connect(address, code, name) {
+                Ok(status) => status,
+                Err(message) => json!({ "type": "error", "message": message }),
+            }
+        }
+        "pair_approve" => shared.lock().pairing.approve(),
+        "pair_reject" => shared.lock().pairing.reject(),
+        "devices_list" => shared.lock().pairing.devices_list(),
+        "device_status" => {
+            let pairing = shared.lock().pairing.clone();
+            let ping = request.get("ping").and_then(Value::as_bool).unwrap_or(false);
+            pairing.device_status(ping)
+        }
+        "device_unpair" => {
+            let pairing = shared.lock().pairing.clone();
+            let device_id = request
+                .get("deviceId")
+                .or_else(|| request.get("id"))
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            pairing.unpair(device_id)
+        }
+        "workspace_list_entries" => {
+            let root = match request_root_or_error(shared, request) {
+                Ok(root) => root,
+                Err(error) => return Some(error),
+            };
+            let directory = request.get("directoryPath").and_then(Value::as_str).unwrap_or("");
+            workspace::list_entries(&root, directory)
+        }
+        "workspace_read_file" => {
+            let root = match request_root_or_error(shared, request) {
+                Ok(root) => root,
+                Err(error) => return Some(error),
+            };
+            let relative = request.get("relativePath").and_then(Value::as_str).unwrap_or("");
+            workspace::read_file(&root, relative)
+        }
+        "workspace_search_entries" => {
+            let root = match request_root_or_error(shared, request) {
+                Ok(root) => root,
+                Err(error) => return Some(error),
+            };
+            let query = request.get("query").and_then(Value::as_str).unwrap_or("");
+            let limit = request.get("limit").and_then(Value::as_u64).unwrap_or(50) as usize;
+            workspace::search_entries(&root, query, limit)
+        }
+        "workspace_search_contents" => {
+            let root = match request_root_or_error(shared, request) {
+                Ok(root) => root,
+                Err(error) => return Some(error),
+            };
+            let query = request.get("query").and_then(Value::as_str).unwrap_or("");
+            let limit = request.get("limit").and_then(Value::as_u64).unwrap_or(100) as usize;
+            let case_sensitive =
+                request.get("caseSensitive").and_then(Value::as_bool).unwrap_or(false);
+            let whole_word = request.get("wholeWord").and_then(Value::as_bool).unwrap_or(false);
+            let use_regex = request.get("useRegex").and_then(Value::as_bool).unwrap_or(false);
+            workspace::search_contents(&root, query, limit, case_sensitive, whole_word, use_regex)
+        }
+        "workspace_write_file" => {
+            let root = match request_root_or_error(shared, request) {
+                Ok(root) => root,
+                Err(error) => return Some(error),
+            };
+            let relative = request.get("relativePath").and_then(Value::as_str).unwrap_or("");
+            let contents = request.get("contents").and_then(Value::as_str).unwrap_or("");
+            let revisions: Option<Vec<String>> = request
+                .get("ifRevisions")
+                .and_then(Value::as_array)
+                .map(|items| items.iter().filter_map(Value::as_str).map(str::to_string).collect());
+            workspace::write_file(&root, relative, contents, revisions.as_deref())
+        }
+        "terminal_attach" => {
+            let thread_id = request.get("threadId").and_then(Value::as_str).unwrap_or("");
+            let terminal_id = request.get("terminalId").and_then(Value::as_str).unwrap_or("");
+            let cols = request.get("cols").and_then(Value::as_u64).unwrap_or(80) as u16;
+            let rows = request.get("rows").and_then(Value::as_u64).unwrap_or(24) as u16;
+            let restart =
+                request.get("restartIfNotRunning").and_then(Value::as_bool).unwrap_or(true);
+            let resume = request.get("resume").and_then(Value::as_bool).unwrap_or(false);
+            let after_sequence = request.get("afterSequence").and_then(Value::as_u64);
+            let expected_generation = request.get("sessionGeneration").and_then(Value::as_str);
+            let max_history_bytes =
+                request.get("maxHistoryBytes").and_then(Value::as_u64).map(|v| v as usize);
+            let root = match request_root_or_error(shared, request) {
+                Ok(root) => root,
+                Err(error) => return Some(error),
+            };
+            let mut terminals =
+                shared.terminals.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            match terminals.attach(
+                thread_id,
+                terminal_id,
+                cols,
+                rows,
+                &root,
+                restart,
+                resume,
+                after_sequence,
+                expected_generation,
+                max_history_bytes,
+            ) {
+                Ok(event) => json!({ "type": "terminal_attach", "event": event }),
+                Err(message) => json!({ "type": "error", "message": message }),
+            }
+        }
+        "terminal_list" => {
+            let terminals =
+                shared.terminals.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            json!({ "type": "terminal_list", "terminals": terminals.list() })
+        }
+        "terminal_write" => {
+            let thread_id = request.get("threadId").and_then(Value::as_str).unwrap_or("");
+            let terminal_id = request.get("terminalId").and_then(Value::as_str).unwrap_or("");
+            let data = request.get("data").and_then(Value::as_str).unwrap_or("");
+            let terminals =
+                shared.terminals.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            match terminals.write(thread_id, terminal_id, data) {
+                Ok(()) => json!({ "type": "terminal_write", "ok": true }),
+                Err(message) => json!({ "type": "error", "message": message }),
+            }
+        }
+        "terminal_resize" => {
+            let thread_id = request.get("threadId").and_then(Value::as_str).unwrap_or("");
+            let terminal_id = request.get("terminalId").and_then(Value::as_str).unwrap_or("");
+            let cols = request.get("cols").and_then(Value::as_u64).unwrap_or(80) as u16;
+            let rows = request.get("rows").and_then(Value::as_u64).unwrap_or(24) as u16;
+            let terminals =
+                shared.terminals.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            match terminals.resize(thread_id, terminal_id, cols, rows) {
+                Ok(()) => json!({ "type": "terminal_resize", "ok": true }),
+                Err(message) => json!({ "type": "error", "message": message }),
+            }
+        }
+        "terminal_close" => {
+            let thread_id = request.get("threadId").and_then(Value::as_str).unwrap_or("");
+            let terminal_id = request.get("terminalId").and_then(Value::as_str).unwrap_or("");
+            let mut terminals =
+                shared.terminals.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _ = terminals.close(thread_id, terminal_id);
+            json!({ "type": "terminal_close", "ok": true })
+        }
+        "git_stage" | "git_unstage" | "git_branch_commits" | "git_run_action" | "git_init" => {
+            let root = match request_root_or_error(shared, request) {
+                Ok(root) => root,
+                Err(error) => return Some(error),
+            };
+            match kind {
+                "git_stage" => git_support::stage_files(&root, request),
+                "git_unstage" => git_support::unstage_files(&root, request),
+                "git_branch_commits" => git_support::branch_commits(&root, request),
+                "git_run_action" => git_support::run_stacked_action(&root, request),
+                _ => git_support::init_repo(&root, request),
+            }
+        }
+        "github_pr_list"
+        | "github_pr_view"
+        | "github_pr_file_contents"
+        | "github_pr_diff"
+        | "github_issue_list"
+        | "github_issue_detail"
+        | "github_issue_comments" => {
+            let projects = {
+                let core = shared.lock();
+                core.projects.clone()
+            };
+            let mut request = request.clone();
+            if kind == "github_issue_comments" {
+                request["type"] = json!("github_issue_detail");
+            }
+            github::handle(&projects, &request)
+        }
+        "git_status" => {
+            let root = match request_root_or_error(shared, request) {
+                Ok(root) => root,
+                Err(error) => return Some(error),
+            };
+            match git_support::status_with_remote(&root) {
+                Ok((local, remote)) => {
+                    json!({ "type": "vcs_status", "local": local, "remote": remote })
+                }
+                Err(message) => json!({ "type": "error", "message": message }),
+            }
+        }
+        "git_diff_preview" => {
+            let root = match request_root_or_error(shared, request) {
+                Ok(root) => root,
+                Err(error) => return Some(error),
+            };
+            git_support::diff_preview(&root, request)
+        }
+        "git_file_contents" => {
+            let root = match request_root_or_error(shared, request) {
+                Ok(root) => root,
+                Err(error) => return Some(error),
+            };
+            git_support::diff_file_contents(&root, request)
+        }
+        "git_list_refs" => {
+            let root = match request_root_or_error(shared, request) {
+                Ok(root) => root,
+                Err(error) => return Some(error),
+            };
+            worktree::ref_listing(&root, &root)
+        }
+        "provider_catalog" => shared.lock().catalog_response(),
+        "update_settings" => {
+            let patch = request.get("patch").cloned().unwrap_or(Value::Null);
+            let mut core = shared.lock();
+            let mut changed = false;
+            if let Some(selection) =
+                patch.get("defaultModelSelection").filter(|value| value.is_object())
+            {
+                let provider =
+                    selection.get("instanceId").and_then(Value::as_str).unwrap_or("").trim();
+                let model = selection.get("model").and_then(Value::as_str).unwrap_or("").trim();
+                if !provider.is_empty() && !model.is_empty() {
+                    core.host_provider = provider.to_string();
+                    core.host_model = model.to_string();
+                    changed = true;
+                }
+            }
+            if let Some(mode) = patch.get("defaultRuntimeMode").and_then(Value::as_str) {
+                if matches!(
+                    mode,
+                    "approval-required" | "auto-accept-edits" | "auto" | "full-access"
+                ) {
+                    core.host_runtime_mode = mode.to_string();
+                    changed = true;
+                }
+            }
+            if let Some(mode) = patch.get("defaultThreadEnvMode").and_then(Value::as_str)
+                && matches!(mode, "local" | "worktree")
+            {
+                core.default_thread_env_mode = mode.to_string();
+                changed = true;
+            }
+            let mut projects_changed = false;
+            if let Some(overrides) =
+                patch.get("projectSettingsOverrides").and_then(Value::as_object)
+            {
+                for (project_id, value) in overrides {
+                    if !core.projects.iter().any(|p| &p.id == project_id) {
+                        continue;
+                    }
+                    let patch = if value.is_null() {
+                        json!({
+                            "defaultThreadEnvMode": null,
+                            "defaultModelSelection": null,
+                            "defaultRuntimeMode": null,
+                        })
+                    } else {
+                        let mut patch = serde_json::Map::new();
+                        for key in
+                            ["defaultThreadEnvMode", "defaultModelSelection", "defaultRuntimeMode"]
+                        {
+                            if let Some(entry) = value.get(key) {
+                                patch.insert(key.to_string(), entry.clone());
+                            }
+                        }
+                        Value::Object(patch)
+                    };
+                    if patch.as_object().is_some_and(|entry| !entry.is_empty()) {
+                        match projects::update_project(&mut core.projects, project_id, &patch) {
+                            Ok(()) => projects_changed = true,
+                            Err(error) => eprintln!(
+                                "helmr-host: rejected project settings for {project_id}: {error}"
+                            ),
+                        }
+                    }
+                }
+            }
+            if projects_changed {
+                if let Err(error) = projects::persist(&core.opts.state_dir, &core.projects) {
+                    eprintln!("helmr-host: could not persist project settings overrides: {error}");
+                } else {
+                    eprintln!("helmr-host: project settings overrides updated");
+                }
+            }
+            if changed {
+                core.persist_host_settings();
+                eprintln!(
+                    "helmr-host: settings updated provider={} model={} runtimeMode={} permissionPreset={} defaultThreadEnvMode={}",
+                    core.host_provider,
+                    core.host_model,
+                    core.host_runtime_mode,
+                    core.current_permission_preset(),
+                    core.default_thread_env_mode
+                );
+            }
+            json!({
+                "type": "host_settings",
+                "changed": changed || projects_changed,
+                "provider": core.host_provider,
+                "model": core.host_model,
+                "runtimeMode": core.host_runtime_mode,
+                "permissionPreset": core.current_permission_preset(),
+                "defaultThreadEnvMode": core.default_thread_env_mode,
+                "projectSettingsOverrides": core.project_settings_overrides(),
+            })
+        }
+        "update_thread_settings" => {
+            let thread_id = request.get("threadId").and_then(Value::as_str).unwrap_or("");
+            let mut core = shared.lock();
+            let Some(index) = core.thread_index(thread_id) else {
+                return Some(json!({
+                    "id": request.get("id").cloned().unwrap_or(Value::Null),
+                    "type": "error",
+                    "message": format!("unknown thread: {thread_id}"),
+                }));
+            };
+            if let Some(provider) = request
+                .get("provider")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                core.threads[index].provider = Some(provider.to_string());
+            }
+            if let Some(model) = request
+                .get("model")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                core.threads[index].model = Some(model.to_string());
+            }
+            if let Some(mode) = request
+                .get("runtimeMode")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty())
+            {
+                core.threads[index].runtime_mode = Some(mode.to_string());
+            }
+            core.threads[index].updated_at = now_ms();
+            let detail = core.threads[index].detail();
+            core.persist();
+            core.broadcast_threads();
+            json!({ "type": "thread", "thread": detail })
+        }
+        "queue_edit" | "queue_cancel" | "queue_promote" | "queue_reorder" | "queue_resume" => {
+            let thread_id = request.get("threadId").and_then(Value::as_str).unwrap_or("");
+            let message_id = request.get("messageId").and_then(Value::as_str).unwrap_or("");
+            let result = match kind {
+                "queue_edit" => {
+                    let text = request.get("text").and_then(Value::as_str).unwrap_or("");
+                    let attachments = request.get("attachments").and_then(Value::as_array);
+                    let provider = request.get("provider").and_then(Value::as_str);
+                    let model = request.get("model").and_then(Value::as_str);
+                    shared.queue_edit(
+                        thread_id,
+                        message_id,
+                        text,
+                        attachments.map(Vec::as_slice),
+                        provider,
+                        model,
+                    )
+                }
+                "queue_cancel" => shared.queue_cancel(thread_id, message_id),
+                "queue_promote" => shared.queue_promote(thread_id, message_id),
+                "queue_resume" => shared.queue_resume(thread_id),
+                _ => {
+                    let before = request.get("beforeMessageId").and_then(Value::as_str);
+                    shared.queue_reorder(thread_id, message_id, before)
+                }
+            };
+            match result {
+                Ok(reply) => reply,
+                Err(message) => json!({
+                    "type": "queue_op_result",
+                    "ok": false,
+                    "error": message,
+                    "queued": shared.lock().queued_public(thread_id),
+                }),
+            }
+        }
+        "attachment_put" => {
+            let core = shared.lock();
+            match core.attachment_put(request) {
+                Ok(reply) => reply,
+                Err(message) => {
+                    json!({ "type": "attachment_error", "ok": false, "error": message })
+                }
+            }
+        }
+        "attachment_get" => {
+            let core = shared.lock();
+            let id = request.get("attachmentId").and_then(Value::as_str).unwrap_or("");
+            match core.attachment_get(id) {
+                Ok(reply) => reply,
+                Err(message) => {
+                    json!({ "type": "attachment_error", "ok": false, "error": message })
+                }
+            }
+        }
+        "attachment_delete" => {
+            let core = shared.lock();
+            let id = request.get("attachmentId").and_then(Value::as_str).unwrap_or("");
+            match core.attachment_delete(id) {
+                Ok(()) => json!({ "ok": true, "attachmentId": id }),
+                Err(message) => {
+                    json!({ "type": "attachment_error", "ok": false, "error": message })
+                }
+            }
+        }
+        "send" => {
+            let thread_id = request.get("threadId").and_then(Value::as_str).unwrap_or("");
+            let text = request.get("text").and_then(Value::as_str).unwrap_or("");
+            let mode = request.get("mode").and_then(Value::as_str).unwrap_or("prompt");
+            let attachments =
+                request.get("attachments").and_then(Value::as_array).cloned().unwrap_or_default();
+            let message_id = request
+                .get("messageId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string);
+            let nonempty = |key: &str| {
+                request
+                    .get(key)
+                    .and_then(Value::as_str)
+                    .map(str::trim)
+                    .filter(|value| !value.is_empty())
+                    .map(str::to_string)
+            };
+            let provider = nonempty("provider");
+            let model = nonempty("model");
+            let runtime_mode = nonempty("runtimeMode");
+            if thread_id == inbound::DORI_BOT_THREAD {
+                let mut core = shared.lock();
+                match core.dori_chat_send(text, message_id.as_deref()) {
+                    Ok(_) => json!({ "type": "send_result", "ok": true }),
+                    Err(message) => {
+                        json!({ "type": "send_result", "ok": false, "error": message })
+                    }
+                }
+            } else {
+                match shared.send(
+                    thread_id,
+                    text,
+                    mode,
+                    message_id,
+                    provider,
+                    model,
+                    runtime_mode,
+                    &attachments,
+                ) {
+                    Ok(()) => json!({ "type": "send_result", "ok": true }),
+                    Err(message) => {
+                        json!({ "type": "send_result", "ok": false, "error": message })
+                    }
+                }
+            }
+        }
+        "rename_thread" => {
+            let thread_id = request.get("threadId").and_then(Value::as_str).unwrap_or("");
+            let title =
+                request.get("title").and_then(Value::as_str).unwrap_or("").trim().to_string();
+            if title.is_empty() {
+                json!({ "type": "error", "message": "a rename needs a non-empty title" })
+            } else {
+                let mut core = shared.lock();
+                let Some(index) = core.thread_index(thread_id) else {
+                    return Some(json!({
+                        "id": request.get("id").cloned().unwrap_or(Value::Null),
+                        "type": "error",
+                        "message": format!("unknown thread: {thread_id}"),
+                    }));
+                };
+                core.threads[index].title = title;
+                core.threads[index].updated_at = now_ms();
+                let detail = core.threads[index].detail();
+                core.persist();
+                core.broadcast_threads();
+                json!({ "type": "thread", "thread": detail })
+            }
+        }
+        "archive_thread" | "unarchive_thread" => {
+            let thread_id = request.get("threadId").and_then(Value::as_str).unwrap_or("");
+            let archive = kind == "archive_thread";
+            let mut core = shared.lock();
+            let Some(index) = core.thread_index(thread_id) else {
+                return Some(json!({
+                    "id": request.get("id").cloned().unwrap_or(Value::Null),
+                    "type": "error",
+                    "message": format!("unknown thread: {thread_id}"),
+                }));
+            };
+            if archive && core.threads[index].running {
+                json!({ "type": "error", "message": "cannot archive a running thread" })
+            } else {
+                core.threads[index].archived_at = archive.then(now_ms);
+                core.threads[index].updated_at = now_ms();
+                let detail = core.threads[index].detail();
+                core.persist();
+                core.broadcast_threads();
+                json!({ "type": "thread", "thread": detail })
+            }
+        }
+        "delete_thread" => {
+            let thread_id = request.get("threadId").and_then(Value::as_str).unwrap_or("");
+            let mut core = shared.lock();
+            let Some(index) = core.thread_index(thread_id) else {
+                return Some(json!({
+                    "id": request.get("id").cloned().unwrap_or(Value::Null),
+                    "type": "error",
+                    "message": format!("unknown thread: {thread_id}"),
+                }));
+            };
+            if core.threads[index].running {
+                json!({ "type": "error", "message": "cannot delete a running thread" })
+            } else {
+                if core.omo_thread_id.as_deref() == Some(thread_id) {
+                    core.stop_omo_process();
+                }
+                let removed = core.threads.remove(index);
+                let shared_worktree = removed.worktree_path.as_deref().is_some_and(|path| {
+                    core.threads.iter().any(|thread| thread.worktree_path.as_deref() == Some(path))
+                });
+                let cleanup = match (removed.worktree_path.as_deref(), shared_worktree) {
+                    (Some(_), true) => {
+                        json!({"removed": false, "reason": "shared_by_another_thread"})
+                    }
+                    (Some(path), false) => {
+                        let project_root = core
+                            .project_root_for(removed.project_id.as_deref())
+                            .map(|(root, _)| root)
+                            .unwrap_or_else(|| core.default_project_root());
+                        let result =
+                            worktree::cleanup_worktree(&project_root, &core.opts.state_dir, path);
+                        eprintln!(
+                            "helmr-host: thread delete id={thread_id} worktree cleanup={result}"
+                        );
+                        result
+                    }
+                    (None, _) => json!({"removed": false, "reason": "none"}),
+                };
+                let dir = core.omo_session_dir(&removed.id);
+                let sessions_root = core.opts.state_dir.join("sessions");
+                if dir.starts_with(&sessions_root)
+                    && let Err(error) = std::fs::remove_dir_all(&dir)
+                    && error.kind() != std::io::ErrorKind::NotFound
+                {
+                    eprintln!(
+                        "helmr-host: could not remove session dir {}: {error}",
+                        dir.display()
+                    );
+                }
+                core.persist();
+                core.broadcast_threads();
+                json!({ "type": "thread_deleted", "threadId": thread_id, "worktreeCleanup": cleanup })
+            }
+        }
+        "fork_thread" => {
+            let source_id = request.get("sourceThreadId").and_then(Value::as_str).unwrap_or("");
+            let target_id = request
+                .get("targetThreadId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| {
+                    let mut core = shared.lock();
+                    let id = format!("thr-{}", core.next_thread_id);
+                    core.next_thread_id += 1;
+                    id
+                });
+            let source_run = request
+                .get("sourceRunId")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .map(str::to_string);
+            let count = request.get("messageCount").and_then(Value::as_u64).map(|n| n as usize);
+            let title = request.get("title").and_then(Value::as_str).map(str::trim).unwrap_or("");
+            let mut core = shared.lock();
+            if let Some(index) = core.thread_index(&target_id) {
+                let detail = core.threads[index].detail();
+                return Some(json!({
+                    "id": request.get("id").cloned().unwrap_or(Value::Null),
+                    "type": "thread",
+                    "thread": detail,
+                }));
+            }
+            let Some(source_index) = core.thread_index(source_id) else {
+                return Some(json!({
+                    "id": request.get("id").cloned().unwrap_or(Value::Null),
+                    "type": "error",
+                    "message": format!("unknown thread: {source_id}"),
+                }));
+            };
+            let source = core.threads[source_index].clone();
+            let messages: Vec<Message> = match count {
+                Some(limit) => source.messages.iter().take(limit).cloned().collect(),
+                None => source.messages.clone(),
+            };
+            let full_head = count.is_none_or(|limit| limit >= source.messages.len());
+            let source_session_id =
+                source.omo_session_id.clone().unwrap_or_else(|| source.id.clone());
+            let mut target_session_id = target_id.clone();
+            let mut copied_session = false;
+            if full_head {
+                let source_dir = core.omo_session_dir(&source.id);
+                let target_dir = core.omo_session_dir(&target_id);
+                if source_dir.is_dir() {
+                    let _ = std::fs::remove_dir_all(&target_dir);
+                    match copy_session_dir(&source_dir, &target_dir, &source_session_id) {
+                        Ok(()) => {
+                            target_session_id = source_session_id.clone();
+                            copied_session = true;
+                        }
+                        Err(error) => eprintln!(
+                            "helmr-host: could not copy OmO session for fork {target_id}: {error}"
+                        ),
+                    }
+                }
+            }
+            eprintln!(
+                "helmr-host: forked {target_id} from {} fullHead={full_head} sessionCopied={copied_session}",
+                source.id
+            );
+            let title =
+                if title.is_empty() { format!("{} fork", source.title) } else { title.to_string() };
+            let omo_session_id = Some(target_session_id);
+            let thread = Thread {
+                id: target_id,
+                title,
+                updated_at: now_ms(),
+                messages,
+                running: false,
+                archived_at: None,
+                forked_from_thread_id: Some(source.id.clone()),
+                forked_from_run_id: source_run,
+                provider: source.provider.clone(),
+                model: source.model.clone(),
+                runtime_mode: source.runtime_mode.clone(),
+                omo_session_id,
+                project_id: source.project_id.clone(),
+                branch: source.branch.clone(),
+                worktree_path: source.worktree_path.clone(),
+                base_ref: source.base_ref.clone(),
+                queued: Vec::new(),
+            };
+            let detail = thread.detail();
+            core.threads.push(thread);
+            core.persist();
+            core.broadcast_threads();
+            json!({ "type": "thread", "thread": detail })
+        }
+        "stop" => {
+            let thread_id = request.get("threadId").and_then(Value::as_str).unwrap_or("");
+            let hold_queue = request.get("holdQueue").and_then(Value::as_bool).unwrap_or(false);
+            match shared.lock().stop_run(thread_id, hold_queue) {
+                Ok(()) => json!({ "type": "stop_result", "ok": true }),
+                Err(message) => json!({ "type": "stop_result", "ok": false, "error": message }),
+            }
+        }
+        "decide" => match shared.lock().decide(request) {
+            Ok(()) => json!({ "type": "decide_result", "ok": true }),
+            Err(message) => json!({ "type": "decide_result", "ok": false, "error": message }),
+        },
+        "shutdown" => {
+            shared.terminals.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).close_all();
+            let mut core = shared.lock();
+            core.pairing.shutdown();
+            if let Some(mut proc) = core.omo.take() {
+                let _ = proc.child.kill();
+                let _ = proc.child.wait();
+            }
+            json!({ "type": "shutdown_result", "ok": true })
+        }
+        other => json!({ "type": "error", "message": format!("unknown request type: {other}") }),
+    };
+    if let (Some(id), Some(object)) = (id, response.as_object_mut()) {
+        object.insert("id".into(), id);
+    }
+    Some(response)
+}
+
+fn main() {
+    let opts = match parse_args() {
+        Ok(opts) => opts,
+        Err(error) => {
+            eprintln!("helmr-host: {error}\n");
+            print_help();
+            std::process::exit(2);
+        }
+    };
+    if let Err(error) = std::fs::create_dir_all(&opts.state_dir) {
+        eprintln!("helmr-host: cannot create state dir {}: {error}", opts.state_dir.display());
+        std::process::exit(1);
+    }
+    let listener = match TcpListener::bind(&opts.addr) {
+        Ok(listener) => listener,
+        Err(error) => {
+            eprintln!("helmr-host: cannot bind {}: {error}", opts.addr);
+            std::process::exit(1);
+        }
+    };
+    let addr = listener.local_addr().expect("bound listener has a local address");
+    let exit_on_stdin_eof = opts.exit_on_stdin_eof;
+    let shared = Arc::new(Shared::new(opts));
+    {
+        let core = shared.lock();
+        let host_info = json!({
+            "addr": addr.to_string(),
+            "engine": core.engine,
+            "project": core.project_name,
+            "stateDir": core.opts.state_dir.display().to_string(),
+            "omoAgentDir": core.omo_agent_dir().display().to_string(),
+            "pid": std::process::id(),
+        });
+        let host_file = core.opts.state_dir.join("host.json");
+        let _ =
+            std::fs::write(&host_file, serde_json::to_vec_pretty(&host_info).unwrap_or_default());
+    }
+    let (engine, state_dir) = {
+        let core = shared.lock();
+        (core.engine, core.opts.state_dir.display().to_string())
+    };
+    println!("helmr-host listening on {} (tcp) engine={} state={}", addr, engine, state_dir);
+    let _ = std::io::stdout().flush();
+    if exit_on_stdin_eof {
+        let shared = Arc::clone(&shared);
+        std::thread::spawn(move || {
+            use std::io::Read;
+            let mut buf = [0u8; 64];
+            loop {
+                match std::io::stdin().read(&mut buf) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {}
+                }
+            }
+            shared.terminals.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).close_all();
+            if let Ok(mut core) = shared.core.lock() {
+                if let Some(mut proc) = core.omo.take() {
+                    let _ = proc.child.kill();
+                    let _ = proc.child.wait();
+                }
+            }
+            std::process::exit(0);
+        });
+    }
+    serve(shared, listener);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_options(name: &str) -> Options {
+        Options {
+            addr: DEFAULT_ADDR.into(),
+            state_dir: std::env::temp_dir()
+                .join(format!("helmr-host-test-{name}-{}", std::process::id())),
+            cwd: std::env::temp_dir(),
+            fixture: true,
+            omo_bin: "omo".into(),
+            omo_agent_dir: None,
+            provider: DEFAULT_PROVIDER.into(),
+            model: DEFAULT_MODEL.into(),
+            permission_preset: None,
+            exit_on_stdin_eof: false,
+            no_seed_thread: false,
+            dori_home: std::env::temp_dir()
+                .join(format!("helmr-host-test-dori-{name}-{}", std::process::id())),
+            dori_bin: "dori".into(),
+            dori_bridge_target: None,
+        }
+    }
+
+    #[test]
+    fn project_delete_removes_owned_threads_persists_registry_and_switches_default() {
+        let base = std::env::temp_dir().join(format!(
+            "helmr-host-project-delete-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let dir_a = base.join("workspace-a");
+        let dir_b = base.join("workspace-b");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        let mut opts = test_options("project-delete");
+        opts.state_dir = base.join("state");
+        opts.cwd = dir_a.clone();
+        opts.no_seed_thread = true;
+        let mut core = Core::new(opts);
+        core.projects[0].default_thread_env_mode = Some("worktree".into());
+        assert_eq!(
+            core.project_settings_overrides()["helmr-project"]["defaultThreadEnvMode"],
+            "worktree"
+        );
+        core.projects[0].default_thread_env_mode = None;
+        let second = projects::create_project(
+            &mut core.projects,
+            None,
+            Some("Workspace B"),
+            &dir_b.to_string_lossy(),
+        )
+        .unwrap();
+        let thread: Thread = serde_json::from_value(json!({
+            "id": "thr-del-1",
+            "title": "Owned thread",
+            "updated_at": 1,
+            "messages": [],
+            "running": false,
+            "project_id": "helmr-project"
+        }))
+        .unwrap();
+        core.threads.push(thread);
+        let reply = |core: &Core, ok: bool, project_id: Option<String>, message: Option<String>| {
+            json!({
+                "ok": ok,
+                "projectId": project_id,
+                "projects": core.projects.iter().map(project_summary).collect::<Vec<_>>(),
+                "message": message
+            })
+        };
+        let removed =
+            delete_project_now(&mut core, "helmr-project", &["thr-del-1".to_string()], &reply);
+        assert_eq!(removed["ok"], true);
+        assert_eq!(removed["removedThreadIds"], json!(["thr-del-1"]));
+        assert!(core.threads.is_empty());
+        assert_eq!(core.projects.len(), 1);
+        assert_eq!(core.projects[0].id, second);
+        assert_eq!(core.default_project_id, second);
+        assert!(dir_a.exists(), "project folder must be kept on disk");
+        let persisted: Vec<projects::Project> = serde_json::from_slice(
+            &std::fs::read(base.join("state").join("projects.json")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(persisted.len(), 1);
+        assert_eq!(persisted[0].id, second);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn runtime_modes_map_to_real_omo_presets() {
+        assert_eq!(preset_for_runtime_mode("approval-required"), "ask");
+        assert_eq!(preset_for_runtime_mode("auto-accept-edits"), "accept-edits");
+        assert_eq!(preset_for_runtime_mode("auto"), "auto");
+        assert_eq!(preset_for_runtime_mode("full-access"), "full-access");
+        assert_eq!(runtime_mode_for_preset("ask"), "approval-required");
+        assert_eq!(runtime_mode_for_preset("read-only"), "approval-required");
+        assert_eq!(runtime_mode_for_preset("accept-edits"), "auto-accept-edits");
+    }
+
+    #[test]
+    fn thread_settings_default_from_old_threads_json() {
+        let legacy: Thread = serde_json::from_str(
+            r#"{"id":"thr-1","title":"Old","updated_at":1,"messages":[],"running":false}"#,
+        )
+        .unwrap();
+        assert!(legacy.provider.is_none());
+        assert!(legacy.model.is_none());
+        assert!(legacy.runtime_mode.is_none());
+    }
+
+    #[test]
+    fn assistant_text_joins_text_blocks_and_ignores_thinking() {
+        let message = json!({
+            "role": "assistant",
+            "content": [
+                { "type": "thinking", "thinking": "hidden" },
+                { "type": "text", "text": "PO" },
+                { "type": "text", "text": "NG" }
+            ]
+        });
+        assert_eq!(assistant_text(&message), "PONG");
+    }
+
+    #[test]
+    fn assistant_text_accepts_a_plain_string() {
+        assert_eq!(assistant_text(&json!({ "content": "hello" })), "hello");
+    }
+
+    #[test]
+    fn thread_title_comes_from_the_first_message() {
+        let opts = test_options("title");
+        let mut core = Core::new(opts);
+        let index = core.thread_index("thr-1").expect("seeded thread");
+        core.apply_user_message(index, "  Explain   the plan  ");
+        assert_eq!(core.threads[index].title, "Explain the plan");
+        assert!(core.threads[index].running);
+        assert_eq!(core.threads[index].messages.len(), 1);
+        core.active_thread = Some("thr-1".into());
+        core.active_run = true;
+        core.finish_run("completed");
+        assert!(!core.threads[index].running);
+        let _ = std::fs::remove_dir_all(&core.opts.state_dir);
+    }
+
+    #[test]
+    fn no_seed_starts_with_no_threads() {
+        let mut opts = test_options("no-seed");
+        opts.no_seed_thread = true;
+        let core = Core::new(opts);
+        assert!(core.threads.is_empty());
+        let _ = std::fs::remove_dir_all(&core.opts.state_dir);
+    }
+
+    #[test]
+    fn project_settings_overrides_persist_and_feed_new_threads() {
+        let base = std::env::temp_dir().join(format!(
+            "helmr-host-project-defaults-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let workspace = base.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut opts = test_options("project-defaults");
+        opts.state_dir = base.join("state");
+        opts.cwd = workspace.clone();
+        opts.no_seed_thread = true;
+        let shared = Arc::new(Shared::new(opts));
+        let reply = dispatch(
+            &shared,
+            &json!({
+                "type": "update_settings",
+                "patch": {
+                    "projectSettingsOverrides": {
+                        "helmr-project": {
+                            "defaultModelSelection": {"instanceId":"project-provider","model":"project-model"},
+                            "defaultRuntimeMode": "auto"
+                        }
+                    }
+                }
+            }),
+        )
+        .unwrap();
+        assert_eq!(
+            reply["projectSettingsOverrides"]["helmr-project"]["defaultModelSelection"]["model"],
+            "project-model"
+        );
+        let persisted_projects: Vec<projects::Project> = serde_json::from_slice(
+            &std::fs::read(base.join("state").join("projects.json")).unwrap(),
+        )
+        .unwrap();
+        let project =
+            persisted_projects.iter().find(|project| project.id == "helmr-project").unwrap();
+        assert_eq!(project.default_provider.as_deref(), Some("project-provider"));
+        assert_eq!(project.default_model.as_deref(), Some("project-model"));
+        assert_eq!(project.default_runtime_mode.as_deref(), Some("auto"));
+        let created = dispatch(
+            &shared,
+            &json!({"type": "create_thread", "threadId": "thr-defaults", "title": "Defaults"}),
+        )
+        .unwrap();
+        assert_eq!(created["thread"]["provider"], "project-provider");
+        assert_eq!(created["thread"]["model"], "project-model");
+        assert_eq!(created["thread"]["runtimeMode"], "auto");
+        // A fresh host loading the same state still uses the persisted project defaults.
+        let mut opts2 = test_options("project-defaults-reload");
+        opts2.state_dir = base.join("state");
+        opts2.cwd = workspace;
+        opts2.no_seed_thread = true;
+        let reloaded = Arc::new(Shared::new(opts2));
+        let created = dispatch(
+            &reloaded,
+            &json!({"type": "create_thread", "threadId": "thr-after-restart", "title": "After"}),
+        )
+        .unwrap();
+        assert_eq!(created["thread"]["model"], "project-model");
+        assert_eq!(created["thread"]["runtimeMode"], "auto");
+        let cleared = dispatch(
+            &reloaded,
+            &json!({
+                "type": "update_settings",
+                "patch": {"projectSettingsOverrides": {"helmr-project": null}}
+            }),
+        )
+        .unwrap();
+        assert!(cleared["projectSettingsOverrides"].get("helmr-project").is_none());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn local_queue_keeps_per_item_settings_held_state_and_durability() {
+        let base = std::env::temp_dir().join(format!(
+            "helmr-host-local-queue-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let workspace = base.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut opts = test_options("local-queue");
+        opts.state_dir = base.join("state");
+        opts.cwd = workspace.clone();
+        opts.no_seed_thread = true;
+        let shared = Arc::new(Shared::new(opts));
+        let created = dispatch(
+            &shared,
+            &json!({"type": "create_thread", "threadId": "thr-q", "title": "Queue"}),
+        )
+        .unwrap();
+        assert_eq!(created["thread"]["id"], "thr-q");
+        {
+            let mut core = shared.lock();
+            core.engine = "omo";
+            core.active_thread = Some("thr-q".into());
+            core.active_run = true;
+            core.run_seq = 1;
+            core.active_run_seq = 1;
+            if let Some(index) = core.thread_index("thr-q") {
+                core.threads[index].running = true;
+            }
+        }
+        shared
+            .send(
+                "thr-q",
+                "ONE",
+                "follow_up",
+                Some("m1".into()),
+                Some("p-one".into()),
+                Some("model-one".into()),
+                Some("auto".into()),
+                &[],
+            )
+            .unwrap();
+        shared
+            .send(
+                "thr-q",
+                "TWO",
+                "follow_up",
+                Some("m2".into()),
+                Some("p-two".into()),
+                Some("model-two".into()),
+                Some("approval-required".into()),
+                &[],
+            )
+            .unwrap();
+        {
+            let core = shared.lock();
+            let queued = &core.threads[core.thread_index("thr-q").unwrap()].queued;
+            assert_eq!(queued.len(), 2);
+            assert_eq!(queued[0].message_id, "m1");
+            assert_eq!(queued[0].model.as_deref(), Some("model-one"));
+            assert_eq!(queued[0].runtime_mode.as_deref(), Some("auto"));
+            assert_eq!(queued[1].model.as_deref(), Some("model-two"));
+        }
+        let edited = shared
+            .queue_edit("thr-q", "m1", "ONE edited", None, Some("p-new"), Some("model-new"))
+            .unwrap();
+        assert_eq!(edited["ok"], true);
+        assert_eq!(edited["queued"][0]["text"], "ONE edited");
+        assert_eq!(edited["queued"][0]["model"], "model-new");
+        let reordered = shared.queue_reorder("thr-q", "m2", Some("m1")).unwrap();
+        assert_eq!(reordered["queued"][0]["messageId"], "m2");
+        assert_eq!(reordered["queued"][1]["messageId"], "m1");
+        shared.lock().stop_run("thr-q", true).unwrap();
+        {
+            let core = shared.lock();
+            assert!(!core.active_run);
+            let queued = &core.threads[core.thread_index("thr-q").unwrap()].queued;
+            assert_eq!(queued.len(), 2);
+            assert!(queued.iter().all(|entry| entry.held));
+            assert!(queued.iter().all(|entry| entry.public_json()["queueHeld"] == true));
+        }
+        let persisted: Value = serde_json::from_slice(
+            &std::fs::read(base.join("state").join("threads.json")).unwrap(),
+        )
+        .unwrap();
+        let saved_queue = persisted[0]["queued"].as_array().unwrap();
+        assert_eq!(saved_queue.len(), 2);
+        assert_eq!(saved_queue[0]["held"], true);
+        let mut opts2 = test_options("local-queue-reload");
+        opts2.state_dir = base.join("state");
+        opts2.cwd = workspace;
+        opts2.no_seed_thread = true;
+        opts2.omo_bin = "definitely-missing-helmr-omo".into();
+        let reloaded = Arc::new(Shared::new(opts2));
+        {
+            let mut core = reloaded.lock();
+            core.engine = "omo";
+            let index = core.thread_index("thr-q").unwrap();
+            let queued = &core.threads[index].queued;
+            assert_eq!(queued.len(), 2, "held queue survives a host restart");
+            assert!(queued.iter().all(|entry| entry.held));
+        }
+        assert!(reloaded.queue_resume("thr-q").is_err());
+        {
+            let core = reloaded.lock();
+            let queued = &core.threads[core.thread_index("thr-q").unwrap()].queued;
+            assert_eq!(queued.len(), 2, "failed resume restores the held queue");
+            assert!(queued.iter().all(|entry| entry.held));
+        }
+        let cancelled = reloaded.queue_cancel("thr-q", "m2").unwrap();
+        assert_eq!(cancelled["queued"].as_array().unwrap().len(), 1);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn stop_without_a_running_turn_is_a_noop() {
+        let mut core = Core::new(test_options("stop"));
+        assert!(core.stop_run("thr-1", false).is_ok());
+        assert!(core.stop_run("missing", false).is_err());
+        let _ = std::fs::remove_dir_all(&core.opts.state_dir);
+    }
+
+    #[test]
+    fn streamed_deltas_build_one_assistant_message() {
+        let mut core = Core::new(test_options("stream"));
+        let index = core.thread_index("thr-1").expect("seeded thread");
+        core.apply_user_message(index, "hi");
+        core.active_thread = Some("thr-1".into());
+        core.active_run = true;
+        core.append_assistant_delta("PO");
+        core.append_assistant_delta("NG");
+        assert_eq!(core.threads[index].messages.len(), 2);
+        assert_eq!(core.threads[index].messages[1].text, "PONG");
+        core.finalize_assistant("PONG");
+        assert_eq!(core.threads[index].messages.len(), 2);
+        core.finish_run("completed");
+        assert!(!core.threads[index].running);
+        let _ = std::fs::remove_dir_all(&core.opts.state_dir);
+    }
+
+    #[test]
+    fn late_idle_from_the_previous_turn_does_not_end_a_new_turn() {
+        let mut core = Core::new(test_options("stale"));
+        core.engine = "omo";
+        let index = core.thread_index("thr-1").expect("seeded thread");
+        core.apply_user_message(index, "first");
+        core.active_thread = Some("thr-1".into());
+        core.active_run = true;
+        core.engine_started = false;
+        core.on_omo_value(&json!({ "type": "agent_start", "runId": "r1" }));
+        core.on_omo_value(&json!({ "type": "agent_settled" }));
+        assert!(!core.active_run);
+
+        // The next prompt is sent before the previous turn's trailing `agent_idle` arrives.
+        core.apply_user_message(index, "second");
+        core.active_thread = Some("thr-1".into());
+        core.active_run = true;
+        core.engine_started = false;
+        core.on_omo_value(&json!({ "type": "agent_idle" }));
+        assert!(core.active_run, "stale idle must not finish the new turn");
+        core.on_omo_value(&json!({ "type": "agent_start", "runId": "r2" }));
+        assert!(core.engine_started);
+        core.on_omo_value(&json!({ "type": "agent_idle" }));
+        assert!(!core.active_run);
+        let _ = std::fs::remove_dir_all(&core.opts.state_dir);
+    }
+
+    #[test]
+    fn late_abort_response_does_not_end_a_new_turn() {
+        let mut core = Core::new(test_options("stale-abort"));
+        core.engine = "omo";
+        let index = core.thread_index("thr-1").expect("seeded thread");
+        core.apply_user_message(index, "first");
+        core.active_thread = Some("thr-1".into());
+        core.active_run = true;
+        core.run_seq = 1;
+        core.active_run_seq = 1;
+        core.stopping_run_seq = Some(1);
+        core.on_omo_value(&json!({ "type": "agent_end", "aborted": true }));
+        assert!(!core.active_run);
+
+        core.apply_user_message(index, "second");
+        core.active_thread = Some("thr-1".into());
+        core.active_run = true;
+        core.run_seq = 2;
+        core.active_run_seq = 2;
+        core.stopping_run_seq = None;
+        core.engine_started = false;
+        core.on_omo_value(&json!({ "type": "response", "command": "abort", "success": true }));
+        assert!(core.active_run, "the previous run's abort answer must not end the new turn");
+        let _ = std::fs::remove_dir_all(&core.opts.state_dir);
+    }
+    #[test]
+    fn session_storage_key_is_safe_and_stable() {
+        assert_eq!(session_storage_key("thr-A_1"), "thr-A_1");
+        let unsafe_key = session_storage_key("../evil:name");
+        assert_eq!(unsafe_key, session_storage_key("../evil:name"));
+        assert!(
+            !unsafe_key.contains('/') && !unsafe_key.contains('\\') && !unsafe_key.contains(':')
+        );
+        assert!(!session_storage_key("").is_empty());
+    }
+
+    #[test]
+    fn copy_session_dir_carries_only_session_files() {
+        let base = std::env::temp_dir().join(format!("helmr-host-copy-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let source = base.join("source");
+        let target = base.join("target");
+        std::fs::create_dir_all(source.join("2026-01-01T00-00-00-000Z_thr-s-artifacts")).unwrap();
+        std::fs::write(source.join("2026-01-01T00-00-00-000Z_thr-s.jsonl"), "jsonl").unwrap();
+        std::fs::write(
+            source.join("2026-01-01T00-00-00-000Z_thr-s-artifacts").join("note.txt"),
+            "artifact",
+        )
+        .unwrap();
+        std::fs::write(source.join("session-holders"), "unrelated").unwrap();
+        copy_session_dir(&source, &target, "thr-s").unwrap();
+        assert!(target.join("2026-01-01T00-00-00-000Z_thr-s.jsonl").is_file());
+        assert!(target.join("2026-01-01T00-00-00-000Z_thr-s-artifacts").join("note.txt").is_file());
+        assert!(!target.join("session-holders").exists());
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn queued_turns_default_empty_on_old_threads_and_round_trip() {
+        let legacy: Thread = serde_json::from_str(
+            r#"{"id":"thr-1","title":"Old","updated_at":1,"messages":[],"running":false}"#,
+        )
+        .unwrap();
+        assert!(legacy.omo_session_id.is_none());
+        assert!(legacy.queued.is_empty());
+        let entry = QueuedTurn {
+            message_id: "m1".into(),
+            text: "queued".into(),
+            attachments: Vec::new(),
+            provider: Some("opencode-go".into()),
+            model: Some("deepseek-v4.1-flash".into()),
+            runtime_mode: Some("full-access".into()),
+            created_at: 10,
+            omo_queued_id: Some("q_1".into()),
+            omo_client_message_id: Some("m1".into()),
+            revision: Some(2),
+            enqueue_order: Some(1000),
+            held: true,
+        };
+        let bytes = serde_json::to_vec(&entry).unwrap();
+        let back: QueuedTurn = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(back.message_id, "m1");
+        assert_eq!(back.omo_queued_id.as_deref(), Some("q_1"));
+        assert_eq!(back.enqueue_order, Some(1000));
+        assert!(back.held);
+        assert_eq!(entry.public_json()["queueHeld"], true);
+    }
+}

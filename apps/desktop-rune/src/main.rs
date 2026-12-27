@@ -9,11 +9,15 @@ use t3_prefs::t;
 use t3_ui::motion;
 
 fn main() {
+    if let Err(error) = t3_helmr::launch() {
+        eprintln!("helmr: {error}");
+        std::process::exit(1);
+    }
     let spec = AppSpec {
         min_size: Some((840.0, 620.0)),
         families: (t3_ui::font::SANS, t3_ui::font::CODE),
         on_key: Some(t3_desktop::keep_from_menu),
-        ..AppSpec::new("T3 Code Rune", (1100.0, 780.0), App::default, view)
+        ..AppSpec::new("Helmr", (1100.0, 780.0), App::default, view)
     };
     let app = t3_desktop::configure(rune::App::new(spec)).on_key_capture(
         |app: &mut App, key: &KeyEvent, tx: &mut Tx| {
@@ -25,14 +29,15 @@ fn main() {
     let app = t3_popout::configure(app.on_ime(t3_terminal::on_ime));
     let app = t3_native::configure(t3_notify::configure(app));
     let handle = app.handle();
-    app.init(move || {
+    let app = app.init(move || {
         let mut app = App::default();
         app.handle = Some(handle);
         register(&mut app);
         connect(&mut app);
         app
-    })
-    .run();
+    });
+    let app = app.on_quit_cleanup(std::time::Duration::from_secs(4), t3_helmr::shutdown);
+    app.run();
 }
 
 /// Each feature comes after the ones it builds on. Later overlays draw above earlier ones.

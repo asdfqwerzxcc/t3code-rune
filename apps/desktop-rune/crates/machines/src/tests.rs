@@ -131,6 +131,33 @@ fn a_machine_that_is_gone_stays_offline_while_the_server_retries() {
 }
 
 #[test]
+fn a_lan_paired_device_stays_distinct_with_its_connection_state() {
+    let mut lan = card("lan-dev-1", "lan", "LAPTOP", "connecting");
+    lan["connectionState"] = json!("reconnecting");
+    lan["lastSeenMs"] = json!(1_700_000_000_000_i64);
+    lan["address"] = json!("192.168.1.20:51234");
+    lan["snapshot"] = json!({
+        "sampledAt": 1, "cpu": {"count": 8, "utilization": 0.25},
+        "memory": {"totalBytes": 100, "availableBytes": 60},
+        "disks": [{"mount": "C:\\", "freeBytes": 40, "totalBytes": 100, "isT3Storage": true}]
+    });
+    let entries = merge(&[source(
+        "a",
+        "This PC",
+        cards(vec![card("local", "local", "LAPTOP", "online"), lan]),
+    )]);
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].key, "environment:a");
+    assert_eq!(entries[1].key, "lan:a:lan-dev-1");
+    let paired = entries[1].card.as_ref().unwrap();
+    assert_eq!(paired.kind, CardKind::Lan);
+    assert_eq!(paired.connection_state.as_deref(), Some("reconnecting"));
+    assert_eq!(paired.last_seen_ms, Some(1_700_000_000_000_i64));
+    assert_eq!(paired.address.as_deref(), Some("192.168.1.20:51234"));
+    assert_eq!(entries[1].snapshot(), None);
+}
+
+#[test]
 fn permissions_come_from_the_scopes_a_session_has() {
     let parent = Some("orchestration:operate");
     let older = json!({ "authenticated": true, "auth": {}, "scopes": ["orchestration:operate"] });

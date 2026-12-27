@@ -15,7 +15,7 @@ use t3_store::Store;
 use t3_ui::Toast;
 
 use crate::model::{Diffs, Ends, Entry, Panel, Patch, Phase, layout};
-use crate::scope::{self, Query, Repository, Target};
+use crate::scope::{self, Query, Repository, Scope, Target};
 use crate::{menus, paths, picture, viewed};
 
 /// Limits the server sets on one read of many files.
@@ -443,6 +443,32 @@ fn read_patches(value: Value, names: &[String]) -> Result<Patches, String> {
     Ok(found)
 }
 
+/// Stages or unstages one file through real Git, then refreshes the diff.
+pub fn set_staged(
+    app: &mut App,
+    _tx: &mut Tx,
+    thread: &ThreadRef,
+    cwd: String,
+    path: String,
+    stage: bool,
+) {
+    let environment = thread.environment.clone();
+    let owner = thread.clone();
+    let method = if stage { "vcs.stage" } else { "vcs.unstage" };
+    app.call(
+        &environment,
+        method,
+        json!({ "cwd": cwd, "paths": [path.clone()] }),
+        move |app, tx, result| match result {
+            Ok(_) => refresh(app, &owner),
+            Err(error) => {
+                let title = t3_prefs::t(app, "Could not change the staged state", &[]);
+                t3_ui::toast(app, tx, Toast::error(title).description(error.to_string()));
+            }
+        },
+    );
+}
+
 pub fn retry(app: &mut App, thread: &ThreadRef, file: usize) {
     let panel = app.get_mut::<Diffs>().panel_mut(thread);
     if let Some(&entry) = panel.shown.get(file) {
@@ -472,10 +498,13 @@ pub fn read_text(app: &mut App, tx: &mut Tx, thread: &ThreadRef, file: usize) {
         let title = t3_prefs::t(app, "Diff file contents are unavailable for this selection.", &[]);
         return t3_ui::toast(app, tx, Toast::error(title));
     };
-    let payload = json!({
+    let mut payload = json!({
         "cwd": cwd, "sourceKind": panel.ends.kind, "changeType": change,
         "baseRef": panel.ends.base, "headRef": panel.ends.head, "oldPath": old, "newPath": path,
     });
+    if let Some(Query::Git { scope: Scope::Commit(sha), .. }) = &panel.asked {
+        payload["commitSha"] = json!(sha);
+    }
     let environment = thread.environment.clone();
     let thread = thread.clone();
     app.call(&environment, "review.getDiffFileContents", payload, move |app, tx, reply| {

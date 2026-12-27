@@ -87,8 +87,20 @@ fn toggle_button(app: &App, cx: &mut Cx<App>) -> El {
 
 pub fn view(app: &App, cx: &mut Cx<App>) -> El {
     let c = &app.colors;
+    let helmr = std::env::var("HELMR_ACTIVE").is_ok_and(|value| value == "1");
     let code = font::BODY_MEDIUM.tracking(-0.35);
-    let code = text("T3 Code Rune").font(code).color(c.text_muted).group_color(c.text).nowrap();
+    let brand_name = if helmr { "Helmr" } else { "T3 Code Rune" };
+    let brand_home = if helmr { "Helmr home" } else { "T3 Code Rune home" };
+    let code = text(brand_name).font(code).color(c.text_muted).group_color(c.text).nowrap();
+    let mark = if helmr {
+        el().size(16.5, 16.5)
+            .radius(4.5)
+            .fill(c.text)
+            .center()
+            .child(text("H").font(rune::TextStyle::new(10.5, 800.0)).color(c.canvas))
+    } else {
+        t3_ui::app_icon(16.5)
+    };
     let brand = row()
         .key("sidebar-home")
         .h(CONTROL)
@@ -103,13 +115,13 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
         .radius(8.0)
         .hover_group()
         .role("link")
-        .label(t(app, "T3 Code Rune home", &[]))
+        .label(t(app, brand_home, &[]))
         .focusable(true)
         .press_on_return()
         .focus_ring(1.5, 1.0, c.focus)
         .no_window_drag()
         .on_press(|app: &mut App, tx: &mut Tx| app.emit(tx, Navigate(Route::Home)))
-        .child(row().h(CONTROL).center_y().child(t3_ui::app_icon(16.5)))
+        .child(row().h(CONTROL).center_y().child(mark))
         .child(row().h(CONTROL).center_y().child(code));
     let step = |icon, label: &str, id: &str, enabled: bool, go: t3_core::Command| {
         Button::icon(icon, t(app, label, &[]))

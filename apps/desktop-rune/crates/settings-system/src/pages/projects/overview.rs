@@ -14,6 +14,9 @@ use crate::pages::untitled;
 const SCRATCH_TITLE: &str = "No project";
 
 pub fn section(app: &App, chosen: &Chosen) -> El {
+    if t3_prefs::server::is_helmr(app) {
+        return untitled(app, vec![name(app, chosen)]).key("project-overview");
+    }
     let mut rows = vec![name(app, chosen), icon(app, chosen)];
     let can_organise =
         |member: &Member| server::capability(app, &member.environment, "projectOrganization");

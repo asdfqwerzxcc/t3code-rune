@@ -69,6 +69,7 @@ t3-settings-system = { path = "crates/settings-system" }
 t3-desktop = { path = "crates/desktop" }
 t3-native = { path = "crates/native" }
 t3-notify = { path = "crates/notify" }
+t3-helmr = { path = "crates/helmr-main" }
 
 [workspace]
 members = ["crates/*"]

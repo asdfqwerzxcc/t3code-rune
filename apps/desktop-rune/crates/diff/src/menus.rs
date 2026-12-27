@@ -48,7 +48,8 @@ pub struct Lists {
 pub fn scope_label(app: &App, thread: &ThreadRef, scope: &Scope) -> String {
     match scope {
         Scope::Branch => t(app, "Changes", &[]),
-        Scope::Uncommitted => t(app, "Uncommitted", &[]),
+        Scope::Uncommitted => t(app, "Unstaged", &[]),
+        Scope::Staged => t(app, "Staged", &[]),
         Scope::LatestTurn => t(app, "Latest turn", &[]),
         Scope::Thread => t(app, "All turns", &[]),
         Scope::Turn(run) => {
@@ -116,8 +117,9 @@ pub fn scopes(app: &App, thread: &ThreadRef, target: &Target) -> El {
         let single = matches!(target.scope, Scope::Turn(_));
         let commit = matches!(target.scope, Scope::Commit(_));
         menu.min_width(180.0)
-            .item(named(Scope::Branch))
-            .item(named(Scope::Uncommitted))
+            .item(named(Scope::Branch).key("scope-branch"))
+            .item(named(Scope::Uncommitted).key("scope-unstaged"))
+            .item(named(Scope::Staged).key("scope-staged"))
             .maybe(has_turns.then(|| named(Scope::LatestTurn)))
             .maybe(has_turns.then(|| named(Scope::Thread)))
             .maybe(has_turns.then(|| chosen(single, "Turn").submenu(|menu| menu.items(each))))

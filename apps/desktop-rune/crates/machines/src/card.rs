@@ -7,7 +7,7 @@ use serde_json::json;
 use t3_core::intent::Navigate;
 use t3_core::{App, EnvironmentId, Route, ThreadRef};
 use t3_prefs::server::{self, ServerProvider};
-use t3_prefs::{t, t_in};
+use t3_prefs::{now_ms, t, t_in, tr};
 use t3_store::{Store, Thread, ThreadStatus};
 use t3_ui::{
     Button, ButtonSize, Confirm, Icon, MenuItem, Placement, Toast, agent_icon, confirm, font,
@@ -17,6 +17,7 @@ use t3_ui::{
 use crate::health::{Level, Vital, vitals};
 use crate::live::{Machine, Machines};
 use crate::look::{bar, level_color, level_icon, severity_color};
+use crate::model::CardKind;
 use crate::state::EntryKind;
 use crate::{details, words};
 
@@ -26,15 +27,15 @@ const MOST_THREADS: usize = 4;
 pub fn view(app: &App, machine: &Machine) -> El {
     let entry = &machine.entry;
     let is_server = is_server(machine);
+    let readings =
+        vitals(entry, &machine.health).unwrap_or([Vital { percent: None, severity: None }; 3]);
     let card = settings_card(app)
         .gap(16.0)
         .padding(16.0)
         .child(heading(app, machine))
         .children(notes(app, machine).map(|notes| notes.key("notes")))
         .children(is_server.then(|| t3_server_updates::line(app, &entry.environment)).flatten())
-        .children(
-            vitals(entry, &machine.health).map(|vitals| vital_row(app, vitals).key("vitals")),
-        );
+        .child(vital_row(app, readings).key("vitals"));
     if entry.is_own() && entry.reachable {
         card.child(running_here(app, &entry.environment).key("running"))
     } else {
@@ -92,6 +93,7 @@ fn heading(app: &App, machine: &Machine) -> El {
             .child(level_icon(app, Level::Good, 14.0).mt(3.0).label(healthy.clone()).help(healthy));
     }
     let key = entry.key.clone();
+    let unpair = unpair_lan(app, machine);
     let details = Button::new(t!(app, "Details"))
         .key(format!("machine-details-{key}"))
         .size(ButtonSize::Compact)
@@ -102,7 +104,8 @@ fn heading(app: &App, machine: &Machine) -> El {
     // The buttons are taller than the line they sit on.
     let update =
         is_server(machine).then(|| t3_server_updates::action(app, &entry.environment)).flatten();
-    let buttons = row().h(20.0).gap(4.0).items_center().children(update).child(details);
+    let buttons =
+        row().h(20.0).gap(4.0).items_center().children(unpair).children(update).child(details);
     let buttons = buttons.children(options(app, machine));
     let words =
         col()
@@ -148,12 +151,28 @@ fn options(app: &App, machine: &Machine) -> Option<El> {
 }
 
 fn remove(app: &mut App, _: &mut Tx, environment: &EnvironmentId, id: &str) {
-    app.call(environment, "machines.remove", json!({ "id": id }), |app, tx, result| {
-        if let Err(error) = result {
+    app.call(environment, "machines.remove", json!({ "id": id }), |app, tx, result| match result {
+        Ok(_) => crate::live::refresh_now(app, tx),
+        Err(error) => {
             let title = t!(app, "That did not work.");
             toast(app, tx, Toast::error(title).description(error.to_string()));
         }
     });
+}
+
+fn unpair_lan(app: &App, machine: &Machine) -> Option<El> {
+    let card = machine.entry.card.as_ref().filter(|card| card.kind == CardKind::Lan)?;
+    let id = card.id.clone();
+    let environment = machine.entry.environment.clone();
+    Some(
+        Button::new(t!(app, "Unpair"))
+            .key(format!("machine-unpair-{id}"))
+            .size(ButtonSize::Compact)
+            .ghost()
+            .on_press(move |app, tx| remove(app, tx, &environment, &id))
+            .build(app)
+            .label(t!(app, "Unpair {name}", name = &machine.entry.label)),
+    )
 }
 
 /// What is wrong, or why it says nothing.
@@ -186,10 +205,93 @@ fn notes(app: &App, machine: &Machine) -> Option<El> {
         let more = t!(app, "{count} more", count = hidden);
         text(more).key("more").font(font::SMALL).color(c.text_muted).pl(20.0)
     });
-    let silence = health.silence.as_ref();
+    let is_lan = machine.entry.card.as_ref().is_some_and(|card| card.kind == CardKind::Lan);
+    let silence = health.silence.as_ref().filter(|_| !is_lan);
+    let has_silence = silence.is_some();
     let silence = silence.map(|it| note("silence".into(), health.level, words::silence(app, it)));
-    let list = col().w_full().gap(4.0).children(problems).children(more).children(silence);
-    (!health.problems.is_empty() || health.silence.is_some()).then_some(list)
+    let paired = machine.entry.card.as_ref().and_then(|card| {
+        if card.kind == CardKind::Lan {
+            return None;
+        }
+        let state = card.connection_state.as_ref()?;
+        let mut parts = Vec::new();
+        if let Some(version) = &card.agent_version {
+            parts.push(t!(app, "hc {version}", version = version.as_str()));
+        }
+        parts.push(state.as_str().to_owned());
+        if let Some(since) = card.since_ms {
+            parts.push(tr(app).ago(since, now_ms()));
+        }
+        Some(
+            text(parts.join(" · "))
+                .key("paired-status")
+                .font(font::SMALL)
+                .color(c.text_muted)
+                .w_full()
+                .wrap_anywhere(),
+        )
+    });
+    let local =
+        machine.entry.card.as_ref().filter(|card| card.kind == CardKind::Local).and_then(|card| {
+            card.t3_version
+                .as_deref()
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+                .map(|version| format!("HelmR {version}"))
+                .map(|line| {
+                    text(line)
+                        .key("device-info")
+                        .font(font::SMALL)
+                        .color(c.text_muted)
+                        .w_full()
+                        .wrap_anywhere()
+                })
+        });
+    let lan = machine.entry.card.as_ref().filter(|card| card.kind == CardKind::Lan).map(|card| {
+        let state = card.connection_state.as_deref().unwrap_or("offline");
+        let (color, label) = match state {
+            "connected" => (c.success, t!(app, "Connected")),
+            "reconnecting" => (c.attention, t!(app, "Reconnecting…")),
+            "connecting" => (c.text_muted, t!(app, "Connecting…")),
+            _ => (c.text_muted, t!(app, "Offline")),
+        };
+        let mut parts = vec![label];
+        if let Some(seen) = card.last_seen_ms.filter(|seen| *seen > 0) {
+            parts.push(tr(app).ago(seen, now_ms()));
+        }
+        if let Some(address) = card.address.as_deref().filter(|address| !address.is_empty()) {
+            parts.push(address.to_owned());
+        }
+        row()
+            .key("lan-status")
+            .w_full()
+            .gap(6.0)
+            .items_center()
+            .child(status_dot(color, 6.0))
+            .child(
+                text(parts.join(" · "))
+                    .font(font::SMALL)
+                    .color(color)
+                    .wrap_anywhere()
+                    .grow(1.0)
+                    .shrink()
+                    .min_w(0.0),
+            )
+    });
+    let has_local = local.is_some();
+    let has_paired = paired.is_some();
+    let has_lan = lan.is_some();
+    let list = col()
+        .w_full()
+        .gap(4.0)
+        .children(problems)
+        .children(more)
+        .children(silence)
+        .children(lan)
+        .children(paired)
+        .children(local);
+    (!health.problems.is_empty() || has_silence || has_local || has_paired || has_lan)
+        .then_some(list)
 }
 
 /// The same three columns in every card, so machines compare at a glance.
@@ -203,12 +305,12 @@ fn vital_row(app: &App, [cpu, memory, disk]: [Vital; 3]) -> El {
 
 fn vital_column(app: &App, label: String, vital: Vital) -> El {
     let c = &app.colors;
-    let value = vital.percent.map_or_else(|| "…".to_owned(), |percent| format!("{percent}%"));
+    let value = vital.percent.map_or_else(|| "—".to_owned(), |percent| format!("{percent}%"));
     let (style, color): (_, Color) = match vital.severity {
         Some(severity) => (font::SMALL_MEDIUM, severity_color(app, severity)),
         None => (font::SMALL, c.text.alpha(0.8)),
     };
-    col()
+    let readout = col()
         .flex_basis(0.0)
         .grow(1.0)
         .min_w(0.0)
@@ -228,8 +330,8 @@ fn vital_column(app: &App, label: String, vital: Vital) -> El {
                         .min_w(0.0),
                 )
                 .child(text(value).font(style.features("'tnum' 1")).color(color)),
-        )
-        .child(bar(app, vital.percent.unwrap_or(0) as f32, vital.severity))
+        );
+    readout.children(vital.percent.map(|percent| bar(app, percent as f32, vital.severity)))
 }
 
 /// What runs on the machine, and the agents it has.

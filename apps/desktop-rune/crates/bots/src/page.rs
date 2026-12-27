@@ -62,11 +62,15 @@ fn nothing(app: &App) -> El {
         // Fading out, it would lie over the chat that arrived.
         return middle.child(busy(app, t(app, "Loading", &[]))).transition(Transition::none());
     }
-    let make = Button::new(t(app, "New bot", &[]))
-        .key("make")
-        .primary()
-        .on_press(|app: &mut App, tx: &mut Tx| dialogs::create::open(app, tx));
-    let empty = Empty::new(t(app, "Make your first bot", &[])).action(make).build(app).grow(0.0);
+    let empty = if t3_prefs::server::is_helmr(app) {
+        Empty::new(t(app, "No bots", &[])).build(app).grow(0.0)
+    } else {
+        let make = Button::new(t(app, "New bot", &[]))
+            .key("make")
+            .primary()
+            .on_press(|app: &mut App, tx: &mut Tx| dialogs::create::open(app, tx));
+        Empty::new(t(app, "Make your first bot", &[])).action(make).build(app).grow(0.0)
+    };
     let environment = bots.machines.keys().next().map_or("", |it| &**it);
     let pet = pets::avatar(app, environment, "dog", "idle", 64.0);
     middle.child(col().items_center().child(pet).child(empty).transition(motion::rise()))

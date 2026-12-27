@@ -73,6 +73,8 @@ pub(crate) enum Block {
     Diverged,
     NothingAhead,
     UpToDate,
+    PullRequestUnsupported,
+    PublishUnsupported,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

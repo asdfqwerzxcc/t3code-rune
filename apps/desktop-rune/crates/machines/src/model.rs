@@ -14,6 +14,10 @@ pub enum CardKind {
     #[default]
     Local,
     Ssh,
+    /// A paired machine reported by the read-only remote-status source (HelmR hc).
+    Remote,
+    /// A HelmR direct LAN paired device.
+    Lan,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize)]
@@ -45,6 +49,18 @@ pub struct Card {
     pub pressure: Option<Pressure>,
     pub latency_ms: Option<u64>,
     pub tailscale: Option<Tailscale>,
+    /// Real upstream paired-transport state when a status source reports one (HelmR).
+    #[serde(default)]
+    pub connection_state: Option<String>,
+    /// When the reported state began, in epoch milliseconds (HelmR).
+    #[serde(default)]
+    pub since_ms: Option<i64>,
+    /// Last authenticated heartbeat from a HelmR direct LAN device.
+    #[serde(default)]
+    pub last_seen_ms: Option<i64>,
+    /// Paired LAN address of a HelmR direct device.
+    #[serde(default)]
+    pub address: Option<String>,
 }
 
 #[derive(Clone, Debug, PartialEq, Deserialize)]
@@ -243,6 +259,13 @@ pub enum MachinesEvent {
         cards: Vec<Card>,
         #[serde(default)]
         history: HashMap<String, Vec<HistoryPoint>>,
+        /// The cards are the complete remote-status list; do not add the local environment row.
+        #[serde(default)]
+        remote_only: bool,
+    },
+    /// The status source itself failed; shown instead of fake or stale rows.
+    Error {
+        message: String,
     },
     Card {
         card: Box<Card>,
@@ -337,6 +360,10 @@ impl HostSample {
             pressure,
             latency_ms: None,
             tailscale: None,
+            connection_state: None,
+            since_ms: None,
+            last_seen_ms: None,
+            address: None,
         }
     }
 

@@ -102,6 +102,10 @@ pub fn view(
             move || text(words).font(font::ROW).color(c.text).wrap(),
         )
     });
+    let stop = live
+        .then(|| interrupt_button(app, thread, "approval-stop"))
+        .flatten()
+        .map(|button| button.build(app));
     let head = row()
         .w_full()
         .gap(8.0)
@@ -112,7 +116,8 @@ pub fn view(
             text(name).font(font::ROW).color(c.text_muted).truncate().shrink().min_w(0.0)
         }))
         .child(el().grow(1.0))
-        .children(why);
+        .children(why)
+        .children(stop);
     let gone = (!live).then(|| {
         let words = "Provider process is gone. Interrupt or restart the run to respond.";
         notice(app, Tone::Warning, t(app, words, &[]), stop_button(app, thread))
@@ -164,12 +169,17 @@ pub fn problem(app: &App, key: &crate::state::Key) -> Option<El> {
     Some(line.role("alert").transition(rune::Transition::opacity()))
 }
 
-/// Stops the run, for a request that nothing can answer any more.
-pub fn stop_button(app: &App, thread: &ThreadRef) -> Option<Button> {
+/// Stops the run, holding the queue behind it for an explicit Resume queue.
+fn interrupt_button(app: &App, thread: &ThreadRef, key: &str) -> Option<Button> {
     let run = app.get::<Store>().detail(thread)?.active_run()?.id.clone();
     let thread = thread.clone();
-    let button = Button::icon(Icon::CircleStop, t(app, "Stop generation", &[])).key("stop");
+    let button = Button::icon(Icon::CircleStop, t(app, "Stop generation", &[])).key(key);
     Some(button.on_press(move |app, tx| interrupt(app, tx, &thread, Some(&run), quiet)))
+}
+
+/// Stops the run, for a request that nothing can answer any more.
+pub fn stop_button(app: &App, thread: &ThreadRef) -> Option<Button> {
+    interrupt_button(app, thread, "stop")
 }
 
 fn detail(app: &App, id: &str, request: &ApprovalRequest) -> El {
