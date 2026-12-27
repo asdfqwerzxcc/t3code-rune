@@ -14,7 +14,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -3443,6 +3443,47 @@ fn serve(shared: Arc<Shared>, listener: TcpListener) {
     }
 }
 
+/// Bounds concurrent forge reads across clients (each may spawn several CLI processes).
+const FORGE_READ_CONCURRENCY: usize = 4;
+
+struct ForgeGate {
+    active: Mutex<usize>,
+    ready: Condvar,
+}
+
+impl ForgeGate {
+    const fn new() -> Self {
+        Self { active: Mutex::new(0), ready: Condvar::new() }
+    }
+
+    fn acquire(&self) -> ForgePermit<'_> {
+        let mut active = self.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        while *active >= FORGE_READ_CONCURRENCY {
+            active = self.ready.wait(active).unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        *active += 1;
+        ForgePermit { gate: self }
+    }
+}
+
+struct ForgePermit<'a> {
+    gate: &'a ForgeGate,
+}
+
+impl Drop for ForgePermit<'_> {
+    fn drop(&mut self) {
+        let mut active = self.gate.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        *active = active.saturating_sub(1);
+        self.gate.ready.notify_one();
+    }
+}
+
+static FORGE_READ_GATE: ForgeGate = ForgeGate::new();
+
+fn forge_read_permit() -> ForgePermit<'static> {
+    FORGE_READ_GATE.acquire()
+}
+
 fn is_forge_read(kind: &str) -> bool {
     matches!(
         kind,
@@ -3505,6 +3546,7 @@ fn handle_client(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> 
             let tx = tx.clone();
             let request = request.clone();
             std::thread::spawn(move || {
+                let _permit = forge_read_permit();
                 if let Some(response) = dispatch(&shared, &request) {
                     let _ = tx.send(response.to_string());
                 }
@@ -6378,5 +6420,38 @@ mod tests {
                 .unwrap();
         assert!(on_disk.is_empty(), "the project deletion is persisted to disk");
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn forge_read_gate_caps_concurrency_and_releases_permits() {
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let peak = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let mut handles = Vec::new();
+        for _ in 0..(FORGE_READ_CONCURRENCY * 2) {
+            let active = Arc::clone(&active);
+            let peak = Arc::clone(&peak);
+            handles.push(std::thread::spawn(move || {
+                let _permit = forge_read_permit();
+                let now = active.fetch_add(1, Ordering::SeqCst) + 1;
+                peak.fetch_max(now, Ordering::SeqCst);
+                std::thread::sleep(Duration::from_millis(20));
+                active.fetch_sub(1, Ordering::SeqCst);
+            }));
+        }
+        for handle in handles {
+            handle.join().unwrap();
+        }
+        assert!(
+            peak.load(Ordering::SeqCst) <= FORGE_READ_CONCURRENCY,
+            "peak {} exceeded cap {}",
+            peak.load(Ordering::SeqCst),
+            FORGE_READ_CONCURRENCY
+        );
+        assert_eq!(
+            *FORGE_READ_GATE.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner),
+            0,
+            "all permits released"
+        );
+        let _permit = forge_read_permit();
     }
 }

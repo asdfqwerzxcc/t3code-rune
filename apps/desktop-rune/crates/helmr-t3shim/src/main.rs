@@ -1396,8 +1396,10 @@ fn pr_review_decision(value: &str) -> Option<&'static str> {
     }
 }
 
-/// T3 checks from a real gh pr view/list statusCheckRollup array.
-fn gh_checks(value: &Value) -> (Vec<Value>, Option<&'static str>) {
+/// T3 checks from a real gh pr view/list statusCheckRollup array. GitLab manual/skipped
+/// pipelines stay neutral/skipped (non-completing), while GitHub neutral/skipped checks count
+/// as successful as they did before the GitLab port.
+fn gh_checks(value: &Value, gitlab: bool) -> (Vec<Value>, Option<&'static str>) {
     let mut checks = Vec::new();
     let mut failed = false;
     let mut pending = false;
@@ -1425,8 +1427,12 @@ fn gh_checks(value: &Value) -> (Vec<Value>, Option<&'static str>) {
                     passed = true;
                     "success"
                 }
-                "NEUTRAL" => "neutral",
-                "SKIPPED" => "skipped",
+                "NEUTRAL" if gitlab => "neutral",
+                "SKIPPED" if gitlab => "skipped",
+                "NEUTRAL" | "SKIPPED" => {
+                    passed = true;
+                    "success"
+                }
                 "FAILURE" | "ERROR" | "TIMED_OUT" | "CANCELLED" | "STARTUP_FAILURE" => {
                     failed = true;
                     "failure"
@@ -1475,9 +1481,9 @@ fn gh_checks(value: &Value) -> (Vec<Value>, Option<&'static str>) {
 }
 
 fn build_pr_entry(project: &Value, item: &Value) -> Value {
-    let (_, overall) = gh_checks(&item["statusCheckRollup"]);
-    let review = item["reviewDecision"].as_str().unwrap_or("");
     let provider = project["provider"].as_str().unwrap_or("github");
+    let (_, overall) = gh_checks(&item["statusCheckRollup"], provider == "gitlab");
+    let review = item["reviewDecision"].as_str().unwrap_or("");
     let host = project["host"].as_str().unwrap_or("github.com");
     json!({
         "provider": provider,
@@ -1584,10 +1590,10 @@ fn build_pr_list(reply: &Value) -> Value {
 
 fn build_pr_detail(reply: &Value) -> Value {
     let data = &reply["data"];
-    let (checks, _) = gh_checks(&data["statusCheckRollup"]);
+    let provider = reply["provider"].as_str().unwrap_or("github");
+    let (checks, _) = gh_checks(&data["statusCheckRollup"], provider == "gitlab");
     let review = data["reviewDecision"].as_str().unwrap_or("");
     let merged_by = data["mergedBy"].as_object().map(|_| gh_author(&data["mergedBy"]));
-    let provider = reply["provider"].as_str().unwrap_or("github");
     json!({
         "provider": provider,
         "capabilities": {
@@ -1739,7 +1745,10 @@ fn build_pr_activity(reply: &Value) -> Value {
 }
 
 fn build_pr_checks(reply: &Value) -> Value {
-    let (checks, _) = gh_checks(&reply["data"]["statusCheckRollup"]);
+    let (checks, _) = gh_checks(
+        &reply["data"]["statusCheckRollup"],
+        reply["provider"].as_str() == Some("gitlab"),
+    );
     json!({
         "observedAt": iso(now_ms()),
         "checks": checks,
@@ -9434,5 +9443,65 @@ mod tests {
         }));
         assert_eq!(without_repo["trackers"], json!([]));
         assert_eq!(without_repo["scopes"], Value::Null);
+    }
+
+    #[test]
+    fn github_neutral_and_skipped_checks_still_count_as_passing() {
+        let list = build_pr_list(&json!({
+            "provider": "github",
+            "results": [{
+                "projectId": "p1", "projectTitle": "GH", "repository": "acme/atlas",
+                "host": "github.com", "provider": "github", "truncated": false,
+                "items": [{
+                    "number": 3, "title": "Path filtered", "url": "u",
+                    "author": {"login": "ada"}, "state": "OPEN", "labels": [],
+                    "statusCheckRollup": [
+                        {"name": "build", "conclusion": "NEUTRAL"},
+                        {"name": "lint", "conclusion": "SKIPPED"}
+                    ]
+                }]
+            }],
+            "errors": []
+        }));
+        assert_eq!(list["entries"][0]["checksState"], "passing");
+
+        let detail_reply = json!({
+            "ok": true, "provider": "github", "projectId": "p1",
+            "repository": "acme/atlas", "host": "github.com",
+            "data": {
+                "number": 3, "title": "Path filtered", "body": "", "url": "u",
+                "author": {"login": "ada"}, "state": "OPEN", "labels": [],
+                "statusCheckRollup": [
+                    {"name": "build", "conclusion": "NEUTRAL"},
+                    {"name": "lint", "conclusion": "SKIPPED"}
+                ]
+            }
+        });
+        let detail = build_pr_detail(&detail_reply);
+        assert_eq!(detail["checks"][0]["status"], "success");
+        assert_eq!(detail["checks"][1]["status"], "success");
+        let checks = build_pr_checks(&detail_reply);
+        assert_eq!(checks["checks"][0]["status"], "success");
+    }
+
+    #[test]
+    fn gitlab_neutral_and_skipped_checks_do_not_count_as_passing() {
+        let list = build_pr_list(&json!({
+            "provider": "gitlab",
+            "results": [{
+                "projectId": "p1", "projectTitle": "GL", "repository": "acme/api",
+                "host": "gitlab.example.com", "provider": "gitlab", "truncated": false,
+                "items": [{
+                    "number": 4, "title": "Manual/skipped", "url": "u",
+                    "author": {"login": "ada"}, "state": "OPEN", "labels": [],
+                    "statusCheckRollup": [
+                        {"name": "manual", "state": "NEUTRAL"},
+                        {"name": "skipped", "state": "SKIPPED"}
+                    ]
+                }]
+            }],
+            "errors": []
+        }));
+        assert_eq!(list["entries"][0]["checksState"], Value::Null);
     }
 }

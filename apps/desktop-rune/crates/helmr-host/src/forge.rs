@@ -279,6 +279,44 @@ fn append_errors(mut reply: Value, extra: &[Value]) -> Value {
     reply
 }
 
+/// A GitLab list can fail before producing per-project results (for example when the shared
+/// deadline is already spent). Turn that top-level failure into ordinary list errors so a
+/// mixed-provider reply keeps the GitHub half and surfaces the GitLab failure instead of
+/// silently dropping it.
+fn normalize_gitlab_list_reply(reply: Value, targets: &[(Project, String, String)]) -> Value {
+    if reply.get("ok").and_then(Value::as_bool) == Some(true) {
+        return reply;
+    }
+    let reason = reply["reason"].as_str().unwrap_or("operation-failed").to_string();
+    let message =
+        reply["message"].as_str().unwrap_or("The GitLab list could not be read.").to_string();
+    let errors: Vec<Value> = if targets.is_empty() {
+        vec![json!({ "provider": "gitlab", "reason": reason, "message": message })]
+    } else {
+        targets
+            .iter()
+            .map(|(project, repository, host)| {
+                json!({
+                    "projectId": project.id,
+                    "projectTitle": project.title,
+                    "provider": "gitlab",
+                    "host": host,
+                    "repository": repository,
+                    "reason": reason,
+                    "message": message,
+                })
+            })
+            .collect()
+    };
+    json!({
+        "ok": true,
+        "type": "forge_result",
+        "provider": "gitlab",
+        "results": [],
+        "errors": errors,
+    })
+}
+
 fn handle_list(projects: &[Project], request: &Value, deadline: Instant) -> Value {
     let host_filtered =
         request.get("host").and_then(Value::as_str).is_some_and(|host| !host.trim().is_empty());
@@ -287,11 +325,15 @@ fn handle_list(projects: &[Project], request: &Value, deadline: Instant) -> Valu
         return json!({ "ok": true, "type": "forge_result", "results": [], "errors": [] });
     }
     let mut gitlab_ids: Vec<Value> = Vec::new();
+    let mut gitlab_targets: Vec<(Project, String, String)> = Vec::new();
     let mut github_ids: Vec<Value> = Vec::new();
     let mut unresolved_errors: Vec<Value> = Vec::new();
     for project in &selected {
         match resolve_project(&project.root_path(), deadline) {
-            Ok(Resolution::Forge(Forge::GitLab(_))) => gitlab_ids.push(json!(project.id)),
+            Ok(Resolution::Forge(Forge::GitLab(remote))) => {
+                gitlab_ids.push(json!(project.id));
+                gitlab_targets.push((project.clone(), remote.project, remote.host));
+            }
             Ok(Resolution::Forge(Forge::GitHub(_))) | Ok(Resolution::None) | Err(_) => {
                 github_ids.push(json!(project.id));
             }
@@ -327,12 +369,18 @@ fn handle_list(projects: &[Project], request: &Value, deadline: Instant) -> Valu
     }
     if github_ids.is_empty() {
         let request = gitlab_request(&subset_request(request, &gitlab_ids));
-        let reply = gitlab::handle_until(projects, &request, deadline);
+        let reply = normalize_gitlab_list_reply(
+            gitlab::handle_until(projects, &request, deadline),
+            &gitlab_targets,
+        );
         return append_errors(reply, &unresolved_errors);
     }
     let github_reply = github::handle(projects, &subset_request(request, &github_ids));
     let gitlab_request = gitlab_request(&subset_request(request, &gitlab_ids));
-    let gitlab_reply = gitlab::handle_until(projects, &gitlab_request, deadline);
+    let gitlab_reply = normalize_gitlab_list_reply(
+        gitlab::handle_until(projects, &gitlab_request, deadline),
+        &gitlab_targets,
+    );
     append_errors(merge_replies(github_reply, gitlab_reply), &unresolved_errors)
 }
 
@@ -735,5 +783,37 @@ mod tests {
         assert!(list["results"].as_array().is_some_and(Vec::is_empty));
         gitlab::reset_auth_cache_for_test();
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn mixed_list_surfaces_gitlab_deadline_error_instead_of_dropping_half() {
+        let (gh_dir, gh_project) = repo("mixed-timeout-gh", None);
+        let (gl_dir, gl_project) =
+            repo("mixed-timeout-gl", Some("https://gitlab.example.com/acme/atlas.git"));
+        let deadline = Instant::now() - std::time::Duration::from_millis(1);
+        let reply = handle_list(
+            &[gh_project, gl_project],
+            &json!({"type": "github_pr_list", "state": "open"}),
+            deadline,
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["provider"], "mixed");
+        assert!(reply["results"].as_array().is_some_and(Vec::is_empty));
+        let errors = reply["errors"].as_array().unwrap();
+        let github_error = errors
+            .iter()
+            .find(|error| error["projectId"] == "mixed-timeout-gh")
+            .expect("github half error survives");
+        assert_eq!(github_error["provider"], "github");
+        let gitlab_error = errors
+            .iter()
+            .find(|error| error["projectId"] == "mixed-timeout-gl")
+            .expect("gitlab timeout is surfaced, not dropped");
+        assert_eq!(gitlab_error["provider"], "gitlab");
+        assert_eq!(gitlab_error["host"], "gitlab.example.com");
+        assert_eq!(gitlab_error["repository"], "acme/atlas");
+        assert_eq!(gitlab_error["reason"], "timeout");
+        let _ = std::fs::remove_dir_all(&gh_dir);
+        let _ = std::fs::remove_dir_all(&gl_dir);
     }
 }

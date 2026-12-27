@@ -1627,4 +1627,16 @@ mod tests {
         assert!(committed["commitSha"].as_str().is_some_and(|sha| sha.len() >= 7));
         let _ = std::fs::remove_dir_all(&root);
     }
+
+    #[test]
+    fn provider_for_remote_accepts_case_and_ssh_port_variants() {
+        for url in [
+            "https://GitHub.COM/acme/atlas.git",
+            "git@GitHub.com:acme/atlas.git",
+            "ssh://git@GITHUB.COM:22/acme/atlas.git",
+        ] {
+            let provider = provider_for_remote(url).unwrap_or_else(|| panic!("{url}"));
+            assert_eq!(provider["kind"], "github", "{url}");
+        }
+    }
 }

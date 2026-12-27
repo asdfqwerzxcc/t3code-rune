@@ -36,6 +36,9 @@ are read-only), per the brief's dropped write-mutation scope.
   unrelated unlabelled origin still falls back to a recognised GitHub upstream when
   there is no GitLab evidence, while a lone unresolved origin keeps its classified
   error (`forge::tests::non_gitlab_origin_keeps_github_upstream_fallback`).
+  GitHub remote parsing accepts case-insensitive host names and ssh:// hosts with
+  an explicit port (`github::tests::parses_github_remote_forms_and_rejects_other_hosts`,
+  `git_support::tests::provider_for_remote_accepts_case_and_ssh_port_variants`).
 - r2 served — read-only `github_pr_list`, `github_pr_view`, `github_pr_diff`,
   `github_pr_file_contents`, `github_issue_list`, `github_issue_detail` dispatch
   between GitHub and GitLab in the host, with shim multi-tracker/multi-provider
@@ -62,6 +65,17 @@ are read-only), per the brief's dropped write-mutation scope.
   verdicts (`approval_requirements_and_reviewer_changes_match_list_verdicts`). Exact IID
   queries (`5`, `#5`, `!5`, `#12`) are narrowed locally instead of sent to GitLab search
   (`hash_and_bang_iid_queries_match_locally_without_server_search`).
+  Checks are provider-aware: GitLab manual/skipped pipelines stay neutral/skipped and do
+  not pass, while GitHub neutral/skipped rollups keep their pre-existing passing
+  semantics (`gh_checks`, shim `github_neutral_and_skipped_checks_still_count_as_passing`,
+  `gitlab_neutral_and_skipped_checks_do_not_count_as_passing`). A mixed-provider list
+  converts a top-level GitLab failure (for example an exhausted shared deadline) into
+  per-project list errors carrying repository/provider/host so the GitHub half is kept
+  and the failure is visible (`forge::tests::mixed_list_surfaces_gitlab_deadline_error_instead_of_dropping_half`).
+  Concurrent forge reads are bounded by a small gate (`FORGE_READ_CONCURRENCY = 4`),
+  tested by `forge_read_gate_caps_concurrency_and_releases_permits`. Renamed-with-hunks
+  patches omit GitLab's unknown similarity percentage instead of emitting 0%
+  (`patch_headers_cover_deleted_renamed_quoted_and_withheld_entries`).
   MR detail gets line stats from an optional GraphQL `diffStatsSummary` read, never the
   raw `/changes?access_raw_diffs=true` payload; stats failure leaves zero counts and
   detail still succeeds (`mr_detail_does_not_fetch_changes_and_tolerates_stats_failure`).
@@ -109,8 +123,8 @@ Run from `apps/desktop-rune` with `cargo +1.99.1-x86_64-pc-windows-gnu`:
 - `cargo fmt --all -- --check`
 - `cargo clippy --locked -p helmr-host -p helmr-t3shim -p t3-composer-menus --all-targets --no-deps`
 
-Test counts after the tenth gate-review fixes: helmr-host 146 passed, helmr-t3shim
-44 passed, t3-pr-code 15 passed; t3-composer-menus 23 passed in the prior run and was
+Test counts after the eleventh gate-review fixes: helmr-host 149 passed, helmr-t3shim
+46 passed, t3-pr-code 15 passed; t3-composer-menus 23 passed in the prior run and was
 unchanged this round.
 
 ## Unverified / not tested

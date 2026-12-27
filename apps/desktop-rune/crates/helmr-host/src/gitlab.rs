@@ -2651,8 +2651,12 @@ fn build_patch_entries(entries: &[Value]) -> PatchSlice {
             header.push(format!("new mode {b_mode}"));
         }
         if renamed {
-            let similarity = if !hunks.is_empty() || withheld { 0 } else { 100 };
-            header.push(format!("similarity index {similarity}%"));
+            // GitLab /diffs supplies no similarity percentage. A pure rename (no hunks) is
+            // exactly 100%; renamed-with-hunks/withheld entries omit the unknown line rather
+            // than fabricating a 0% similarity index.
+            if hunks.is_empty() && !withheld {
+                header.push("similarity index 100%".to_string());
+            }
             header.push(format!("rename from {}", quote_git_path(&old_path)));
             header.push(format!("rename to {}", quote_git_path(&new_path)));
         }
@@ -4226,6 +4230,7 @@ mod tests {
         let slice = build_patch_entries(&[
             json!({"old_path": "gone.txt", "new_path": "gone.txt", "deleted_file": true, "a_mode": "100755", "diff": "@@ -1 +0,0 @@\n-bye\n"}),
             json!({"old_path": "old name.rs", "new_path": "new name.rs", "renamed_file": true, "diff": ""}),
+            json!({"old_path": "old edited.rs", "new_path": "new edited.rs", "renamed_file": true, "diff": "@@ -1 +1 @@\n-a\n+b\n"}),
             json!({"old_path": "huge.zip", "new_path": "huge.zip", "too_large": true, "diff": ""}),
         ]);
         assert!(slice.truncated);
@@ -4238,6 +4243,16 @@ mod tests {
         assert!(patch.contains("similarity index 100%\n"), "{patch}");
         assert!(patch.contains("rename from \"old name.rs\"\n"), "{patch}");
         assert!(patch.contains("rename to \"new name.rs\"\n"), "{patch}");
+        assert!(
+            patch.contains("diff --git \"a/old edited.rs\" \"b/new edited.rs\"\nrename from \"old edited.rs\"\nrename to \"new edited.rs\"\n"),
+            "{patch}"
+        );
+        assert!(
+            patch.contains("rename from \"old edited.rs\"\nrename to \"new edited.rs\"\n--- \"a/old edited.rs\"\n+++ \"b/new edited.rs\"\n@@ -1 +1 @@"),
+            "renamed-with-hunks omits unknown similarity: {patch}"
+        );
+        assert!(!patch.contains("similarity index 0%"), "{patch}");
+        assert_eq!(patch.matches("similarity index").count(), 1, "{patch}");
         assert!(
             patch.contains("diff --git a/huge.zip b/huge.zip\n--- a/huge.zip\n+++ b/huge.zip\n"),
             "{patch}"

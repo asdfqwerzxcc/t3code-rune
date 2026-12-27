@@ -67,23 +67,34 @@ pub fn parse_github_remote(url: &str) -> Option<String> {
     if url.is_empty() {
         return None;
     }
-    let path = if let Some(rest) = url.strip_prefix("git@github.com:") {
-        rest.to_string()
-    } else if let Some(rest) = url.strip_prefix("ssh://git@github.com/") {
-        rest.to_string()
-    } else if let Some(rest) = url.strip_prefix("git://github.com/") {
-        rest.to_string()
-    } else if let Some(rest) = url
-        .strip_prefix("https://github.com/")
-        .or_else(|| url.strip_prefix("http://github.com/"))
-        .or_else(|| url.strip_prefix("https://www.github.com/"))
-    {
-        rest.to_string()
-    } else if let Some(rest) = url.strip_prefix("git@github.com/") {
-        rest.to_string()
-    } else {
-        return None;
+    let is_github_host = |host: &str| {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        host == "github.com" || host == "www.github.com"
     };
+    let (host_ok, path) = if let Some((scheme, rest)) = url.split_once("://") {
+        if !matches!(scheme.to_ascii_lowercase().as_str(), "https" | "http" | "ssh" | "git") {
+            return None;
+        }
+        let rest = rest.split(['?', '#']).next()?;
+        let (authority, path) = rest.split_once('/')?;
+        let host_port = authority.rsplit('@').next().unwrap_or(authority);
+        let host = host_port.split(':').next().unwrap_or(host_port);
+        (is_github_host(host), path)
+    } else {
+        // scp-like `[user@]host:path` or `[user@]host/path`.
+        let rest = url.rsplit_once('@').map(|(_, rest)| rest).unwrap_or(url);
+        let (host, path) = if let Some((host, path)) = rest.split_once(':') {
+            (host, path)
+        } else if let Some((host, path)) = rest.split_once('/') {
+            (host, path)
+        } else {
+            return None;
+        };
+        (is_github_host(host), path)
+    };
+    if !host_ok {
+        return None;
+    }
     let path = path.split(['?', '#']).next()?.trim_matches('/');
     let mut parts = path.split('/').filter(|part| !part.is_empty());
     let owner = parts.next()?;
@@ -1127,7 +1138,24 @@ mod tests {
             parse_github_remote("ssh://git@github.com/owner/repo").as_deref(),
             Some("owner/repo")
         );
+        assert_eq!(
+            parse_github_remote("https://GitHub.COM/Owner/Repo.git").as_deref(),
+            Some("Owner/Repo")
+        );
+        assert_eq!(
+            parse_github_remote("git@GITHUB.COM:Owner/Repo.git").as_deref(),
+            Some("Owner/Repo")
+        );
+        assert_eq!(
+            parse_github_remote("SSH://git@GITHUB.COM:22/Owner/Repo.git").as_deref(),
+            Some("Owner/Repo")
+        );
+        assert_eq!(
+            parse_github_remote("ssh://git@github.com:22/Owner/Repo").as_deref(),
+            Some("Owner/Repo")
+        );
         assert_eq!(parse_github_remote("https://gitlab.com/owner/repo.git"), None);
+        assert_eq!(parse_github_remote("https://notgithub.com/owner/repo.git"), None);
         assert_eq!(parse_github_remote("C:/tmp/bare.git"), None);
         assert_eq!(parse_github_remote(""), None);
     }
