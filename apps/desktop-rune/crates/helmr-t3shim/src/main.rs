@@ -1544,10 +1544,11 @@ fn build_pr_list(reply: &Value) -> Value {
     let providers: Vec<Value> = grouped
         .into_iter()
         .map(|(kind, host, project_ids)| {
+            let searches_on_host = matches!(kind.as_str(), "github" | "gitlab");
             json!({
                 "host": host,
                 "kind": kind,
-                "searchesOnHost": kind == "github",
+                "searchesOnHost": searches_on_host,
                 "actions": [],
                 "projectIds": project_ids,
                 "configured": true,
@@ -1712,7 +1713,7 @@ fn build_pr_activity(reply: &Value) -> Value {
         "reviewers": [],
         "comments": comments,
         "commentCount": comments.len(),
-        "commentsTruncated": false,
+        "commentsTruncated": data["commentsTruncated"].as_bool().unwrap_or(false),
         "reviewThreads": build_review_threads(data),
         "overviewThreads": [],
         "commits": commits,
@@ -2082,7 +2083,11 @@ fn build_issue_detail(reply: &Value) -> Value {
     detail["comments"] = json!(comments);
     detail["commentCount"] = json!(comments.len());
     detail["commentAudiences"] = json!(false);
-    detail["commentsCursor"] = Value::Null;
+    detail["commentsCursor"] = data
+        .get("commentsNextCursor")
+        .filter(|cursor| !cursor.is_null())
+        .cloned()
+        .unwrap_or(Value::Null);
     detail["commentsUnavailable"] = json!(false);
     detail["events"] = json!([]);
     detail["linkedPullRequests"] = json!([]);
@@ -2092,14 +2097,20 @@ fn build_issue_detail(reply: &Value) -> Value {
 
 fn build_issues_comments(reply: &Value) -> Value {
     let comments = build_issue_comments(&reply["data"]);
-    json!({ "comments": comments, "nextCursor": Value::Null })
+    let next_cursor = reply["data"]
+        .get("commentsNextCursor")
+        .filter(|cursor| !cursor.is_null())
+        .cloned()
+        .unwrap_or(Value::Null);
+    json!({ "comments": comments, "nextCursor": next_cursor })
 }
 
 fn build_pr_diff_page(reply: &Value) -> Value {
+    let next_cursor = reply.get("nextCursor").cloned().unwrap_or(Value::Null);
     json!({
         "patch": reply["patch"].as_str().unwrap_or(""),
         "truncated": reply["truncated"].as_bool().unwrap_or(false),
-        "nextCursor": Value::Null,
+        "nextCursor": next_cursor,
         "omittedFileStats": [],
         "withheldFilesReadable": false,
     })
@@ -8923,7 +8934,7 @@ mod tests {
         let provider = &list["providers"][0];
         assert_eq!(provider["kind"], "gitlab");
         assert_eq!(provider["host"], "gitlab.example.com");
-        assert_eq!(provider["searchesOnHost"], false);
+        assert_eq!(provider["searchesOnHost"], true);
         assert_eq!(provider["projectIds"], json!(["p1"]));
 
         let pr_data = json!({
@@ -9106,5 +9117,57 @@ mod tests {
         assert_eq!(trackers[1]["projectCount"], 1);
         assert_eq!(mixed["errors"].as_array().unwrap().len(), 2);
         assert_eq!(mixed["entries"], json!([]));
+    }
+
+    #[test]
+    fn gitlab_pagination_cursors_and_manual_pipeline_wire_through() {
+        let diff = build_pr_diff_page(&json!({
+            "patch": "diff --git a/a.txt b/a.txt\n",
+            "truncated": true,
+            "nextCursor": "12"
+        }));
+        assert_eq!(diff["nextCursor"], "12");
+        assert_eq!(diff["truncated"], true);
+
+        let detail_reply = json!({
+            "ok": true, "provider": "gitlab", "projectId": "p1", "projectTitle": "API",
+            "repository": "acme/api", "host": "gitlab.example.com",
+            "data": {
+                "number": 5, "title": "Broken", "body": "It breaks", "url": "u",
+                "state": "opened", "author": {"login": "ada"}, "assignees": [], "labels": [],
+                "comments": [{"id": "note-21", "author": {"login": "bob"}, "body": "Confirmed", "createdAt": "2026-01-02T00:00:00Z", "url": "u"}],
+                "commentsNextCursor": "2", "commentsTruncated": true
+            }
+        });
+        let detail = build_issue_detail(&detail_reply);
+        assert_eq!(detail["commentsCursor"], "2");
+        let page = build_issues_comments(&detail_reply);
+        assert_eq!(page["nextCursor"], "2");
+        assert_eq!(page["comments"][0]["body"], "Confirmed");
+
+        let activity_reply = json!({
+            "data": {
+                "comments": [{"id": "note-1", "author": {"login": "bob"}, "body": "Nice", "createdAt": "2026-01-02T00:00:00Z"}],
+                "commentsTruncated": true,
+                "reviews": [], "latestReviews": [], "commits": [], "reviewComments": []
+            }
+        });
+        let activity = build_pr_activity(&activity_reply);
+        assert_eq!(activity["commentsTruncated"], true);
+
+        let list = build_pr_list(&json!({
+            "provider": "gitlab",
+            "results": [{
+                "projectId": "p1", "projectTitle": "API", "repository": "acme/api",
+                "host": "gitlab.example.com", "provider": "gitlab", "truncated": false,
+                "items": [{
+                    "number": 4, "title": "Manual pipeline", "url": "u", "author": {"login": "ada"},
+                    "state": "OPEN", "labels": [], "statusCheckRollup": [{"name": "Pipeline #5", "state": "NEUTRAL"}]
+                }]
+            }],
+            "errors": []
+        }));
+        assert_eq!(list["entries"][0]["checksState"], "passing");
+        assert_eq!(list["providers"][0]["searchesOnHost"], true);
     }
 }

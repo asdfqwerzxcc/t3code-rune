@@ -3443,6 +3443,19 @@ fn serve(shared: Arc<Shared>, listener: TcpListener) {
     }
 }
 
+fn is_forge_read(kind: &str) -> bool {
+    matches!(
+        kind,
+        "github_pr_list"
+            | "github_pr_view"
+            | "github_pr_file_contents"
+            | "github_pr_diff"
+            | "github_issue_list"
+            | "github_issue_detail"
+            | "github_issue_comments"
+    )
+}
+
 fn handle_client(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> {
     let _ = stream.set_nodelay(true);
     let mut writer = stream.try_clone()?;
@@ -3485,7 +3498,18 @@ fn handle_client(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> 
             }
         };
         let kind = request.get("type").and_then(Value::as_str).unwrap_or("");
-        if let Some(response) = dispatch(&shared, &request) {
+        if is_forge_read(kind) {
+            // Forge reads wait on an external CLI; run them beside the connection loop so a slow
+            // GitLab call never blocks unrelated RPCs (local git_status, terminals) on this client.
+            let shared = Arc::clone(&shared);
+            let tx = tx.clone();
+            let request = request.clone();
+            std::thread::spawn(move || {
+                if let Some(response) = dispatch(&shared, &request) {
+                    let _ = tx.send(response.to_string());
+                }
+            });
+        } else if let Some(response) = dispatch(&shared, &request) {
             let _ = tx.send(response.to_string());
         }
         if kind == "shutdown" {
