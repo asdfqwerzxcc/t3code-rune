@@ -100,6 +100,8 @@ records! {
         origin_device_id: Option<Id>,
         origin_address: Option<String>,
         origin_message_id: Option<Id>,
+        /// The Dori DM message this inbound is a thread reply to, when it was sent in a thread.
+        parent_id: Option<Id>,
         dori_push_status: Option<Id>,
         dori_push_error: Option<String>,
         dori_pushed_at: Option<Timestamp>,
@@ -137,6 +139,26 @@ records! {
     QuietHours { from: String, to: String, time_zone: String, }
     ReplyChoices { run_id: Id, choices: Vec<String>, }
     LastReply { text: String, at: Timestamp, }
+    /// One message thread under the Dori DM: its parent message and the replies in order.
+    BotThread {
+        /// Host message id of the parent, used for thread visit/reply calls.
+        parent_id: Id,
+        parent_item_id: Id,
+        parent_message_id: Id,
+        read_at: u64,
+        unread: u64,
+        reply_count: u64,
+        last_reply_at: u64,
+        replies: Vec<BotThreadReply>,
+    }
+    BotThreadReply {
+        id: Id,
+        item_id: Id,
+        message_id: Id,
+        parent_id: Id,
+        role: Id,
+        at: u64,
+    }
     BotRun {
         run_id: Id,
         trigger: Option<Id>,

@@ -1452,6 +1452,64 @@ fn build_dori_bot(reply: &Value, state: &ShimState) -> Value {
     })
 }
 
+/// Maps the host's message-thread snapshot onto this shim's T3 item ids so the bots UI can show
+/// reply counts on parent bubbles and a panel for each thread without changing the core item model.
+fn wire_dori_threads(host_threads: &[Value], thread: Option<&ThreadState>) -> Vec<Value> {
+    let item_id_for =
+        |host_id: &str| -> Option<String> { thread?.host_msg_items.get(host_id).cloned() };
+    let message_id_for = |host_id: &str, item_id: &str| -> String {
+        thread
+            .and_then(|thread| thread.items.iter().find(|item| item.id == item_id))
+            .and_then(|item| item.body.get("messageId").and_then(Value::as_str))
+            .map(str::to_string)
+            .unwrap_or_else(|| host_id.to_string())
+    };
+    host_threads
+        .iter()
+        .filter_map(|group| {
+            let parent_id = group.get("parentId").and_then(Value::as_str)?;
+            let parent_item_id = item_id_for(parent_id).unwrap_or_default();
+            let parent_message_id = if parent_item_id.is_empty() {
+                String::new()
+            } else {
+                message_id_for(parent_id, &parent_item_id)
+            };
+            let replies =
+                group.get("replies").and_then(Value::as_array).cloned().unwrap_or_default();
+            let wire_replies: Vec<Value> = replies
+                .iter()
+                .filter_map(|reply| {
+                    let id = reply.get("id").and_then(Value::as_str)?;
+                    let item_id = item_id_for(id).unwrap_or_default();
+                    let message_id = if item_id.is_empty() {
+                        id.to_string()
+                    } else {
+                        message_id_for(id, &item_id)
+                    };
+                    Some(json!({
+                        "id": id,
+                        "itemId": item_id,
+                        "messageId": message_id,
+                        "parentId": parent_id,
+                        "role": reply.get("role").cloned().unwrap_or(json!("")),
+                        "at": reply.get("at").cloned().unwrap_or(json!(0)),
+                    }))
+                })
+                .collect();
+            Some(json!({
+                "parentId": parent_id,
+                "parentItemId": parent_item_id,
+                "parentMessageId": parent_message_id,
+                "readAt": group.get("readAt").cloned().unwrap_or(json!(0)),
+                "unread": group.get("unread").cloned().unwrap_or(json!(0)),
+                "replyCount": group.get("replyCount").cloned().unwrap_or(json!(0)),
+                "lastReplyAt": group.get("lastReplyAt").cloned().unwrap_or(json!(0)),
+                "replies": wire_replies,
+            }))
+        })
+        .collect()
+}
+
 /// Converts host numeric millisecond timestamps in an inbound row to T3's ISO wire format.
 fn wire_inbound_row(mut row: Value) -> Value {
     if let Some(object) = row.as_object_mut() {
@@ -2555,6 +2613,15 @@ fn handle_request(
             }
             let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
             state.add_sub(client_id, &id, SubKind::Thread(thread_id.clone()));
+            if thread_id == DORI_THREAD_ID && !state.dori_threads.is_empty() {
+                // Re-map host message ids now that the Dori thread has hydrated its items.
+                let wire =
+                    wire_dori_threads(&state.dori_threads, state.threads.get(DORI_THREAD_ID));
+                state.push_to_sub(
+                    |kind| matches!(kind, SubKind::BotsThreads),
+                    json!({ "threads": wire }),
+                );
+            }
             state.detail_seq += 1;
             let seq = state.detail_seq;
             let event = match state.threads.get(&thread_id) {
@@ -3081,6 +3148,85 @@ fn handle_request(
                 SubKind::Bots,
             );
             vec![chunk(&id, vec![json!({ "cards": [] })])]
+        }
+        "bots.subscribeThreads" => {
+            state.lock().unwrap_or_else(PoisonError::into_inner).add_sub(
+                client_id,
+                &id,
+                SubKind::BotsThreads,
+            );
+            match host.call(json!({ "type": "dori_threads" })) {
+                Ok(reply) => {
+                    let host_threads =
+                        reply.get("threads").and_then(Value::as_array).cloned().unwrap_or_default();
+                    let wire = {
+                        let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+                        guard.dori_threads = host_threads;
+                        wire_dori_threads(&guard.dori_threads, guard.threads.get(DORI_THREAD_ID))
+                    };
+                    vec![chunk(&id, vec![json!({ "threads": wire })])]
+                }
+                Err(error) => {
+                    eprintln!("helmr-t3shim: bots.subscribeThreads failed: {error}");
+                    vec![chunk(&id, vec![json!({ "threads": [] })])]
+                }
+            }
+        }
+        "bots.threadReply" => {
+            let mut request = json!({
+                "type": "dori_thread_send",
+                "parentId": payload.get("parentId").cloned().unwrap_or(Value::Null),
+                "text": payload.get("text").cloned().unwrap_or(json!(" ")),
+            });
+            if let Some(message_id) = payload.get("messageId") {
+                request["messageId"] = message_id.clone();
+            }
+            match host.call(request) {
+                Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {
+                    vec![exit_success(
+                        &id,
+                        json!({
+                            "duplicate": reply.get("duplicate").cloned().unwrap_or(json!(false)),
+                            "inboundId": reply.get("inboundId").cloned().unwrap_or(Value::Null),
+                            "messageId": reply.get("originMessageId").cloned().unwrap_or(Value::Null),
+                            "status": reply.get("status").cloned().unwrap_or(Value::Null),
+                        }),
+                    )]
+                }
+                Ok(reply) => {
+                    let message = reply
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("helmr-host refused the thread reply")
+                        .to_string();
+                    vec![exit_failure(&id, &message)]
+                }
+                Err(error) => vec![exit_failure(&id, &error)],
+            }
+        }
+        "bots.threadVisit" => {
+            let visited_at = payload.get("visitedAt").and_then(wire_ms).unwrap_or_else(now_ms);
+            match host.call(json!({
+                "type": "dori_thread_visit",
+                "parentId": payload.get("parentId").cloned().unwrap_or(Value::Null),
+                "visitedAt": visited_at,
+            })) {
+                Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {
+                    vec![exit_success(
+                        &id,
+                        json!({ "readAt": reply.get("readAt").cloned().unwrap_or(Value::Null) }),
+                    )]
+                }
+                Ok(reply) => {
+                    let message = reply
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("helmr-host refused the thread visit")
+                        .to_string();
+                    vec![exit_failure(&id, &message)]
+                }
+                Err(error) => vec![exit_failure(&id, &error)],
+            }
         }
         "bots.subscribeInbound" => {
             state.lock().unwrap_or_else(PoisonError::into_inner).add_sub(
@@ -5196,6 +5342,7 @@ enum SubKind {
     Bots,
     BotsList,
     BotsInbound,
+    BotsThreads,
     Thread(String),
     Machines,
     LinkedMachines,
@@ -5301,6 +5448,8 @@ struct ThreadState {
     worktree_path: Option<String>,
     /// When the user last read this thread (host-persisted), for `lastVisitedAt`.
     last_visited_ms: Option<u64>,
+    /// Host message id -> this thread's item id, so host message threads map onto T3 items.
+    host_msg_items: HashMap<String, String>,
 }
 
 impl ThreadState {
@@ -5358,6 +5507,7 @@ impl ThreadState {
             branch,
             worktree_path,
             last_visited_ms,
+            host_msg_items: HashMap::new(),
         }
     }
 
@@ -5490,6 +5640,7 @@ impl ThreadState {
         self.messages.clear();
         self.items.clear();
         self.runs.clear();
+        self.host_msg_items.clear();
         self.next_ordinal = 0;
         self.run_count = 0;
         self.id_seq = 0;
@@ -5542,6 +5693,11 @@ impl ThreadState {
                 let ordinal = self.next_ordinal;
                 self.next_ordinal += 1;
                 let item_id = format!("i-{}-{}", self.id, ordinal);
+                if let Some(host_id) =
+                    message.get("id").and_then(Value::as_str).filter(|id| !id.is_empty())
+                {
+                    self.host_msg_items.insert(host_id.to_string(), item_id.clone());
+                }
                 self.items.push(ItemInfo {
                     id: item_id,
                     kind: "user_message".into(),
@@ -5553,6 +5709,7 @@ impl ThreadState {
                     update_ms: at,
                     body: json!({
                         "messageId": msg_id,
+                        "parentId": message.get("parentId").cloned().unwrap_or(Value::Null),
                         "createdBy": "user",
                         "creationSource": "web",
                         "inputIntent": intent,
@@ -5573,6 +5730,11 @@ impl ThreadState {
                 let ordinal = self.next_ordinal;
                 self.next_ordinal += 1;
                 let item_id = format!("i-{}-{}", self.id, ordinal);
+                if let Some(host_id) =
+                    message.get("id").and_then(Value::as_str).filter(|id| !id.is_empty())
+                {
+                    self.host_msg_items.insert(host_id.to_string(), item_id.clone());
+                }
                 self.messages.push(HistMsg {
                     id: item_id.clone(),
                     role: "assistant".into(),
@@ -5592,6 +5754,7 @@ impl ThreadState {
                     update_ms: at,
                     body: json!({
                         "messageId": item_id,
+                        "parentId": message.get("parentId").cloned().unwrap_or(Value::Null),
                         "text": text,
                         "phase": "final_answer",
                         "streaming": false
@@ -5681,7 +5844,13 @@ impl ThreadState {
         item_id
     }
 
-    fn on_user_message(&mut self, text: &str, input_intent: &str, message_id: Option<String>) {
+    fn on_user_message(
+        &mut self,
+        text: &str,
+        input_intent: &str,
+        message_id: Option<String>,
+        parent_id: Option<String>,
+    ) {
         let at = now_ms();
         let msg_id = message_id.or_else(|| self.pending_user_message.take()).unwrap_or_else(|| {
             self.id_seq += 1;
@@ -5705,6 +5874,7 @@ impl ThreadState {
             if let Some(item) = self.items.iter_mut().find(|item| item.id == existing_item) {
                 item.body["inputIntent"] = json!(input_intent);
                 item.body["text"] = json!(text);
+                item.body["parentId"] = json!(parent_id);
                 item.run_id = Some(active.clone());
                 item.update_ms = at;
             }
@@ -5713,6 +5883,7 @@ impl ThreadState {
                 message.run_id = Some(active);
                 message.at = at;
             }
+            self.host_msg_items.insert(msg_id.clone(), existing_item);
             self.updated_ms = at;
             self.running = true;
             return;
@@ -5727,6 +5898,7 @@ impl ThreadState {
             attachments: Vec::new(),
         });
         let item_id = format!("i-{}-{}", self.id, self.next_ordinal);
+        self.host_msg_items.insert(msg_id.clone(), item_id.clone());
         self.push_item(ItemInfo {
             id: item_id,
             kind: "user_message".into(),
@@ -5738,6 +5910,7 @@ impl ThreadState {
             update_ms: at,
             body: json!({
                 "messageId": msg_id,
+                "parentId": parent_id,
                 "createdBy": "user",
                 "creationSource": "web",
                 "inputIntent": input_intent,
@@ -6010,15 +6183,26 @@ impl ThreadState {
         (item_id, created, offset_before)
     }
 
-    fn on_assistant_final(&mut self, text: &str) {
+    fn on_assistant_final(
+        &mut self,
+        text: &str,
+        host_message_id: Option<&str>,
+        parent_id: Option<&str>,
+    ) {
         let at = now_ms();
         let item_id = match self.active_assistant.take() {
             Some(id) => id,
             None => self.ensure_assistant_item(at),
         };
         self.active_assistant = None;
+        if let Some(host_id) = host_message_id.filter(|id| !id.is_empty()) {
+            self.host_msg_items.insert(host_id.to_string(), item_id.clone());
+        }
         if let Some(item) = self.items.iter_mut().find(|item| item.id == item_id) {
             item.body["text"] = json!(text);
+            if let Some(parent) = parent_id.filter(|parent| !parent.is_empty()) {
+                item.body["parentId"] = json!(parent);
+            }
             item.body["streaming"] = json!(false);
             item.streaming = false;
             item.status = "completed".into();
@@ -6477,6 +6661,9 @@ struct ShimState {
     /// The latest host `dori_status` reply, refreshed after sends and inbound changes so the T3
     /// Dori bot record (sidebar row and details status section) stays current.
     dori_status: Option<Value>,
+    /// The latest host Dori message-thread snapshot (host message ids); mapped to T3 item ids
+    /// when sent to `bots.subscribeThreads` streams.
+    dori_threads: Vec<Value>,
     /// An updated Dori bot record waiting to be sent to `bots.subscribe` streams.
     pending_bots: Option<Value>,
     manager_id: String,
@@ -6577,6 +6764,7 @@ impl ShimState {
             catalog_error: None,
             helmr_machines: None,
             dori_status: None,
+            dori_threads: Vec::new(),
             pending_bots: None,
             manager_id: format!(
                 "helmr-host-{}",
@@ -6671,6 +6859,26 @@ impl ShimState {
                     })
                 };
                 self.push_to_sub(|kind| matches!(kind, SubKind::TerminalMetadata), event);
+            }
+            Some("dori_threads_changed") => {
+                let incoming =
+                    value.get("threads").and_then(Value::as_array).cloned().unwrap_or_default();
+                for group in &incoming {
+                    let Some(parent_id) = group.get("parentId").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    match self.dori_threads.iter_mut().find(|known| {
+                        known.get("parentId").and_then(Value::as_str) == Some(parent_id)
+                    }) {
+                        Some(known) => *known = group.clone(),
+                        None => self.dori_threads.push(group.clone()),
+                    }
+                }
+                let wire = wire_dori_threads(&incoming, self.threads.get(DORI_THREAD_ID));
+                self.push_to_sub(
+                    |kind| matches!(kind, SubKind::BotsThreads),
+                    json!({ "threads": wire }),
+                );
             }
             Some("inbound_changed") => {
                 let event = json!({
@@ -6787,7 +6995,9 @@ impl ShimState {
                                 .unwrap_or("turn_start");
                             let message_id =
                                 event.get("messageId").and_then(Value::as_str).map(str::to_string);
-                            thread.on_user_message(text, intent, message_id);
+                            let parent_id =
+                                event.get("parentId").and_then(Value::as_str).map(str::to_string);
+                            thread.on_user_message(text, intent, message_id, parent_id);
                             shell_dirty = true;
                         }
                         "run_started" => {
@@ -6816,8 +7026,14 @@ impl ShimState {
                             }
                         }
                         "assistant_final" => {
+                            let message_id =
+                                event.get("messageId").and_then(Value::as_str).map(str::to_string);
+                            let parent_id =
+                                event.get("parentId").and_then(Value::as_str).map(str::to_string);
                             thread.on_assistant_final(
                                 event.get("text").and_then(Value::as_str).unwrap_or(""),
+                                message_id.as_deref(),
+                                parent_id.as_deref(),
                             );
                         }
                         "tool_start" => {
@@ -7948,7 +8164,7 @@ mod tests {
             &json!({"id":"t-1","title":"New thread","status":"idle","updatedAt":1}),
             1,
         );
-        thread.on_user_message("hi", "turn_start", None);
+        thread.on_user_message("hi", "turn_start", None, None);
         let (first_item, created, offset) = thread.on_text_delta("PO");
         assert!(created);
         assert_eq!(offset, 0);
@@ -8555,6 +8771,132 @@ mod tests {
         let record = state.thread_record(state.threads.get("bot-dori").unwrap());
         assert_eq!(record["lastVisitedAt"], iso(4_000));
         assert_eq!(record["latestRunCompletedAt"], iso(3_000));
+    }
+
+    #[test]
+    fn hydrated_thread_replies_map_host_message_ids_to_t3_items_and_keep_thread_metadata() {
+        let mut thread = ThreadState::from_summary(
+            &json!({"id":"bot-dori","title":"Dori","status":"idle","updatedAt": 5_000u64}),
+            9_000,
+        );
+        thread.hydrate_from(&[
+            json!({"id":"root-1","role":"user","text":"Root","inputIntent":"turn_start","at": 1_000u64}),
+            json!({"id":"reply-1","parentId":"root-1","role":"user","text":"Thread q","inputIntent":"turn_start","at": 2_000u64}),
+            json!({"id":"reply-2","parentId":"root-1","role":"assistant","text":"Thread a","at": 3_000u64}),
+        ]);
+        let host_threads = vec![json!({
+            "parentId": "root-1", "role": "user", "at": 1_000u64, "readAt": 0u64,
+            "unread": 2u64, "replyCount": 2u64, "lastReplyAt": 3_000u64,
+            "replies": [
+                {"id":"reply-1","parentId":"root-1","role":"user","text":"Thread q","at":2_000u64},
+                {"id":"reply-2","parentId":"root-1","role":"assistant","text":"Thread a","at":3_000u64}
+            ]
+        })];
+        let wire = wire_dori_threads(&host_threads, Some(&thread));
+        assert_eq!(wire.len(), 1);
+        assert_eq!(wire[0]["parentId"], "root-1");
+        assert_eq!(wire[0]["parentItemId"], "i-bot-dori-0");
+        assert_eq!(wire[0]["replyCount"], 2);
+        assert_eq!(wire[0]["unread"], 2, "host thread unread is passed through");
+        assert_eq!(wire[0]["lastReplyAt"], 3_000);
+        assert_eq!(wire[0]["replies"][0]["itemId"], "i-bot-dori-1");
+        assert_eq!(wire[0]["replies"][0]["parentId"], "root-1");
+        assert_eq!(wire[0]["replies"][1]["itemId"], "i-bot-dori-2");
+        assert_eq!(wire[0]["replies"][1]["role"], "assistant");
+        assert_eq!(wire[0]["replies"][1]["at"], 3_000);
+        assert!(wire[0]["replies"][1].get("text").is_none(), "wire replies omit message text");
+        let user_item = thread.items.iter().find(|item| item.id == "i-bot-dori-1").unwrap();
+        let assistant_item = thread.items.iter().find(|item| item.id == "i-bot-dori-2").unwrap();
+        let parent_item = thread.items.iter().find(|item| item.id == "i-bot-dori-0").unwrap();
+        assert_eq!(user_item.body["parentId"], "root-1", "hydrated reply item carries its parent");
+        assert_eq!(
+            assistant_item.body["parentId"], "root-1",
+            "hydrated Dori reply item carries its parent"
+        );
+        assert_eq!(parent_item.body["parentId"], Value::Null, "root item has no parent");
+    }
+
+    #[test]
+    fn live_thread_events_map_host_ids_before_the_snapshot_arrives() {
+        let mut thread = ThreadState::from_summary(
+            &json!({"id":"bot-dori","title":"Dori","status":"idle","updatedAt": 5_000u64}),
+            9_000,
+        );
+        thread.hydrate_from(&[json!({"id":"root-1","role":"user","text":"Root","inputIntent":"turn_start","at": 1_000u64})]);
+        thread.on_user_message(
+            "Thread q",
+            "turn_start",
+            Some("reply-1".into()),
+            Some("root-1".into()),
+        );
+        thread.on_assistant_final("Thread a", Some("reply-2"), Some("root-1"));
+        let host_threads = vec![json!({
+            "parentId": "root-1", "role": "user", "at": 1_000u64, "readAt": 0u64,
+            "unread": 1u64, "replyCount": 2u64, "lastReplyAt": 3_000u64,
+            "replies": [
+                {"id":"reply-1","parentId":"root-1","role":"user","text":"Thread q","at":2_000u64},
+                {"id":"reply-2","parentId":"root-1","role":"assistant","text":"Thread a","at":3_000u64}
+            ]
+        })];
+        let wire = wire_dori_threads(&host_threads, Some(&thread));
+        let reply_items = wire[0]["replies"].as_array().unwrap();
+        let user_item = reply_items[0]["itemId"].as_str().unwrap();
+        let assistant_item = reply_items[1]["itemId"].as_str().unwrap();
+        assert!(
+            user_item.starts_with("i-bot-dori-"),
+            "live user reply maps to its T3 item: {user_item}"
+        );
+        assert!(
+            assistant_item.starts_with("i-bot-dori-"),
+            "live Dori reply maps to its T3 item: {assistant_item}"
+        );
+        assert!(thread.items.iter().any(|item| item.id == user_item
+            && item.body["text"] == "Thread q"
+            && item.body["parentId"] == "root-1"));
+        assert!(thread.items.iter().any(|item| item.id == assistant_item
+            && item.body["text"] == "Thread a"
+            && item.body["parentId"] == "root-1"));
+        assert_eq!(wire[0]["parentItemId"], "i-bot-dori-0");
+    }
+
+    #[test]
+    fn dori_threads_changed_updates_the_cached_snapshot() {
+        let hello = json!({"project":{"name":"workspace","root":"."},"model":"m","engine":"omo","threads":[]});
+        let mut state = ShimState::new(&hello, "t");
+        let mut thread = ThreadState::from_summary(
+            &json!({"id":"bot-dori","title":"Dori","status":"idle","updatedAt": 1}),
+            1,
+        );
+        thread.hydrate_from(&[
+            json!({"id":"root-1","role":"user","text":"Root one","inputIntent":"turn_start","at": 10u64}),
+            json!({"id":"root-2","role":"user","text":"Root two","inputIntent":"turn_start","at": 20u64}),
+            json!({"id":"reply-2","parentId":"root-2","role":"assistant","text":"Answer","at": 30u64}),
+        ]);
+        state.threads.insert("bot-dori".into(), thread);
+        state.on_host_push(&json!({
+            "type": "dori_threads_changed",
+            "threads": [{"parentId":"root-1","replyCount":0u64,"unread":0u64,"lastReplyAt":0u64,"readAt":0u64,"replies":[]}]
+        }));
+        assert_eq!(state.dori_threads.len(), 1);
+        // A later per-parent delta only updates that parent and keeps the other cached groups.
+        state.on_host_push(&json!({
+            "type": "dori_threads_changed",
+            "threads": [{
+                "parentId":"root-2","replyCount":1u64,"unread":1u64,"lastReplyAt":30u64,"readAt":0u64,
+                "replies":[{"id":"reply-2","parentId":"root-2","role":"assistant","at":30u64}]
+            }]
+        }));
+        assert_eq!(state.dori_threads.len(), 2, "delta merges without dropping cached parents");
+        let root_one = state.dori_threads.iter().find(|g| g["parentId"] == "root-1").unwrap();
+        let root_two = state.dori_threads.iter().find(|g| g["parentId"] == "root-2").unwrap();
+        assert_eq!(root_one["replyCount"], 0);
+        assert_eq!(root_two["replyCount"], 1);
+        assert_eq!(root_two["unread"], 1);
+        let wire = wire_dori_threads(&state.dori_threads, state.threads.get("bot-dori"));
+        let wire_two = wire.iter().find(|g| g["parentId"] == "root-2").unwrap();
+        assert_eq!(wire_two["parentItemId"], "i-bot-dori-1");
+        assert_eq!(wire_two["replies"][0]["itemId"], "i-bot-dori-2");
+        assert!(wire_two["replies"][0].get("text").is_none());
     }
 
     #[test]

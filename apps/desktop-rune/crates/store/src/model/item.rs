@@ -43,6 +43,8 @@ records! {
 
     pub struct UserMessage {
         pub message_id: Id,
+        /// The parent message when this message is a reply inside a message thread.
+        pub parent_id: Option<Id>,
         pub created_by: Actor,
         pub creation_source: Id,
         /// `turn_start`, `queued_turn`, `steer` or `promoted_queued_to_steer`.
@@ -69,6 +71,8 @@ records! {
 
     pub struct AssistantMessage {
         pub message_id: Id,
+        /// The parent message when this message is a reply inside a message thread.
+        pub parent_id: Option<Id>,
         pub text: String,
         /// `commentary`, `partial_answer` or `final_answer`.
         pub phase: Option<Id>,
