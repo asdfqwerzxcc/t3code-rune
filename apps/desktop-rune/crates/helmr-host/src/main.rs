@@ -4601,6 +4601,7 @@ fn dispatch_until(
             }
         }
         "github_pr_list"
+        | "github_pr_list_stats"
         | "github_pr_view"
         | "github_pr_file_contents"
         | "github_pr_diff"
@@ -6715,5 +6716,23 @@ mod tests {
             std::thread::sleep(Duration::from_millis(2));
         }
         assert_eq!(started.load(Ordering::SeqCst), 3, "the queued job runs after a worker frees");
+    }
+
+    #[test]
+    fn forge_list_stats_dispatch_reaches_host_handler() {
+        let opts = test_options("forge-list-stats-dispatch");
+        let shared = Arc::new(Shared::new(opts));
+        let response =
+            dispatch(&shared, &json!({"id": 7, "type": "github_pr_list_stats", "refs": []}))
+                .unwrap();
+        assert_eq!(response["id"], 7);
+        assert_eq!(response["ok"], true, "{response}");
+        assert_eq!(response["type"], "forge_result", "{response}");
+        assert_eq!(response["provider"], "gitlab", "{response}");
+        assert_eq!(response["stats"], json!([]), "{response}");
+        assert!(
+            !response["message"].as_str().unwrap_or("").contains("unknown request type"),
+            "{response}"
+        );
     }
 }

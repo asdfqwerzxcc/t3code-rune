@@ -514,14 +514,18 @@ fn run_auth_probe_outcome(
         match result {
             Ok((success, stdout, stderr)) => {
                 match auth_hosts_from_output(success, &stdout, &stderr) {
-                    Ok(Some(hosts)) => {
-                        for host in hosts {
+                    Ok(outcome) => {
+                        for host in outcome.hosts {
                             if !found.contains(&host) {
                                 found.push(host);
                             }
                         }
+                        if let Some(error) = outcome.failure
+                            && !unsupported_all_attempt(args, &error)
+                        {
+                            last_error = Some(error);
+                        }
                     }
-                    Ok(None) => {}
                     Err(error) => {
                         if !unsupported_all_attempt(args, &error) {
                             last_error = Some(error);
@@ -568,24 +572,79 @@ fn auth_status_hosts(
     run_auth_probe(bin, &attempts, deadline)
 }
 
+/// Non-login failure markers in glab auth output (offline/denied/unauthorized/generic error).
+fn auth_failure_text(text: &str) -> Option<String> {
+    let mut failures: Vec<&str> = Vec::new();
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if lower.contains("not logged in") || lower.contains("logged in to ") {
+            continue;
+        }
+        let failure = lower.contains("connection refused")
+            || lower.contains("could not resolve host")
+            || lower.contains("no such host")
+            || lower.contains("network is unreachable")
+            || lower.contains("network unreachable")
+            || lower.contains("temporary failure in name resolution")
+            || lower.contains("dial tcp")
+            || lower.contains("no route to host")
+            || lower.contains("tls handshake timeout")
+            || lower.contains("connection timed out")
+            || lower.contains("i/o timeout")
+            || lower.contains("error connecting")
+            || lower.contains("http 401")
+            || lower.contains("401 unauthorized")
+            || lower.contains("unauthorized")
+            || lower.contains("bad credentials")
+            || lower.contains("invalid token")
+            || lower.contains("invalid_grant")
+            || lower.contains("http 403")
+            || lower.contains("403 forbidden")
+            || lower.contains("forbidden")
+            || lower.contains("insufficient permission")
+            || lower.contains("access denied")
+            || lower.contains("permission denied")
+            || lower.contains("rate limit")
+            || lower.contains("http 429")
+            || lower.contains("429 too many")
+            || lower.contains("error:")
+            || lower.contains("error ")
+            || lower.contains("fatal")
+            || (lower.starts_with('✗') && !lower.contains("not logged in"));
+        if failure {
+            failures.push(line);
+        }
+    }
+    (!failures.is_empty()).then(|| failures.join("\n"))
+}
+
 /// Interprets one `glab auth status` result. A failed process with no logged-in host block is a
 /// classified probe failure (offline/denied/etc.) unless it is glab's genuine "not logged in"
-/// answer; only that clears the cached hosts.
+/// answer; per-host failures alongside a logged-in host are also preserved.
 fn auth_hosts_from_output(
     success: bool,
     stdout: &str,
     stderr: &str,
-) -> Result<Option<Vec<String>>, GlabFailure> {
-    let hosts = parse_auth_status_hosts(&format!("{stdout}\n{stderr}"));
+) -> Result<AuthProbeOutcome, GlabFailure> {
+    let combined = format!("{stdout}\n{stderr}");
+    let hosts = parse_auth_status_hosts(&combined);
+    let failure = auth_failure_text(&combined).map(|text| classify_glab_failure("", &text));
     if !hosts.is_empty() {
-        return Ok(Some(hosts));
+        return Ok(AuthProbeOutcome { hosts, failure });
+    }
+    if let Some(failure) = failure {
+        return Err(failure);
     }
     if success {
-        return Ok(None);
+        return Ok(AuthProbeOutcome::ok(Vec::new()));
     }
-    let combined = format!("{stdout}\n{stderr}").to_lowercase();
-    if combined.contains("not logged in") || combined.contains("not logged into any gitlab") {
-        return Ok(None);
+    let lower = combined.to_lowercase();
+    if lower.contains("not logged in") || lower.contains("not logged into any gitlab") {
+        return Ok(AuthProbeOutcome::ok(Vec::new()));
     }
     Err(classify_glab_failure(stderr, stdout))
 }
@@ -2837,19 +2896,32 @@ fn handle_pr_view(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Valu
     }
     let draft = mr.get("draft").and_then(Value::as_bool).unwrap_or(false)
         || mr.get("work_in_progress").and_then(Value::as_bool).unwrap_or(false);
-    let source_project = mr
-        .get("target_project_id")
-        .and_then(Value::as_u64)
-        .zip(mr.get("source_project_id").and_then(Value::as_u64))
-        .filter(|(target_id, source_id)| target_id != source_id)
-        .map(|_| {
-            mr.get("source_project")
-                .and_then(|project| project.get("path_with_namespace"))
-                .and_then(Value::as_str)
-                .unwrap_or("")
-                .to_string()
-        })
-        .filter(|name| !name.is_empty());
+    let source_project_id = mr.get("source_project_id").and_then(Value::as_u64);
+    let target_project_id = mr.get("target_project_id").and_then(Value::as_u64);
+    let fork_source_id =
+        source_project_id.filter(|source| target_project_id.is_none_or(|target| target != *source));
+    let source_project = fork_source_id.and_then(|source_id| {
+        let inline = mr
+            .get("source_project")
+            .and_then(|project| project.get("path_with_namespace"))
+            .and_then(Value::as_str)
+            .filter(|name| !name.is_empty())
+            .map(str::to_string);
+        if inline.is_some() {
+            return inline;
+        }
+        let path = format!("projects/{source_id}");
+        ctx.get(&target.root, &host, &path)
+            .ok()
+            .and_then(|raw| parse_json(&raw, "project").ok())
+            .and_then(|project| {
+                project
+                    .get("path_with_namespace")
+                    .and_then(Value::as_str)
+                    .filter(|name| !name.is_empty())
+                    .map(str::to_string)
+            })
+    });
     let merged_by = mr.get("merged_by").and_then(|user| {
         user.get("username").and_then(Value::as_str).map(|username| {
             json!({
@@ -6409,23 +6481,22 @@ mod tests {
         )
         .unwrap_err();
         assert_eq!(failed.reason, "offline");
-        assert_eq!(
-            auth_hosts_from_output(false, "You are not logged into any GitLab hosts.", "").unwrap(),
-            None
-        );
-        assert_eq!(
-            auth_hosts_from_output(true, "You are not logged into any GitLab hosts.", "").unwrap(),
-            None
-        );
-        assert_eq!(
-            auth_hosts_from_output(
-                false,
-                "git.acme.dev\n  ✓ Logged in to git.acme.dev as ada (token)",
-                ""
-            )
-            .unwrap(),
-            Some(vec!["git.acme.dev".to_string()])
-        );
+        let not_logged =
+            auth_hosts_from_output(false, "You are not logged into any GitLab hosts.", "").unwrap();
+        assert!(not_logged.hosts.is_empty());
+        assert!(not_logged.failure.is_none());
+        let not_logged_success =
+            auth_hosts_from_output(true, "You are not logged into any GitLab hosts.", "").unwrap();
+        assert!(not_logged_success.hosts.is_empty());
+        assert!(not_logged_success.failure.is_none());
+        let logged = auth_hosts_from_output(
+            false,
+            "git.acme.dev\n  ✓ Logged in to git.acme.dev as ada (token)",
+            "",
+        )
+        .unwrap();
+        assert_eq!(logged.hosts, vec!["git.acme.dev".to_string()]);
+        assert!(logged.failure.is_none());
 
         let _auth_guard = AUTH_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         wait_for_background_auth_refresh();
@@ -6436,17 +6507,13 @@ mod tests {
         );
         assert_eq!(seeded.hosts, vec!["code.acme.dev".to_string()]);
         let nonzero = authenticated_hosts_impl(
-            &|| {
-                match auth_hosts_from_output(
-                    false,
-                    "",
-                    "error connecting to code.acme.dev: connection refused",
-                ) {
-                    Ok(Some(hosts)) => Ok(hosts),
-                    Ok(None) => Ok(Vec::new()),
-                    Err(error) => Err(error),
-                }
-                .into()
+            &|| match auth_hosts_from_output(
+                false,
+                "",
+                "error connecting to code.acme.dev: connection refused",
+            ) {
+                Ok(outcome) => outcome,
+                Err(error) => AuthProbeOutcome::failed(error),
             },
             false,
         );
@@ -7387,6 +7454,107 @@ diff --git a/fake-target.txt b/fake-target.txt
         assert_eq!(calls.len(), 1, "two rows share one batched GraphQL read");
         assert_eq!(calls[0]["query"], MERGE_REQUEST_STATS_GRAPHQL_QUERY);
         assert_eq!(calls[0]["variables"]["iids"], json!(["3", "7"]));
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn auth_status_partial_host_failure_keeps_hosts_and_offline_failure() {
+        let mixed = "gitlab.com\n  ✓ Logged in to gitlab.com as ada (token)\ncode.acme.dev\n  ✗ Error connecting to code.acme.dev: dial tcp: connection refused\n";
+        let outcome = auth_hosts_from_output(true, mixed, "").unwrap();
+        assert_eq!(outcome.hosts, vec!["gitlab.com".to_string()]);
+        assert_eq!(
+            outcome.failure.as_ref().map(|failure| failure.reason.as_str()),
+            Some("offline")
+        );
+
+        let masked = auth_hosts_from_output(
+            false,
+            "You are not logged into any GitLab hosts.\nerror connecting to code.acme.dev: connection refused",
+            "",
+        )
+        .unwrap_err();
+        assert_eq!(masked.reason, "offline", "not-logged-in must not mask offline");
+
+        let _auth_guard = AUTH_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        wait_for_background_auth_refresh();
+        *AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let seeded = authenticated_hosts_impl(
+            &|| AuthProbeOutcome::ok(vec!["gitlab.com".to_string(), "code.acme.dev".to_string()]),
+            false,
+        );
+        assert_eq!(seeded.hosts.len(), 2);
+        let attempts = auth_probe_attempts(false, "");
+        let lookup = authenticated_hosts_impl(
+            &|| {
+                run_auth_probe_outcome(&attempts, None, |args, _, _, _| {
+                    if args.iter().any(|arg| arg == "--all") {
+                        Ok((true, mixed.to_string(), String::new()))
+                    } else {
+                        Ok((
+                            true,
+                            "You are not logged into any GitLab hosts.".to_string(),
+                            String::new(),
+                        ))
+                    }
+                })
+            },
+            false,
+        );
+        assert!(
+            lookup.hosts.iter().any(|host| host == "gitlab.com")
+                && lookup.hosts.iter().any(|host| host == "code.acme.dev"),
+            "partial host failure must union with cached hosts: {lookup:?}"
+        );
+        assert_eq!(lookup.failure.as_ref().map(|failure| failure.reason.as_str()), Some("offline"));
+        *AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    #[test]
+    fn fork_mr_detail_resolves_source_project_id_when_object_is_absent() {
+        let (dir, project) = gitlab_repo("fork-source", "https://gitlab.example.com/acme/api.git");
+        let mr = r#"{"iid": 7, "title": "Fork fix", "web_url": "https://gitlab.example.com/acme/api/-/merge_requests/7", "sha": "abc123", "source_project_id": 99, "target_project_id": 1}"#;
+        let calls = std::sync::Arc::new(std::sync::Mutex::new(Vec::<String>::new()));
+        let seen = std::sync::Arc::clone(&calls);
+        let run = move |_root: &Path,
+                        _host: &str,
+                        req: &GlabRequest|
+              -> Result<String, GlabFailure> {
+            seen.lock().unwrap_or_else(PoisonError::into_inner).push(req.path.to_string());
+            let path = req.path;
+            if path.ends_with("/merge_requests/7") {
+                return Ok(mr.to_string());
+            }
+            if path == "projects/99" {
+                return Ok(r#"{"id": 99, "path_with_namespace": "fork-user/app"}"#.to_string());
+            }
+            if path.contains("/discussions")
+                || path.contains("/commits")
+                || path.contains("/approvals")
+            {
+                return Ok(if path.contains("/approvals") {
+                    r#"{"approved": false, "approved_by": []}"#.to_string()
+                } else {
+                    "[]".to_string()
+                });
+            }
+            if path == "graphql" {
+                return Ok(r#"{"data":{"metadata":{"enterprise":true},"project":{"mergeRequests":{"nodes":[{"iid":"7","approved":false,"approvedBy":{"nodes":[]},"reviewers":{"nodes":[]}}]}}}}"#.to_string());
+            }
+            Err(GlabFailure::new("not-found", "no fixture"))
+        };
+        let reply = handle_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_pr_view", "projectId": "p1", "number": 7}),
+            &run,
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["data"]["headRepository"]["nameWithOwner"], "fork-user/app", "{reply}");
+        let calls = calls.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(
+            calls.iter().filter(|path| *path == "projects/99").count(),
+            1,
+            "source project id resolved once: {calls:?}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

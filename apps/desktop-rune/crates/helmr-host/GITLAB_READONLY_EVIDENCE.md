@@ -194,6 +194,15 @@ are read-only), per the brief's dropped write-mutation scope.
   helmr-t3shim `tests::list_stats_route_forwards_refs_and_returns_host_stats`);
   userless scp-like remotes such as `gitlab.example.com:group/app.git` parse while
   Windows drive paths still do not.
+  Twentieth gate-review fixes: the host dispatch arm includes `github_pr_list_stats`
+  so shim `pullRequests.listStats` reaches the batched GitLab stats handler
+  (`tests::forge_list_stats_dispatch_reaches_host_handler`); auth status parsing keeps
+  per-host failures alongside discovered hosts (offline/denied etc.) and does not let
+  "not logged in" mask failure markers, so failed probes union cached hosts with the
+  classification (`gitlab::tests::auth_status_partial_host_failure_keeps_hosts_and_offline_failure`);
+  fork MR detail resolves distinct `source_project_id` through `projects/:id` when
+  `source_project` is absent
+  (`gitlab::tests::fork_mr_detail_resolves_source_project_id_when_object_is_absent`).
 - r3 local Git served — `git_support::tests::local_git_status_diff_and_commit_work_on_a_gitlab_remote_without_any_cli`
   covers local Git status/diff/stage/commit with a GitLab remote and no GitLab CLI.
 - r3 ADE part handed-off: lead (dori) / Helmr ADE owner — **unmet here**: no ADE
@@ -216,7 +225,7 @@ Run from `apps/desktop-rune` with `cargo +1.99.1-x86_64-pc-windows-gnu`:
 - `cargo fmt --all -- --check`
 - `cargo clippy --locked -p helmr-host -p helmr-t3shim -p t3-composer-menus --all-targets --no-deps`
 
-Test counts after the nineteenth gate-review fixes: helmr-host 174 passed, helmr-t3shim
+Test counts after the twentieth gate-review fixes: helmr-host 177 passed, helmr-t3shim
 48 passed, t3-pr-list 31 passed, t3-pr-detail 9 passed; t3-composer-menus 24 passed and
 t3-pr-code 15 passed in prior runs and were unchanged this round.
 
