@@ -1,14 +1,44 @@
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::path::Path;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
 pub const HUMAN_ACTOR: &str = "local-owner";
+pub const ANONYMOUS_ACTOR: &str = "anonymous";
 const APPROVALS_FILE: &str = "git-approvals.json";
 const AUDIT_FILE: &str = "git-audit.jsonl";
+const LOCK_FILE: &str = "git-approvals.lock";
+const LOCK_WAIT: Duration = Duration::from_secs(5);
 const APPROVAL_TTL_MS: u64 = 10 * 60 * 1000;
 const MAX_FIELD_CHARS: usize = 120;
+
+static PROCESS_LOCK: Mutex<()> = Mutex::new(());
+static TEMP_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Principal {
+    Human,
+    Bot(String),
+    Anonymous,
+}
+
+impl Principal {
+    pub fn actor(&self) -> &str {
+        match self {
+            Principal::Human => HUMAN_ACTOR,
+            Principal::Bot(actor) => actor,
+            Principal::Anonymous => ANONYMOUS_ACTOR,
+        }
+    }
+
+    pub fn is_human(&self) -> bool {
+        matches!(self, Principal::Human)
+    }
+}
 
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as u64
@@ -21,19 +51,6 @@ fn clean_field(raw: &str) -> String {
         .collect::<String>()
         .trim()
         .to_string()
-}
-
-pub fn actor_of(request: &Value) -> String {
-    request
-        .get("actor")
-        .and_then(Value::as_str)
-        .map(clean_field)
-        .filter(|actor| !actor.is_empty())
-        .unwrap_or_else(|| HUMAN_ACTOR.to_string())
-}
-
-pub fn is_human_actor(actor: &str) -> bool {
-    actor == HUMAN_ACTOR
 }
 
 pub fn canonical_repo(root: &Path) -> String {
@@ -94,27 +111,85 @@ struct Approval {
     consumed_at: Option<u64>,
 }
 
-fn load_state(state_dir: &Path) -> ApprovalState {
-    fs::read(state_dir.join(APPROVALS_FILE))
-        .ok()
-        .and_then(|bytes| serde_json::from_slice::<ApprovalState>(&bytes).ok())
-        .unwrap_or_default()
+struct FileLock {
+    _file: File,
 }
 
-fn save_state(state_dir: &Path, state: &ApprovalState) {
-    let _ = fs::create_dir_all(state_dir);
-    let path = state_dir.join(APPROVALS_FILE);
-    let tmp = path.with_extension("json.tmp");
-    if let Ok(bytes) = serde_json::to_vec_pretty(state) {
-        if fs::write(&tmp, &bytes).is_ok() && fs::rename(&tmp, &path).is_ok() {
-            return;
+struct StateLock {
+    _process: MutexGuard<'static, ()>,
+    _file: FileLock,
+}
+
+fn acquire_file_lock(state_dir: &Path) -> Result<FileLock, String> {
+    fs::create_dir_all(state_dir)
+        .map_err(|error| format!("cannot create state dir {}: {error}", state_dir.display()))?;
+    let path = state_dir.join(LOCK_FILE);
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&path)
+        .map_err(|error| format!("cannot open state lock {}: {error}", path.display()))?;
+    let deadline = Instant::now() + LOCK_WAIT;
+    loop {
+        match file.try_lock() {
+            Ok(()) => return Ok(FileLock { _file: file }),
+            Err(std::fs::TryLockError::WouldBlock) => {
+                if Instant::now() >= deadline {
+                    return Err(format!("timed out waiting for state lock {}", path.display()));
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(std::fs::TryLockError::Error(error)) => {
+                return Err(format!("cannot lock state {}: {error}", path.display()));
+            }
         }
-        let _ = fs::remove_file(&tmp);
-        let _ = fs::write(&path, &bytes);
     }
 }
 
-fn append_audit(
+fn lock_state(state_dir: &Path) -> Result<StateLock, String> {
+    let process = PROCESS_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    let file = acquire_file_lock(state_dir)?;
+    Ok(StateLock { _process: process, _file: file })
+}
+
+fn load_state(state_dir: &Path) -> Result<ApprovalState, String> {
+    let path = state_dir.join(APPROVALS_FILE);
+    match fs::read(&path) {
+        Ok(bytes) => serde_json::from_slice::<ApprovalState>(&bytes)
+            .map_err(|error| format!("approval state {} is invalid: {error}", path.display())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(ApprovalState::default()),
+        Err(error) => Err(format!("cannot read approval state {}: {error}", path.display())),
+    }
+}
+
+fn save_state(state_dir: &Path, state: &ApprovalState) -> Result<(), String> {
+    fs::create_dir_all(state_dir)
+        .map_err(|error| format!("cannot create state dir {}: {error}", state_dir.display()))?;
+    let path = state_dir.join(APPROVALS_FILE);
+    let bytes = serde_json::to_vec_pretty(state)
+        .map_err(|error| format!("cannot encode approval state: {error}"))?;
+    let unique = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let tmp = state_dir.join(format!("{APPROVALS_FILE}.{}.{unique}.tmp", std::process::id()));
+    {
+        let mut file =
+            OpenOptions::new().write(true).create_new(true).open(&tmp).map_err(|error| {
+                format!("cannot create approval temp file {}: {error}", tmp.display())
+            })?;
+        if let Err(error) = file.write_all(&bytes).and_then(|_| file.sync_all()) {
+            let _ = fs::remove_file(&tmp);
+            return Err(format!("cannot write approval state {}: {error}", tmp.display()));
+        }
+    }
+    if let Err(error) = fs::rename(&tmp, &path) {
+        let _ = fs::remove_file(&tmp);
+        return Err(format!("cannot persist approval state {}: {error}", path.display()));
+    }
+    Ok(())
+}
+
+fn append_audit_locked(
     state_dir: &Path,
     actor: &str,
     action: &str,
@@ -122,9 +197,9 @@ fn append_audit(
     approval: Option<&str>,
     result: &str,
     reason: Option<&str>,
-) {
-    use std::io::Write;
-    let _ = fs::create_dir_all(state_dir);
+) -> Result<(), String> {
+    fs::create_dir_all(state_dir)
+        .map_err(|error| format!("cannot create state dir {}: {error}", state_dir.display()))?;
     let mut entry = json!({
         "at": now_ms(),
         "actor": actor,
@@ -136,30 +211,22 @@ fn append_audit(
     if let Some(reason) = reason {
         entry["reason"] = json!(reason);
     }
-    if let Ok(line) = serde_json::to_string(&entry)
-        && let Ok(mut file) =
-            fs::OpenOptions::new().create(true).append(true).open(state_dir.join(AUDIT_FILE))
-    {
-        let _ = writeln!(file, "{line}");
-    }
+    let mut line = serde_json::to_string(&entry)
+        .map_err(|error| format!("cannot encode audit entry: {error}"))?;
+    line.push('\n');
+    let path = state_dir.join(AUDIT_FILE);
+    let mut file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&path)
+        .map_err(|error| format!("cannot open audit log {}: {error}", path.display()))?;
+    file.write_all(line.as_bytes())
+        .and_then(|_| file.sync_all())
+        .map_err(|error| format!("cannot write audit log {}: {error}", path.display()))
 }
 
-fn should_audit(actor: &str, scope: &str) -> bool {
-    !is_human_actor(actor) || !is_read_scope(scope)
-}
-
-pub fn finish(
-    state_dir: &Path,
-    actor: &str,
-    repo: &str,
-    scope: &str,
-    approval: Option<&str>,
-    result: &str,
-    reason: Option<&str>,
-) {
-    if should_audit(actor, scope) {
-        append_audit(state_dir, actor, scope, repo, approval, result, reason);
-    }
+fn should_audit(principal: &Principal, scope: &str) -> bool {
+    !principal.is_human() || !is_read_scope(scope)
 }
 
 fn deny(message: String, reason: &str) -> Value {
@@ -173,34 +240,88 @@ fn deny(message: String, reason: &str) -> Value {
     })
 }
 
+fn state_denial(error: String) -> Value {
+    deny(format!("Git permission check failed: {error}"), "state_unavailable")
+}
+
+fn audit_denial(error: String) -> Value {
+    deny(format!("Git permission check failed: {error}"), "audit_unavailable")
+}
+
+pub fn finish(
+    state_dir: &Path,
+    principal: &Principal,
+    repo: &str,
+    scope: &str,
+    approval: Option<&str>,
+    result: &str,
+) -> Result<(), String> {
+    if !should_audit(principal, scope) {
+        return Ok(());
+    }
+    let _lock = lock_state(state_dir)?;
+    append_audit_locked(state_dir, principal.actor(), scope, repo, approval, result, None)
+}
+
 pub fn authorize(
     state_dir: &Path,
-    actor: &str,
+    principal: &Principal,
     repo: &str,
     scope: &str,
     approval_id: Option<&str>,
 ) -> Result<Option<String>, Value> {
+    let actor = principal.actor();
     if is_read_scope(scope) {
+        if should_audit(principal, scope) {
+            let _lock = lock_state(state_dir).map_err(state_denial)?;
+            append_audit_locked(state_dir, actor, scope, repo, None, "allowed", None)
+                .map_err(audit_denial)?;
+        }
         return Ok(None);
     }
-    if is_human_actor(actor) {
+    if principal.is_human() {
+        let _lock = lock_state(state_dir).map_err(state_denial)?;
+        append_audit_locked(state_dir, actor, scope, repo, Some("human-direct"), "allowed", None)
+            .map_err(audit_denial)?;
         return Ok(Some("human-direct".to_string()));
     }
+    let _lock = lock_state(state_dir).map_err(state_denial)?;
     let Some(approval_id) = approval_id.map(str::trim).filter(|id| !id.is_empty()) else {
-        let message = format!(
-            "Write action '{scope}' requires explicit one-time human approval; no approval was provided."
-        );
-        if should_audit(actor, scope) {
-            append_audit(state_dir, actor, scope, repo, None, "denied", Some("approval_required"));
-        }
-        return Err(deny(message, "approval_required"));
+        append_audit_locked(
+            state_dir,
+            actor,
+            scope,
+            repo,
+            None,
+            "denied",
+            Some("approval_required"),
+        )
+        .map_err(audit_denial)?;
+        return Err(deny(
+            format!(
+                "Write action '{scope}' requires explicit one-time human approval; no approval was provided."
+            ),
+            "approval_required",
+        ));
     };
-    let mut state = load_state(state_dir);
+    let mut state = match load_state(state_dir) {
+        Ok(state) => state,
+        Err(error) => {
+            let _ = append_audit_locked(
+                state_dir,
+                actor,
+                scope,
+                repo,
+                Some(approval_id),
+                "denied",
+                Some("state_unavailable"),
+            );
+            return Err(state_denial(error));
+        }
+    };
     let now = now_ms();
     let Some(record) = state.approvals.iter_mut().find(|item| item.id == approval_id) else {
-        let message =
-            format!("Write action '{scope}' was denied: approval '{approval_id}' does not exist.");
-        append_audit(
+        append_audit_locked(
             state_dir,
             actor,
             scope,
@@ -208,8 +329,12 @@ pub fn authorize(
             Some(approval_id),
             "denied",
             Some("approval_unknown"),
-        );
-        return Err(deny(message, "approval_unknown"));
+        )
+        .map_err(audit_denial)?;
+        return Err(deny(
+            format!("Write action '{scope}' was denied: approval '{approval_id}' does not exist."),
+            "approval_unknown",
+        ));
     };
     let reason = if record.consumed_at.is_some() {
         Some("approval_consumed")
@@ -232,26 +357,50 @@ pub fn authorize(
                 "Write action '{scope}' was denied: approval '{approval_id}' is for a different actor, repository or action."
             ),
         };
-        append_audit(state_dir, actor, scope, repo, Some(approval_id), "denied", Some(reason));
+        append_audit_locked(
+            state_dir,
+            actor,
+            scope,
+            repo,
+            Some(approval_id),
+            "denied",
+            Some(reason),
+        )
+        .map_err(audit_denial)?;
         return Err(deny(message, reason));
     }
     record.consumed_at = Some(now);
-    save_state(state_dir, &state);
+    if let Err(error) = save_state(state_dir, &state) {
+        let _ = append_audit_locked(
+            state_dir,
+            actor,
+            scope,
+            repo,
+            Some(approval_id),
+            "denied",
+            Some("state_unavailable"),
+        );
+        return Err(state_denial(error));
+    }
+    append_audit_locked(state_dir, actor, scope, repo, Some(approval_id), "allowed", None)
+        .map_err(audit_denial)?;
     Ok(Some(approval_id.to_string()))
 }
 
-pub fn grant(state_dir: &Path, request: &Value, repo: &str) -> Value {
-    let approver = actor_of(request);
-    if !is_human_actor(&approver) {
-        append_audit(
-            state_dir,
-            &approver,
-            "approval.grant",
-            repo,
-            None,
-            "denied",
-            Some("approval_requires_human"),
-        );
+pub fn grant(state_dir: &Path, principal: &Principal, request: &Value, repo: &str) -> Value {
+    let approver = principal.actor();
+    if !principal.is_human() {
+        let _ = lock_state(state_dir).and_then(|_lock| {
+            append_audit_locked(
+                state_dir,
+                approver,
+                "approval.grant",
+                repo,
+                None,
+                "denied",
+                Some("approval_requires_human"),
+            )
+        });
         return json!({
             "ok": false,
             "type": "git_approval_grant",
@@ -262,18 +411,64 @@ pub fn grant(state_dir: &Path, request: &Value, repo: &str) -> Value {
     }
     let grantee =
         request.get("grantee").and_then(Value::as_str).map(clean_field).unwrap_or_default();
-    if grantee.is_empty() || is_human_actor(&grantee) {
+    let action = request.get("action").and_then(Value::as_str).unwrap_or("");
+    let feature_branch = request.get("featureBranch").and_then(Value::as_bool).unwrap_or(false);
+    let scope = scope_for_action(action, feature_branch);
+    let _lock = match lock_state(state_dir) {
+        Ok(lock) => lock,
+        Err(error) => {
+            return json!({
+                "ok": false,
+                "type": "git_approval_grant",
+                "denied": true,
+                "reason": "state_unavailable",
+                "message": format!("Approval was not granted: {error}"),
+            });
+        }
+    };
+    if grantee.is_empty() || grantee == HUMAN_ACTOR || grantee == ANONYMOUS_ACTOR {
+        if let Err(error) = append_audit_locked(
+            state_dir,
+            approver,
+            "approval.grant",
+            repo,
+            None,
+            "denied",
+            Some("invalid_grantee"),
+        ) {
+            return json!({
+                "ok": false,
+                "type": "git_approval_grant",
+                "denied": true,
+                "reason": "audit_unavailable",
+                "message": format!("Approval was not granted: {error}"),
+            });
+        }
         return json!({
             "ok": false,
             "type": "git_approval_grant",
             "reason": "invalid_grantee",
-            "message": "grantee must name the bot actor receiving the approval.",
+            "message": "grantee must name a non-human bot actor.",
         });
     }
-    let action = request.get("action").and_then(Value::as_str).unwrap_or("");
-    let feature_branch = request.get("featureBranch").and_then(Value::as_bool).unwrap_or(false);
-    let scope = scope_for_action(action, feature_branch);
     if scope == "repo.write" {
+        if let Err(error) = append_audit_locked(
+            state_dir,
+            approver,
+            "approval.grant",
+            repo,
+            None,
+            "denied",
+            Some("unsupported_action"),
+        ) {
+            return json!({
+                "ok": false,
+                "type": "git_approval_grant",
+                "denied": true,
+                "reason": "audit_unavailable",
+                "message": format!("Approval was not granted: {error}"),
+            });
+        }
         return json!({
             "ok": false,
             "type": "git_approval_grant",
@@ -281,7 +476,18 @@ pub fn grant(state_dir: &Path, request: &Value, repo: &str) -> Value {
             "message": format!("Unsupported git action '{action}' for a one-time approval."),
         });
     }
-    let mut state = load_state(state_dir);
+    let mut state = match load_state(state_dir) {
+        Ok(state) => state,
+        Err(error) => {
+            return json!({
+                "ok": false,
+                "type": "git_approval_grant",
+                "denied": true,
+                "reason": "state_unavailable",
+                "message": format!("Approval was not granted: {error}"),
+            });
+        }
+    };
     state.next_id = state.next_id.saturating_add(1).max(1);
     let id = format!("git-appr-{}", state.next_id);
     let now = now_ms();
@@ -291,13 +497,33 @@ pub fn grant(state_dir: &Path, request: &Value, repo: &str) -> Value {
         actor: grantee.clone(),
         repo: repo.to_string(),
         scope: scope.to_string(),
-        granted_by: approver.clone(),
+        granted_by: approver.to_string(),
         created_at: now,
         expires_at,
         consumed_at: None,
     });
-    save_state(state_dir, &state);
-    append_audit(state_dir, &approver, scope, repo, Some(&id), "granted", None);
+    if let Err(error) = save_state(state_dir, &state) {
+        return json!({
+            "ok": false,
+            "type": "git_approval_grant",
+            "denied": true,
+            "reason": "state_unavailable",
+            "message": format!("Approval was not granted: {error}"),
+        });
+    }
+    if let Err(error) =
+        append_audit_locked(state_dir, approver, scope, repo, Some(&id), "granted", None)
+    {
+        state.approvals.retain(|item| item.id != id);
+        let _ = save_state(state_dir, &state);
+        return json!({
+            "ok": false,
+            "type": "git_approval_grant",
+            "denied": true,
+            "reason": "audit_unavailable",
+            "message": format!("Approval was not granted: {error}"),
+        });
+    }
     json!({
         "ok": true,
         "type": "git_approval_grant",

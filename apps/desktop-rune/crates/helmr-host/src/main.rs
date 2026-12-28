@@ -60,6 +60,8 @@ struct Options {
     dori_home: PathBuf,
     dori_bin: String,
     dori_bridge_target: Option<String>,
+    human_token: Option<String>,
+    bot_tokens: Vec<(String, String)>,
 }
 
 fn print_help() {
@@ -83,8 +85,29 @@ fn print_help() {
            --dori-home <dir>        Dori state read-only source (default HELMR_DORI_HOME/DORI_HOME/~/.dori)\n\
            --dori-bin <path>        Dori CLI used for the optional outbound bridge (default dori)\n\
            --dori-bridge-target <t> Override target for Dori CLI sends (default: lead when Dori home exists)\n\
+           --human-token <token>    Connection token that authenticates the local human owner\n\
+           --bot-token <actor>=<t>  Connection token for a named bot actor (repeatable)\n\
            --help                   Show this help"
     );
+}
+
+fn parse_bot_token(spec: &str) -> Result<(String, String), String> {
+    let Some((actor, token)) = spec.split_once('=') else {
+        return Err("--bot-token expects <actor>=<token>".into());
+    };
+    let actor = actor.trim();
+    if actor.is_empty()
+        || token.is_empty()
+        || actor == git_permissions::HUMAN_ACTOR
+        || actor == git_permissions::ANONYMOUS_ACTOR
+    {
+        return Err("--bot-token needs a non-human actor and a token".into());
+    }
+    Ok((actor.to_string(), token.to_string()))
+}
+
+fn parse_bot_tokens(spec: &str) -> Result<Vec<(String, String)>, String> {
+    spec.split(',').map(str::trim).filter(|item| !item.is_empty()).map(parse_bot_token).collect()
 }
 
 fn parse_args() -> Result<Options, String> {
@@ -108,6 +131,14 @@ fn parse_args() -> Result<Options, String> {
         dori_bridge_target: std::env::var("HELMR_DORI_BRIDGE_TARGET")
             .ok()
             .filter(|value| !value.trim().is_empty()),
+        human_token: std::env::var("HELMR_HOST_HUMAN_TOKEN")
+            .ok()
+            .filter(|value| !value.trim().is_empty()),
+        bot_tokens: std::env::var("HELMR_HOST_BOT_TOKENS")
+            .ok()
+            .map(|value| parse_bot_tokens(&value))
+            .transpose()?
+            .unwrap_or_default(),
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -129,6 +160,8 @@ fn parse_args() -> Result<Options, String> {
             "--dori-home" => opts.dori_home = PathBuf::from(take("--dori-home")?),
             "--dori-bin" => opts.dori_bin = take("--dori-bin")?,
             "--dori-bridge-target" => opts.dori_bridge_target = Some(take("--dori-bridge-target")?),
+            "--human-token" => opts.human_token = Some(take("--human-token")?),
+            "--bot-token" => opts.bot_tokens.push(parse_bot_token(&take("--bot-token")?)?),
             "--help" | "-h" => {
                 print_help();
                 std::process::exit(0);
@@ -3615,6 +3648,7 @@ fn handle_client(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> 
         }
     });
     let mut shutdown = false;
+    let mut principal = git_permissions::Principal::Anonymous;
     let reader = BufReader::new(stream);
     for line in reader.lines() {
         let line = match line {
@@ -3634,6 +3668,23 @@ fn handle_client(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> 
             }
         };
         let kind = request.get("type").and_then(Value::as_str).unwrap_or("");
+        if kind == "authenticate" {
+            let token = request.get("token").and_then(Value::as_str).unwrap_or("");
+            let mut response = if principal != git_permissions::Principal::Anonymous {
+                json!({ "type": "error", "message": "connection is already authenticated" })
+            } else if let Some(resolved) = resolve_principal(&shared, token) {
+                let role = if resolved.is_human() { "human" } else { "bot" };
+                principal = resolved;
+                json!({ "type": "authenticated", "ok": true, "role": role, "actor": principal.actor() })
+            } else {
+                json!({ "type": "authenticated", "ok": false, "error": "invalid token" })
+            };
+            if let Some(id) = request.get("id") {
+                response["id"] = id.clone();
+            }
+            send_client(&out, response.to_string());
+            continue;
+        }
         if is_forge_read(kind) {
             // Forge reads wait on an external CLI; run them beside the connection loop so a slow
             // GitLab call never blocks unrelated RPCs (local git_status, terminals) on this client.
@@ -3644,6 +3695,7 @@ fn handle_client(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> 
             let request = request.clone();
             let full_out = Arc::clone(&out);
             let full_request = request.clone();
+            let request_principal = principal.clone();
             let job: ForgeJob = Box::new(move || {
                 let Some(_permit) = forge_read_permit_until(deadline) else {
                     let mut response = json!({
@@ -3658,7 +3710,9 @@ fn handle_client(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> 
                     send_client(&out, response.to_string());
                     return;
                 };
-                if let Some(response) = dispatch_until(&shared, &request, Some(deadline)) {
+                if let Some(response) =
+                    dispatch_until_as(&shared, &request, &request_principal, Some(deadline))
+                {
                     send_client(&out, response.to_string());
                 }
             });
@@ -3674,7 +3728,7 @@ fn handle_client(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> 
                 }
                 send_client(&full_out, response.to_string());
             }
-        } else if let Some(response) = dispatch(&shared, &request) {
+        } else if let Some(response) = dispatch_until_as(&shared, &request, &principal, None) {
             send_client(&out, response.to_string());
         }
         if kind == "shutdown" {
@@ -3709,9 +3763,27 @@ fn request_root_or_error(shared: &Arc<Shared>, request: &Value) -> Result<PathBu
     })
 }
 
+fn resolve_principal(shared: &Arc<Shared>, token: &str) -> Option<git_permissions::Principal> {
+    if token.is_empty() {
+        return None;
+    }
+    let core = shared.lock();
+    if let Some(human) = core.opts.human_token.as_deref()
+        && !human.is_empty()
+        && human == token
+    {
+        return Some(git_permissions::Principal::Human);
+    }
+    core.opts
+        .bot_tokens
+        .iter()
+        .find(|(_, bot_token)| !bot_token.is_empty() && bot_token == token)
+        .map(|(actor, _)| git_permissions::Principal::Bot(actor.clone()))
+}
+
 struct GitGate {
     state_dir: PathBuf,
-    actor: String,
+    principal: git_permissions::Principal,
     repo: String,
     scope: String,
     approval_id: Option<String>,
@@ -3722,15 +3794,15 @@ fn git_gate(
     request: &Value,
     root: &std::path::Path,
     kind: &str,
+    principal: &git_permissions::Principal,
 ) -> Result<GitGate, Value> {
     let state_dir = shared.lock().opts.state_dir.clone();
-    let actor = git_permissions::actor_of(request);
     let repo = git_permissions::canonical_repo(root);
     let scope =
         git_permissions::scope_for_request(kind, request).unwrap_or("repo.write").to_string();
     let approval_id = git_permissions::authorize(
         &state_dir,
-        &actor,
+        principal,
         &repo,
         &scope,
         request.get("approvalId").and_then(Value::as_str),
@@ -3741,23 +3813,24 @@ fn git_gate(
         }
         denial
     })?;
-    Ok(GitGate { state_dir, actor, repo, scope, approval_id })
+    Ok(GitGate { state_dir, principal: principal.clone(), repo, scope, approval_id })
 }
 
 impl GitGate {
-    fn finish_result(&self, response: &Value) {
+    fn finish_result(&self, response: &mut Value) {
         let ok = response.get("ok").and_then(Value::as_bool) != Some(false)
             && response.get("type").and_then(Value::as_str) != Some("error")
             && response.get("denied").and_then(Value::as_bool) != Some(true);
-        git_permissions::finish(
+        if let Err(error) = git_permissions::finish(
             &self.state_dir,
-            &self.actor,
+            &self.principal,
             &self.repo,
             &self.scope,
             self.approval_id.as_deref(),
             if ok { "ok" } else { "error" },
-            None,
-        );
+        ) {
+            response["auditError"] = json!(error);
+        }
     }
 }
 
@@ -3959,12 +4032,22 @@ fn project_summary(project: &projects::Project) -> Value {
 }
 
 fn dispatch(shared: &Arc<Shared>, request: &Value) -> Option<Value> {
-    dispatch_until(shared, request, None)
+    dispatch_until_as(shared, request, &git_permissions::Principal::Anonymous, None)
 }
 
-fn dispatch_until(
+#[cfg(test)]
+fn dispatch_as(
     shared: &Arc<Shared>,
     request: &Value,
+    principal: &git_permissions::Principal,
+) -> Option<Value> {
+    dispatch_until_as(shared, request, principal, None)
+}
+
+fn dispatch_until_as(
+    shared: &Arc<Shared>,
+    request: &Value,
+    principal: &git_permissions::Principal,
     deadline: Option<Instant>,
 ) -> Option<Value> {
     let id = request.get("id").cloned();
@@ -4648,18 +4731,18 @@ fn dispatch_until(
                 Ok(root) => root,
                 Err(error) => return Some(error),
             };
-            let gate = match git_gate(shared, request, &root, kind) {
+            let gate = match git_gate(shared, request, &root, kind, principal) {
                 Ok(gate) => gate,
                 Err(denial) => return Some(denial),
             };
-            let result = match kind {
+            let mut result = match kind {
                 "git_stage" => git_support::stage_files(&root, request),
                 "git_unstage" => git_support::unstage_files(&root, request),
                 "git_branch_commits" => git_support::branch_commits(&root, request),
                 "git_run_action" => git_support::run_stacked_action(&root, request),
                 _ => git_support::init_repo(&root, request),
             };
-            gate.finish_result(&result);
+            gate.finish_result(&mut result);
             result
         }
         "git_approval_grant" => {
@@ -4669,7 +4752,7 @@ fn dispatch_until(
             };
             let state_dir = shared.lock().opts.state_dir.clone();
             let repo = git_permissions::canonical_repo(&root);
-            git_permissions::grant(&state_dir, request, &repo)
+            git_permissions::grant(&state_dir, principal, request, &repo)
         }
         "github_pr_list"
         | "github_pr_list_stats"
@@ -4697,17 +4780,17 @@ fn dispatch_until(
                 Ok(root) => root,
                 Err(error) => return Some(error),
             };
-            let gate = match git_gate(shared, request, &root, kind) {
+            let gate = match git_gate(shared, request, &root, kind, principal) {
                 Ok(gate) => gate,
                 Err(denial) => return Some(denial),
             };
-            let result = match git_support::status_with_remote(&root) {
+            let mut result = match git_support::status_with_remote(&root) {
                 Ok((local, remote)) => {
                     json!({ "type": "vcs_status", "local": local, "remote": remote })
                 }
                 Err(message) => json!({ "type": "error", "message": message }),
             };
-            gate.finish_result(&result);
+            gate.finish_result(&mut result);
             result
         }
         "git_diff_preview" => {
@@ -4715,12 +4798,12 @@ fn dispatch_until(
                 Ok(root) => root,
                 Err(error) => return Some(error),
             };
-            let gate = match git_gate(shared, request, &root, kind) {
+            let gate = match git_gate(shared, request, &root, kind, principal) {
                 Ok(gate) => gate,
                 Err(denial) => return Some(denial),
             };
-            let result = git_support::diff_preview(&root, request);
-            gate.finish_result(&result);
+            let mut result = git_support::diff_preview(&root, request);
+            gate.finish_result(&mut result);
             result
         }
         "git_file_contents" => {
@@ -4728,12 +4811,12 @@ fn dispatch_until(
                 Ok(root) => root,
                 Err(error) => return Some(error),
             };
-            let gate = match git_gate(shared, request, &root, kind) {
+            let gate = match git_gate(shared, request, &root, kind, principal) {
                 Ok(gate) => gate,
                 Err(denial) => return Some(denial),
             };
-            let result = git_support::diff_file_contents(&root, request);
-            gate.finish_result(&result);
+            let mut result = git_support::diff_file_contents(&root, request);
+            gate.finish_result(&mut result);
             result
         }
         "git_list_refs" => {
@@ -4741,12 +4824,12 @@ fn dispatch_until(
                 Ok(root) => root,
                 Err(error) => return Some(error),
             };
-            let gate = match git_gate(shared, request, &root, kind) {
+            let gate = match git_gate(shared, request, &root, kind, principal) {
                 Ok(gate) => gate,
                 Err(denial) => return Some(denial),
             };
-            let result = worktree::ref_listing(&root, &root);
-            gate.finish_result(&result);
+            let mut result = worktree::ref_listing(&root, &root);
+            gate.finish_result(&mut result);
             result
         }
         "provider_catalog" => shared.lock().catalog_response(),
@@ -5327,6 +5410,8 @@ mod tests {
                 .join(format!("helmr-host-test-dori-{name}-{}", std::process::id())),
             dori_bin: "dori".into(),
             dori_bridge_target: None,
+            human_token: None,
+            bot_tokens: Vec::new(),
         }
     }
 

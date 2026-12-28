@@ -152,13 +152,15 @@ pub fn launch() -> Result<(), String> {
     std::fs::create_dir_all(&host_dir)
         .map_err(|error| format!("cannot create HelmR host dir {}: {error}", host_dir.display()))?;
 
+    let host_token = env_nonempty("HELMR_HOST_TOKEN")
+        .unwrap_or_else(|| format!("helmr-host-{:x}-{}", std::process::id(), now_ms()));
     let host_addr = match env_nonempty("HELMR_HOST_ADDR") {
         Some(addr) => addr,
         None => {
             let host_file = host_dir.join("host.json");
             // A previous run's address file must not be read before the new host writes its own.
             let _ = std::fs::remove_file(&host_file);
-            spawn_host(&state_dir, &host_dir)?;
+            spawn_host(&state_dir, &host_dir, &host_token)?;
             wait_for_host_file(&host_file)?
         }
     };
@@ -167,7 +169,7 @@ pub fn launch() -> Result<(), String> {
         .unwrap_or_else(|| format!("127.0.0.1:{}", free_port().unwrap_or(0)));
     let token = env_nonempty("HELMR_T3_TOKEN")
         .unwrap_or_else(|| format!("helmr-{:x}-{}", std::process::id(), now_ms()));
-    spawn_shim(&state_dir, &host_addr, &shim_addr, &token)?;
+    spawn_shim(&state_dir, &host_addr, &shim_addr, &token, &host_token)?;
     wait_for_tcp(&shim_addr)?;
 
     let url = format!("http://{shim_addr}");
@@ -181,7 +183,7 @@ pub fn launch() -> Result<(), String> {
     Ok(())
 }
 
-fn spawn_host(state_dir: &Path, host_dir: &Path) -> Result<(), String> {
+fn spawn_host(state_dir: &Path, host_dir: &Path, host_token: &str) -> Result<(), String> {
     let bin = binary("HELMR_HOST_BIN", "helmr-host");
     let (log, log_err) = log_pair(state_dir, "helmr-host.log")?;
     let spawn_addr = env_nonempty("HELMR_SPAWN_ADDR").unwrap_or_else(|| "127.0.0.1:0".into());
@@ -194,6 +196,8 @@ fn spawn_host(state_dir: &Path, host_dir: &Path) -> Result<(), String> {
         .arg(host_dir)
         .arg("--cwd")
         .arg(&cwd)
+        .arg("--human-token")
+        .arg(host_token)
         .arg("--exit-on-stdin-eof")
         .stdin(Stdio::piped())
         .stdout(Stdio::from(log))
@@ -263,6 +267,7 @@ fn spawn_shim(
     host_addr: &str,
     shim_addr: &str,
     token: &str,
+    host_token: &str,
 ) -> Result<(), String> {
     let bin = binary("HELMR_SHIM_BIN", "helmr-t3shim");
     let (log, log_err) = log_pair(state_dir, "helmr-t3shim.log")?;
@@ -274,6 +279,8 @@ fn spawn_shim(
         .arg(shim_addr)
         .arg("--token")
         .arg(token)
+        .arg("--host-token")
+        .arg(host_token)
         .arg("--exit-on-stdin-eof")
         .stdin(Stdio::piped())
         .stdout(Stdio::from(log))

@@ -28,14 +28,15 @@ struct Opts {
     addr: String,
     host_addr: String,
     token: String,
+    host_token: Option<String>,
     exit_on_stdin_eof: bool,
 }
 
 fn print_help() {
     println!(
         "helmr-t3shim — T3-RPC compatible localhost adapter for helmr-host\n\n\
-         USAGE:\n  helmr-t3shim --host-addr 127.0.0.1:PORT [--addr 127.0.0.1:PORT] [--token TOKEN] [--exit-on-stdin-eof]\n\n\
-         OPTIONS:\n  --host-addr ADDR       helmr-host TCP JSONL address (required)\n  --addr ADDR            localhost address to serve HTTP + WebSocket (default 127.0.0.1:0)\n  --token TOKEN          bearer/ticket token accepted by the adapter (default helmr-token)\n  --exit-on-stdin-eof    exit when stdin closes (app shutdown)\n  -h, --help             show this help"
+         USAGE:\n  helmr-t3shim --host-addr 127.0.0.1:PORT [--addr 127.0.0.1:PORT] [--token TOKEN] [--host-token TOKEN] [--exit-on-stdin-eof]\n\n\
+         OPTIONS:\n  --host-addr ADDR       helmr-host TCP JSONL address (required)\n  --addr ADDR            localhost address to serve HTTP + WebSocket (default 127.0.0.1:0)\n  --token TOKEN          bearer/ticket token accepted by the adapter (default helmr-token)\n  --host-token TOKEN     host connection token (human owner role)\n  --exit-on-stdin-eof    exit when stdin closes (app shutdown)\n  -h, --help             show this help"
     );
 }
 
@@ -44,6 +45,7 @@ fn parse_args() -> Result<Opts, String> {
         addr: "127.0.0.1:0".into(),
         host_addr: String::new(),
         token: "helmr-token".into(),
+        host_token: std::env::var("HELMR_HOST_TOKEN").ok().filter(|value| !value.is_empty()),
         exit_on_stdin_eof: false,
     };
     let mut args = std::env::args().skip(1);
@@ -52,6 +54,9 @@ fn parse_args() -> Result<Opts, String> {
             "--addr" => opts.addr = args.next().ok_or("--addr needs a value")?,
             "--host-addr" => opts.host_addr = args.next().ok_or("--host-addr needs a value")?,
             "--token" => opts.token = args.next().ok_or("--token needs a value")?,
+            "--host-token" => {
+                opts.host_token = Some(args.next().ok_or("--host-token needs a value")?)
+            }
             "--exit-on-stdin-eof" => opts.exit_on_stdin_eof = true,
             "-h" | "--help" => {
                 print_help();
@@ -98,6 +103,13 @@ fn run(opts: Opts) -> Result<(), String> {
         .map_err(|error| format!("invalid helmr-host hello: {error}"))?;
     if hello.get("type").and_then(Value::as_str) != Some("hello") {
         return Err(format!("helmr-host did not send hello: {first}"));
+    }
+    if let Some(token) = opts.host_token.as_deref() {
+        let auth = json!({"id": 0, "type": "authenticate", "token": token}).to_string();
+        (&host_stream)
+            .write_all(format!("{auth}\n").as_bytes())
+            .and_then(|_| (&host_stream).flush())
+            .map_err(|error| format!("could not authenticate with helmr-host: {error}"))?;
     }
     let host = Arc::new(Host::new(&host_stream)?);
     let state = Arc::new(Mutex::new(ShimState::new(&hello, &opts.token)));

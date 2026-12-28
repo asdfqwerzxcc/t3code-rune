@@ -1,7 +1,11 @@
 use super::*;
 
 use std::fs;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
+use std::time::Duration;
+
+use crate::git_permissions::{self, Principal};
 
 fn scratch_base(name: &str) -> PathBuf {
     let root = std::env::var_os("HELMR_POC_SCRATCH").map(PathBuf::from).unwrap_or_else(|| {
@@ -17,20 +21,23 @@ fn scratch_base(name: &str) -> PathBuf {
     base
 }
 
-fn init_repo(base: &Path) -> PathBuf {
-    let repo = base.join("repo");
-    fs::create_dir_all(&repo).unwrap();
-    git_support::run_git(&repo, &["init", "-b", "main"], false).unwrap();
-    git_support::run_git(&repo, &["config", "user.email", "poc@example.invalid"], false).unwrap();
-    git_support::run_git(&repo, &["config", "user.name", "POC"], false).unwrap();
-    fs::write(repo.join("README.md"), "hello\n").unwrap();
-    git_support::run_git(&repo, &["add", "-A"], false).unwrap();
-    git_support::run_git(&repo, &["commit", "-m", "initial", "--no-verify"], false).unwrap();
-    repo
+fn init_named_repo(path: &Path) -> PathBuf {
+    fs::create_dir_all(path).unwrap();
+    git_support::run_git(path, &["init", "-b", "main"], false).unwrap();
+    git_support::run_git(path, &["config", "user.email", "poc@example.invalid"], false).unwrap();
+    git_support::run_git(path, &["config", "user.name", "POC"], false).unwrap();
+    fs::write(path.join("README.md"), "hello\n").unwrap();
+    git_support::run_git(path, &["add", "-A"], false).unwrap();
+    git_support::run_git(path, &["commit", "-m", "initial", "--no-verify"], false).unwrap();
+    path.to_path_buf()
 }
 
-fn poc_host(repo: &Path, base: &Path) -> Arc<Shared> {
-    let opts = Options {
+fn init_repo(base: &Path) -> PathBuf {
+    init_named_repo(&base.join("repo"))
+}
+
+fn poc_options(repo: &Path, base: &Path) -> Options {
+    Options {
         addr: DEFAULT_ADDR.into(),
         state_dir: base.join("state"),
         cwd: repo.to_path_buf(),
@@ -45,12 +52,25 @@ fn poc_host(repo: &Path, base: &Path) -> Arc<Shared> {
         dori_home: base.join("dori-home"),
         dori_bin: "dori".into(),
         dori_bridge_target: None,
-    };
-    Arc::new(Shared::new(opts))
+        human_token: None,
+        bot_tokens: Vec::new(),
+    }
+}
+
+fn poc_host(repo: &Path, base: &Path) -> Arc<Shared> {
+    Arc::new(Shared::new(poc_options(repo, base)))
+}
+
+fn bot(actor: &str) -> Principal {
+    Principal::Bot(actor.to_string())
 }
 
 fn head(repo: &Path) -> String {
     git_support::git_ok(repo, &["rev-parse", "HEAD"]).unwrap()
+}
+
+fn commit_count(repo: &Path) -> usize {
+    git_support::git_ok(repo, &["rev-list", "--count", "HEAD"]).unwrap().parse().unwrap()
 }
 
 fn audit_entries(state_dir: &Path) -> Vec<Value> {
@@ -65,6 +85,21 @@ fn is_denied(value: &Value) -> bool {
     value.get("denied").and_then(Value::as_bool) == Some(true)
         || value.get("type").and_then(Value::as_str) == Some("error")
 }
+
+fn grant_commit(shared: &Arc<Shared>, cwd: &str, grantee: &str) -> Value {
+    dispatch_as(
+        shared,
+        &json!({
+            "type": "git_approval_grant",
+            "grantee": grantee,
+            "cwd": cwd,
+            "action": "commit"
+        }),
+        &Principal::Human,
+    )
+    .unwrap()
+}
+
 #[test]
 fn poc_case_a_read_only_git_allowed_under_read_scope() {
     let base = scratch_base("case-a");
@@ -73,24 +108,20 @@ fn poc_case_a_read_only_git_allowed_under_read_scope() {
     fs::write(repo.join("README.md"), "changed\n").unwrap();
     let shared = poc_host(&repo, &base);
     let cwd = repo.display().to_string();
+    let reader = bot("dori-bot");
 
     let status =
-        dispatch(&shared, &json!({"id": 1, "type": "git_status", "cwd": cwd, "actor": "dori-bot"}))
-            .unwrap();
+        dispatch_as(&shared, &json!({"id": 1, "type": "git_status", "cwd": cwd}), &reader).unwrap();
     assert_eq!(status["type"], "vcs_status", "{status}");
 
-    let diff = dispatch(
-        &shared,
-        &json!({"id": 2, "type": "git_diff_preview", "cwd": cwd, "actor": "dori-bot"}),
-    )
-    .unwrap();
+    let diff =
+        dispatch_as(&shared, &json!({"id": 2, "type": "git_diff_preview", "cwd": cwd}), &reader)
+            .unwrap();
     assert!(!is_denied(&diff), "{diff}");
 
-    let log = dispatch(
-        &shared,
-        &json!({"id": 3, "type": "git_branch_commits", "cwd": cwd, "actor": "dori-bot"}),
-    )
-    .unwrap();
+    let log =
+        dispatch_as(&shared, &json!({"id": 3, "type": "git_branch_commits", "cwd": cwd}), &reader)
+            .unwrap();
     assert!(!is_denied(&log), "{log}");
     assert_eq!(log["commits"][0]["subject"], "initial", "{log}");
 
@@ -106,6 +137,7 @@ fn poc_case_a_read_only_git_allowed_under_read_scope() {
     );
     let _ = fs::remove_dir_all(&base);
 }
+
 #[test]
 fn poc_case_b_write_denied_without_human_approval_and_no_mutation() {
     let base = scratch_base("case-b");
@@ -115,16 +147,16 @@ fn poc_case_b_write_denied_without_human_approval_and_no_mutation() {
     let shared = poc_host(&repo, &base);
     let cwd = repo.display().to_string();
 
-    let reply = dispatch(
+    let reply = dispatch_as(
         &shared,
         &json!({
             "id": 10,
             "type": "git_run_action",
             "cwd": cwd,
-            "actor": "dori-bot",
             "action": "commit",
             "commitMessage": "should not happen"
         }),
+        &bot("dori-bot"),
     )
     .unwrap();
     assert_eq!(reply["ok"], false, "{reply}");
@@ -149,6 +181,7 @@ fn poc_case_b_write_denied_without_human_approval_and_no_mutation() {
     );
     let _ = fs::remove_dir_all(&base);
 }
+
 #[test]
 fn poc_case_c_one_time_approval_allows_exact_action_once_then_consumed() {
     let base = scratch_base("case-c");
@@ -157,76 +190,70 @@ fn poc_case_c_one_time_approval_allows_exact_action_once_then_consumed() {
     fs::write(repo.join("README.md"), "second\n").unwrap();
     let shared = poc_host(&repo, &base);
     let cwd = repo.display().to_string();
-    let self_grant = dispatch(
+
+    let self_grant = dispatch_as(
         &shared,
         &json!({
             "id": 20,
             "type": "git_approval_grant",
-            "actor": "dori-bot",
             "grantee": "dori-bot",
             "cwd": cwd,
             "action": "commit"
         }),
+        &bot("dori-bot"),
     )
     .expect("git_approval_grant must be supported");
     assert_eq!(self_grant["ok"], false, "{self_grant}");
     assert_eq!(self_grant["reason"], "approval_requires_human", "{self_grant}");
-    let grant = dispatch(
-        &shared,
-        &json!({
-            "id": 21,
-            "type": "git_approval_grant",
-            "actor": "local-owner",
-            "grantee": "dori-bot",
-            "cwd": cwd,
-            "action": "commit"
-        }),
-    )
-    .expect("git_approval_grant must be supported");
+
+    let grant = grant_commit(&shared, &cwd, "dori-bot");
     assert_eq!(grant["ok"], true, "{grant}");
     let approval_id = grant["approvalId"].as_str().expect("approval id").to_string();
-    let wrong_action = dispatch(
+
+    let wrong_action = dispatch_as(
         &shared,
         &json!({
             "id": 22,
             "type": "git_run_action",
             "cwd": cwd,
-            "actor": "dori-bot",
             "action": "push",
             "approvalId": approval_id
         }),
+        &bot("dori-bot"),
     )
     .unwrap();
     assert_eq!(wrong_action["ok"], false, "{wrong_action}");
     assert_eq!(wrong_action["reason"], "approval_mismatch", "{wrong_action}");
-    let first = dispatch(
+
+    let first = dispatch_as(
         &shared,
         &json!({
             "id": 23,
             "type": "git_run_action",
             "cwd": cwd,
-            "actor": "dori-bot",
             "action": "commit",
             "commitMessage": "poc: approved commit",
             "approvalId": approval_id
         }),
+        &bot("dori-bot"),
     )
     .unwrap();
     assert_eq!(first["ok"], true, "{first}");
     let after_first = head(&repo);
     assert_ne!(after_first, before, "approved commit must create a commit");
+
     fs::write(repo.join("README.md"), "third\n").unwrap();
-    let second = dispatch(
+    let second = dispatch_as(
         &shared,
         &json!({
             "id": 24,
             "type": "git_run_action",
             "cwd": cwd,
-            "actor": "dori-bot",
             "action": "commit",
             "commitMessage": "poc: replay must fail",
             "approvalId": approval_id
         }),
+        &bot("dori-bot"),
     )
     .unwrap();
     assert_eq!(second["ok"], false, "{second}");
@@ -236,6 +263,7 @@ fn poc_case_c_one_time_approval_allows_exact_action_once_then_consumed() {
 
     let _ = fs::remove_dir_all(&base);
 }
+
 #[test]
 fn poc_case_d_audit_log_records_actor_action_approval_result() {
     let base = scratch_base("case-d");
@@ -244,55 +272,45 @@ fn poc_case_d_audit_log_records_actor_action_approval_result() {
     let shared = poc_host(&repo, &base);
     let cwd = repo.display().to_string();
 
-    let _ = dispatch(
+    let _ = dispatch_as(
         &shared,
-        &json!({"id": 30, "type": "git_status", "cwd": cwd, "actor": "dori-bot"}),
+        &json!({"id": 30, "type": "git_status", "cwd": cwd}),
+        &bot("dori-bot"),
     )
     .unwrap();
-    let denied = dispatch(
+    let denied = dispatch_as(
         &shared,
         &json!({
             "id": 31,
             "type": "git_run_action",
             "cwd": cwd,
-            "actor": "dori-bot",
             "action": "commit",
             "commitMessage": "unapproved"
         }),
+        &bot("dori-bot"),
     )
     .unwrap();
     assert_eq!(denied["ok"], false, "{denied}");
 
-    let grant = dispatch(
-        &shared,
-        &json!({
-            "id": 32,
-            "type": "git_approval_grant",
-            "actor": "local-owner",
-            "grantee": "dori-bot",
-            "cwd": cwd,
-            "action": "commit"
-        }),
-    )
-    .expect("git_approval_grant must be supported");
+    let grant = grant_commit(&shared, &cwd, "dori-bot");
     let approval_id = grant["approvalId"].as_str().expect("approval id").to_string();
-    let approved = dispatch(
+    let approved = dispatch_as(
         &shared,
         &json!({
             "id": 33,
             "type": "git_run_action",
             "cwd": cwd,
-            "actor": "dori-bot",
             "action": "commit",
             "commitMessage": "approved",
             "approvalId": approval_id
         }),
+        &bot("dori-bot"),
     )
     .unwrap();
     assert_eq!(approved["ok"], true, "{approved}");
 
     let audit = audit_entries(&base.join("state"));
-    assert!(audit.len() >= 4, "expected complete audit trail: {audit:?}");
+    assert!(audit.len() >= 5, "expected complete audit trail: {audit:?}");
     for entry in &audit {
         for field in ["at", "actor", "action", "repo", "approval", "result"] {
             assert!(entry.get(field).is_some(), "audit entry missing {field}: {entry}");
@@ -326,6 +344,7 @@ fn poc_case_d_audit_log_records_actor_action_approval_result() {
     );
     let _ = fs::remove_dir_all(&base);
 }
+
 #[test]
 fn poc_default_policy_is_read_only_for_bot() {
     let base = scratch_base("default-readonly");
@@ -333,26 +352,590 @@ fn poc_default_policy_is_read_only_for_bot() {
     let shared = poc_host(&repo, &base);
     let cwd = repo.display().to_string();
 
-    let read = dispatch(
+    let read = dispatch_as(
         &shared,
-        &json!({"id": 40, "type": "git_status", "cwd": cwd, "actor": "fresh-bot"}),
+        &json!({"id": 40, "type": "git_status", "cwd": cwd}),
+        &bot("fresh-bot"),
     )
     .unwrap();
     assert_eq!(read["type"], "vcs_status", "{read}");
 
-    let write = dispatch(
+    let write = dispatch_as(
         &shared,
         &json!({
             "id": 41,
             "type": "git_run_action",
             "cwd": cwd,
-            "actor": "fresh-bot",
             "action": "commit",
             "commitMessage": "unapproved"
         }),
+        &bot("fresh-bot"),
     )
     .unwrap();
     assert_eq!(write["ok"], false, "{write}");
     assert_eq!(write["reason"], "approval_required", "{write}");
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn poc_spoofed_actor_field_and_anonymous_connection_are_denied() {
+    let base = scratch_base("spoof");
+    let repo = init_repo(&base);
+    let before = head(&repo);
+    fs::write(repo.join("README.md"), "spoof\n").unwrap();
+    let shared = poc_host(&repo, &base);
+    let cwd = repo.display().to_string();
+
+    let bot_write = dispatch_as(
+        &shared,
+        &json!({
+            "type": "git_run_action",
+            "cwd": cwd,
+            "actor": "local-owner",
+            "action": "commit",
+            "commitMessage": "spoofed human"
+        }),
+        &bot("dori-bot"),
+    )
+    .unwrap();
+    assert_eq!(bot_write["ok"], false, "{bot_write}");
+    assert_eq!(bot_write["reason"], "approval_required", "{bot_write}");
+
+    let bot_grant = dispatch_as(
+        &shared,
+        &json!({
+            "type": "git_approval_grant",
+            "cwd": cwd,
+            "actor": "local-owner",
+            "grantee": "dori-bot",
+            "action": "commit"
+        }),
+        &bot("dori-bot"),
+    )
+    .unwrap();
+    assert_eq!(bot_grant["ok"], false, "{bot_grant}");
+    assert_eq!(bot_grant["reason"], "approval_requires_human", "{bot_grant}");
+
+    let anonymous_write = dispatch_as(
+        &shared,
+        &json!({
+            "type": "git_run_action",
+            "cwd": cwd,
+            "actor": "local-owner",
+            "action": "commit",
+            "commitMessage": "spoofed anonymous"
+        }),
+        &Principal::Anonymous,
+    )
+    .unwrap();
+    assert_eq!(anonymous_write["ok"], false, "{anonymous_write}");
+    assert_eq!(anonymous_write["reason"], "approval_required", "{anonymous_write}");
+
+    let anonymous_grant = dispatch_as(
+        &shared,
+        &json!({
+            "type": "git_approval_grant",
+            "cwd": cwd,
+            "actor": "local-owner",
+            "grantee": "dori-bot",
+            "action": "commit"
+        }),
+        &Principal::Anonymous,
+    )
+    .unwrap();
+    assert_eq!(anonymous_grant["ok"], false, "{anonymous_grant}");
+    assert_eq!(anonymous_grant["reason"], "approval_requires_human", "{anonymous_grant}");
+
+    assert_eq!(head(&repo), before, "spoofed actors must not mutate the repository");
+
+    let human_write = dispatch_as(
+        &shared,
+        &json!({
+            "type": "git_run_action",
+            "cwd": cwd,
+            "action": "commit",
+            "commitMessage": "human direct"
+        }),
+        &Principal::Human,
+    )
+    .unwrap();
+    assert_eq!(human_write["ok"], true, "{human_write}");
+    assert_ne!(head(&repo), before);
+    let audit = audit_entries(&base.join("state"));
+    assert!(
+        audit.iter().any(|e| e["actor"] == "local-owner"
+            && e["action"] == "repo.commit"
+            && e["approval"] == "human-direct"
+            && e["result"] == "ok"),
+        "{audit:?}"
+    );
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn poc_expired_approval_is_denied() {
+    let base = scratch_base("expired");
+    let repo = init_repo(&base);
+    let before = head(&repo);
+    fs::write(repo.join("README.md"), "expired\n").unwrap();
+    let state_dir = base.join("state");
+    fs::create_dir_all(&state_dir).unwrap();
+    let repo_key = git_permissions::canonical_repo(&repo);
+    fs::write(
+        state_dir.join("git-approvals.json"),
+        serde_json::to_vec_pretty(&json!({
+            "approvals": [{
+                "id": "git-appr-expired",
+                "actor": "dori-bot",
+                "repo": repo_key,
+                "scope": "repo.commit",
+                "granted_by": "local-owner",
+                "created_at": 1,
+                "expires_at": 1,
+                "consumed_at": null
+            }],
+            "next_id": 1
+        }))
+        .unwrap(),
+    )
+    .unwrap();
+    let shared = poc_host(&repo, &base);
+    let reply = dispatch_as(
+        &shared,
+        &json!({
+            "type": "git_run_action",
+            "cwd": repo.display().to_string(),
+            "action": "commit",
+            "commitMessage": "expired approval",
+            "approvalId": "git-appr-expired"
+        }),
+        &bot("dori-bot"),
+    )
+    .unwrap();
+    assert_eq!(reply["ok"], false, "{reply}");
+    assert_eq!(reply["reason"], "approval_expired", "{reply}");
+    assert_eq!(head(&repo), before);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn poc_actor_and_repo_mismatch_are_denied_without_consuming_approval() {
+    let base = scratch_base("mismatch");
+    let repo = init_repo(&base);
+    let other_repo = init_named_repo(&base.join("repo-b"));
+    let before = head(&repo);
+    let other_before = head(&other_repo);
+    fs::write(repo.join("README.md"), "second\n").unwrap();
+    fs::write(other_repo.join("README.md"), "second\n").unwrap();
+    let shared = poc_host(&repo, &base);
+    let cwd = repo.display().to_string();
+
+    let grant = grant_commit(&shared, &cwd, "other-bot");
+    assert_eq!(grant["ok"], true, "{grant}");
+    let approval_id = grant["approvalId"].as_str().expect("approval id").to_string();
+
+    let created = dispatch(
+        &shared,
+        &json!({
+            "type": "project_create",
+            "title": "Repo B",
+            "workspaceRoot": other_repo.display().to_string()
+        }),
+    )
+    .unwrap();
+    assert_eq!(created["ok"], true, "{created}");
+    let other_cwd = other_repo.display().to_string();
+
+    let actor_mismatch = dispatch_as(
+        &shared,
+        &json!({
+            "type": "git_run_action",
+            "cwd": cwd,
+            "action": "commit",
+            "commitMessage": "wrong actor",
+            "approvalId": approval_id
+        }),
+        &bot("dori-bot"),
+    )
+    .unwrap();
+    assert_eq!(actor_mismatch["ok"], false, "{actor_mismatch}");
+    assert_eq!(actor_mismatch["reason"], "approval_mismatch", "{actor_mismatch}");
+    assert_eq!(head(&repo), before);
+
+    let repo_mismatch = dispatch_as(
+        &shared,
+        &json!({
+            "type": "git_run_action",
+            "cwd": other_cwd,
+            "action": "commit",
+            "commitMessage": "wrong repo",
+            "approvalId": approval_id
+        }),
+        &bot("other-bot"),
+    )
+    .unwrap();
+    assert_eq!(repo_mismatch["ok"], false, "{repo_mismatch}");
+    assert_eq!(repo_mismatch["reason"], "approval_mismatch", "{repo_mismatch}");
+    assert_eq!(head(&other_repo), other_before);
+
+    let persisted: Value =
+        serde_json::from_slice(&fs::read(base.join("state").join("git-approvals.json")).unwrap())
+            .unwrap();
+    let record = persisted["approvals"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == approval_id.as_str())
+        .unwrap()
+        .clone();
+    assert!(record["consumed_at"].is_null(), "mismatch must not consume approval");
+
+    let right = dispatch_as(
+        &shared,
+        &json!({
+            "type": "git_run_action",
+            "cwd": cwd,
+            "action": "commit",
+            "commitMessage": "right actor and repo",
+            "approvalId": approval_id
+        }),
+        &bot("other-bot"),
+    )
+    .unwrap();
+    assert_eq!(right["ok"], true, "{right}");
+    assert_ne!(head(&repo), before);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn poc_invalid_grantee_and_unsupported_action_are_denied() {
+    let base = scratch_base("grant-validation");
+    let repo = init_repo(&base);
+    let shared = poc_host(&repo, &base);
+    let cwd = repo.display().to_string();
+
+    for grantee in ["local-owner", "anonymous", ""] {
+        let reply = grant_commit(&shared, &cwd, grantee);
+        assert_eq!(reply["ok"], false, "grantee {grantee:?}: {reply}");
+        assert_eq!(reply["reason"], "invalid_grantee", "grantee {grantee:?}: {reply}");
+    }
+
+    let unsupported = dispatch_as(
+        &shared,
+        &json!({
+            "type": "git_approval_grant",
+            "grantee": "dori-bot",
+            "cwd": cwd,
+            "action": "delete_everything"
+        }),
+        &Principal::Human,
+    )
+    .unwrap();
+    assert_eq!(unsupported["ok"], false, "{unsupported}");
+    assert_eq!(unsupported["reason"], "unsupported_action", "{unsupported}");
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn poc_concurrent_replay_allows_exactly_one_action() {
+    let base = scratch_base("concurrent");
+    let repo = init_repo(&base);
+    let before_commits = commit_count(&repo);
+    let before = head(&repo);
+    fs::write(repo.join("README.md"), "concurrent\n").unwrap();
+    let shared = poc_host(&repo, &base);
+    let cwd = repo.display().to_string();
+    let grant = grant_commit(&shared, &cwd, "dori-bot");
+    assert_eq!(grant["ok"], true, "{grant}");
+    let approval_id = grant["approvalId"].as_str().expect("approval id").to_string();
+
+    let replies: Vec<Value> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..8)
+            .map(|_| {
+                let shared = Arc::clone(&shared);
+                let cwd = cwd.clone();
+                let approval_id = approval_id.clone();
+                scope.spawn(move || {
+                    dispatch_as(
+                        &shared,
+                        &json!({
+                            "type": "git_run_action",
+                            "cwd": cwd,
+                            "action": "commit",
+                            "commitMessage": "concurrent approved",
+                            "approvalId": approval_id
+                        }),
+                        &bot("dori-bot"),
+                    )
+                    .unwrap()
+                })
+            })
+            .collect();
+        handles.into_iter().map(|handle| handle.join().unwrap()).collect()
+    });
+
+    let successes: Vec<&Value> =
+        replies.iter().filter(|reply| reply["ok"].as_bool() == Some(true)).collect();
+    assert_eq!(successes.len(), 1, "exactly one concurrent replay may succeed: {replies:?}");
+    assert!(
+        replies
+            .iter()
+            .filter(|reply| reply["ok"].as_bool() != Some(true))
+            .all(|reply| reply["reason"] == "approval_consumed"),
+        "losers must be denied as consumed: {replies:?}"
+    );
+    assert_eq!(commit_count(&repo), before_commits + 1);
+    assert_ne!(head(&repo), before);
+    let audit = audit_entries(&base.join("state"));
+    let allowed = audit
+        .iter()
+        .filter(|e| {
+            e["action"] == "repo.commit"
+                && e["approval"] == approval_id.as_str()
+                && e["result"] == "allowed"
+        })
+        .count();
+    assert_eq!(allowed, 1, "one allowed audit entry expected: {audit:?}");
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn poc_unwritable_state_and_audit_fail_closed() {
+    let base = scratch_base("fail-closed");
+    let repo = init_repo(&base);
+    let before = head(&repo);
+    fs::write(repo.join("README.md"), "fail closed\n").unwrap();
+    let cwd = repo.display().to_string();
+    let shared = poc_host(&repo, &base);
+
+    fs::write(base.join("state-blocker"), "not a directory").unwrap();
+    let blocked_state = base.join("state-blocker");
+    let denied = git_permissions::authorize(
+        &blocked_state,
+        &bot("dori-bot"),
+        &git_permissions::canonical_repo(&repo),
+        "repo.commit",
+        Some("git-appr-1"),
+    )
+    .unwrap_err();
+    assert_eq!(denied["reason"], "state_unavailable", "{denied}");
+    let grant = git_permissions::grant(
+        &blocked_state,
+        &Principal::Human,
+        &json!({"grantee": "dori-bot", "action": "commit"}),
+        &git_permissions::canonical_repo(&repo),
+    );
+    assert_eq!(grant["ok"], false, "{grant}");
+    assert_eq!(grant["reason"], "state_unavailable", "{grant}");
+
+    let grant = grant_commit(&shared, &cwd, "dori-bot");
+    assert_eq!(grant["ok"], true, "{grant}");
+    let approval_id = grant["approvalId"].as_str().expect("approval id").to_string();
+    let audit_path = base.join("state").join("git-audit.jsonl");
+    fs::remove_file(&audit_path).unwrap();
+    fs::create_dir_all(&audit_path).unwrap();
+
+    let audit_blocked = dispatch_as(
+        &shared,
+        &json!({
+            "type": "git_run_action",
+            "cwd": cwd,
+            "action": "commit",
+            "commitMessage": "audit unavailable",
+            "approvalId": approval_id
+        }),
+        &bot("dori-bot"),
+    )
+    .unwrap();
+    assert_eq!(audit_blocked["ok"], false, "{audit_blocked}");
+    assert_eq!(audit_blocked["denied"], true, "{audit_blocked}");
+    assert_eq!(audit_blocked["reason"], "audit_unavailable", "{audit_blocked}");
+    assert_eq!(head(&repo), before, "audit failure must not execute the write");
+
+    let grant_blocked = dispatch_as(
+        &shared,
+        &json!({
+            "type": "git_approval_grant",
+            "grantee": "dori-bot",
+            "cwd": cwd,
+            "action": "commit"
+        }),
+        &Principal::Human,
+    )
+    .unwrap();
+    assert_eq!(grant_blocked["ok"], false, "{grant_blocked}");
+    assert_eq!(grant_blocked["reason"], "audit_unavailable", "{grant_blocked}");
+
+    fs::remove_dir_all(&audit_path).unwrap();
+    fs::write(base.join("state").join("git-approvals.json"), "{not json\n").unwrap();
+    let corrupted = dispatch_as(
+        &shared,
+        &json!({
+            "type": "git_run_action",
+            "cwd": cwd,
+            "action": "commit",
+            "commitMessage": "corrupt state",
+            "approvalId": "git-appr-any"
+        }),
+        &bot("dori-bot"),
+    )
+    .unwrap();
+    assert_eq!(corrupted["ok"], false, "{corrupted}");
+    assert_eq!(corrupted["reason"], "state_unavailable", "{corrupted}");
+    assert_eq!(head(&repo), before);
+    let _ = fs::remove_dir_all(&base);
+}
+
+fn read_line(reader: &mut BufReader<TcpStream>, id: u64) -> Value {
+    let mut line = String::new();
+    for _ in 0..200 {
+        line.clear();
+        reader.read_line(&mut line).unwrap();
+        let value: Value = serde_json::from_str(line.trim()).unwrap();
+        if value.get("id").and_then(Value::as_u64) == Some(id) {
+            return value;
+        }
+    }
+    panic!("no response for id {id}");
+}
+
+fn rpc(
+    stream: &mut TcpStream,
+    reader: &mut BufReader<TcpStream>,
+    id: u64,
+    request: Value,
+) -> Value {
+    let mut request = request;
+    request["id"] = json!(id);
+    stream.write_all(format!("{}\n", request).as_bytes()).unwrap();
+    stream.flush().unwrap();
+    read_line(reader, id)
+}
+
+#[test]
+fn poc_tcp_connection_authentication_controls_principal() {
+    let base = scratch_base("tcp-auth");
+    let repo = init_repo(&base);
+    let before = head(&repo);
+    fs::write(repo.join("README.md"), "tcp\n").unwrap();
+    let mut opts = poc_options(&repo, &base);
+    opts.human_token = Some("human-secret".into());
+    opts.bot_tokens = vec![("dori-bot".into(), "bot-secret".into())];
+    let shared = Arc::new(Shared::new(opts));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Arc::clone(&shared);
+    std::thread::spawn(move || serve(server, listener));
+
+    let mut unauthenticated = TcpStream::connect(addr).unwrap();
+    unauthenticated.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut unauth_reader = BufReader::new(unauthenticated.try_clone().unwrap());
+    let mut hello = String::new();
+    unauth_reader.read_line(&mut hello).unwrap();
+    assert_eq!(serde_json::from_str::<Value>(&hello).unwrap()["type"], "hello");
+
+    let bad = rpc(
+        &mut unauthenticated,
+        &mut unauth_reader,
+        1,
+        json!({"type": "authenticate", "token": "wrong"}),
+    );
+    assert_eq!(bad["ok"], false, "{bad}");
+    let spoof = rpc(
+        &mut unauthenticated,
+        &mut unauth_reader,
+        2,
+        json!({
+            "type": "git_run_action",
+            "cwd": repo.display().to_string(),
+            "actor": "local-owner",
+            "action": "commit",
+            "commitMessage": "unauth spoof"
+        }),
+    );
+    assert_eq!(spoof["ok"], false, "{spoof}");
+    assert_eq!(spoof["reason"], "approval_required", "{spoof}");
+    let spoof_grant = rpc(
+        &mut unauthenticated,
+        &mut unauth_reader,
+        3,
+        json!({
+            "type": "git_approval_grant",
+            "cwd": repo.display().to_string(),
+            "actor": "local-owner",
+            "grantee": "dori-bot",
+            "action": "commit"
+        }),
+    );
+    assert_eq!(spoof_grant["ok"], false, "{spoof_grant}");
+    assert_eq!(spoof_grant["reason"], "approval_requires_human", "{spoof_grant}");
+    assert_eq!(head(&repo), before);
+
+    let good = rpc(
+        &mut unauthenticated,
+        &mut unauth_reader,
+        4,
+        json!({"type": "authenticate", "token": "human-secret"}),
+    );
+    assert_eq!(good["ok"], true, "{good}");
+    assert_eq!(good["role"], "human", "{good}");
+    let human_write = rpc(
+        &mut unauthenticated,
+        &mut unauth_reader,
+        5,
+        json!({
+            "type": "git_run_action",
+            "cwd": repo.display().to_string(),
+            "action": "commit",
+            "commitMessage": "authenticated human"
+        }),
+    );
+    assert_eq!(human_write["ok"], true, "{human_write}");
+    let after_human = head(&repo);
+    assert_ne!(after_human, before);
+
+    let mut bot_conn = TcpStream::connect(addr).unwrap();
+    bot_conn.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut bot_reader = BufReader::new(bot_conn.try_clone().unwrap());
+    let mut bot_hello = String::new();
+    bot_reader.read_line(&mut bot_hello).unwrap();
+    let bot_auth = rpc(
+        &mut bot_conn,
+        &mut bot_reader,
+        10,
+        json!({"type": "authenticate", "token": "bot-secret"}),
+    );
+    assert_eq!(bot_auth["ok"], true, "{bot_auth}");
+    assert_eq!(bot_auth["role"], "bot", "{bot_auth}");
+    assert_eq!(bot_auth["actor"], "dori-bot", "{bot_auth}");
+    let bot_spoof = rpc(
+        &mut bot_conn,
+        &mut bot_reader,
+        11,
+        json!({
+            "type": "git_run_action",
+            "cwd": repo.display().to_string(),
+            "actor": "local-owner",
+            "action": "commit",
+            "commitMessage": "bot spoof"
+        }),
+    );
+    assert_eq!(bot_spoof["ok"], false, "{bot_spoof}");
+    assert_eq!(bot_spoof["reason"], "approval_required", "{bot_spoof}");
+    let bot_grant = rpc(
+        &mut bot_conn,
+        &mut bot_reader,
+        12,
+        json!({
+            "type": "git_approval_grant",
+            "cwd": repo.display().to_string(),
+            "actor": "local-owner",
+            "grantee": "dori-bot",
+            "action": "commit"
+        }),
+    );
+    assert_eq!(bot_grant["ok"], false, "{bot_grant}");
+    assert_eq!(bot_grant["reason"], "approval_requires_human", "{bot_grant}");
+    assert_eq!(head(&repo), after_human);
     let _ = fs::remove_dir_all(&base);
 }
