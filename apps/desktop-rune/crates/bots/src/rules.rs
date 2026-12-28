@@ -490,6 +490,41 @@ mod tests {
     }
 
     #[test]
+    fn helmr_dori_details_data_parses_real_lanes_and_loop_runs() {
+        use crate::model::{DoriActivity, DoriStatus};
+        let status: DoriStatus = serde_json::from_value(json!({
+            "available": true,
+            "lanesOpen": 1,
+            "lanesTotal": 2,
+            "sessions": [{
+                "id": "lane-a",
+                "title": "Lane A",
+                "status": "working",
+                "startedAt": "2026-12-28T10:00:00.000Z",
+                "lastActivityAt": "2026-12-28T11:00:00.000Z"
+            }],
+            "unread": 0
+        }))
+        .expect("real lane sessions parse");
+        assert_eq!(status.sessions.len(), 1);
+        assert_eq!(&*status.sessions[0].id, "lane-a");
+        assert_eq!(&*status.sessions[0].status, "working");
+        assert_eq!(status.sessions[0].started_at, Timestamp(1_798_452_000_000));
+        let activity: DoriActivity = serde_json::from_value(json!({
+            "id": "dori-loop-1",
+            "at": "2026-12-28T11:00:00.000Z",
+            "started": ["lane-a"],
+            "lanesOpen": 1,
+            "backlogOpen": 3,
+            "backlogDecide": 2,
+            "running": 0
+        }))
+        .expect("real loop runs parse");
+        assert_eq!(activity.started, vec!["lane-a".to_string()]);
+        assert_eq!(activity.backlog_decide, 2);
+    }
+
+    #[test]
     fn helmr_dori_unread_comes_from_the_host_reply_count() {
         let mut bot = crate::model::read::<Bot>(json!({
             "doriStatus": {"available": true, "unread": 2}

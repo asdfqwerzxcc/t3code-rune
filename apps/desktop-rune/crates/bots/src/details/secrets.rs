@@ -3,7 +3,7 @@
 use rune::{El, Key, KeyEvent, TextEdit, Tx, col, row, text};
 use serde_json::json;
 use t3_core::App;
-use t3_prefs::{Arg, t, tr};
+use t3_prefs::{Arg, server, t, tr};
 use t3_ui::{Button, ButtonKind, ButtonSize, Confirm, FieldSize, Icon, confirm, font, input};
 
 use super::{Part, details, details_mut, listed, read_part, row_actions, row_button, small};
@@ -40,6 +40,34 @@ fn is_name(name: &str) -> bool {
 }
 
 pub fn view(app: &App) -> El {
+    if server::is_helmr(app) {
+        // The Dori adapter does not expose a secret store or accept new secrets: names only.
+        let c = &app.colors;
+        return listed(app, Part::Secrets, &details(app).secrets, |secrets| {
+            if secrets.is_empty() {
+                let words = "No secrets yet. The bot uses them by name in its commands.";
+                return small(app, t(app, words, &[]));
+            }
+            col().w_full().gap(2.0).children(secrets.iter().map(|secret| {
+                let when = tr(app).day_time(secret.updated_at.0, t3_prefs::now_ms());
+                row()
+                    .key(format!("secret-{}", secret.name))
+                    .w_full()
+                    .h(28.0)
+                    .gap(4.0)
+                    .items_center()
+                    .child(
+                        text(secret.name.clone())
+                            .font(font::MONO)
+                            .color(c.text)
+                            .truncate()
+                            .grow(1.0)
+                            .shrink(),
+                    )
+                    .child(text(when).font(font::SMALL).color(c.text_muted))
+            }))
+        });
+    }
     let secrets = listed(app, Part::Secrets, &details(app).secrets, |secrets| {
         if secrets.is_empty() {
             let words = "No secrets yet. The bot uses them by name in its commands.";

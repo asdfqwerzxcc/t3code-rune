@@ -107,6 +107,8 @@ pub struct Bots {
     pub selected: Option<BotRef>,
     pub chat: Option<Chat>,
     pub drafts: HashMap<ThreadRef, String>,
+    /// Thread reply drafts and open thread panels kept per bot chat across leaving it.
+    pub thread_drafts: crate::threads::ThreadDraftStore,
     pub details: Details,
     pub dialogs: Dialogs,
     pub expanded: HashSet<BotRef>,
@@ -412,16 +414,29 @@ pub fn sync_chat(app: &mut App, tx: &mut Tx) {
     }
     if let Some(chat) = state(app).chat.take() {
         let draft = chat.draft.text.clone();
+        let bots = state(app);
         if draft.trim().is_empty() {
-            state(app).drafts.remove(&chat.thread);
+            bots.drafts.remove(&chat.thread);
         } else {
-            state(app).drafts.insert(chat.thread.clone(), draft);
+            bots.drafts.insert(chat.thread.clone(), draft);
         }
+        crate::threads::save_chat_drafts(
+            &mut bots.thread_drafts,
+            &chat.thread,
+            chat.open_thread.as_ref(),
+            &chat.thread_draft,
+            &chat.thread_drafts,
+        );
         t3_store::close_thread(app, &chat.thread);
     }
     let Some((at, thread)) = wanted else { return };
     let read_until = app.get::<Store>().thread(&thread).and_then(|it| it.last_visited_at);
     let draft = bots(app).drafts.get(&thread).cloned().unwrap_or_default();
+    let saved = {
+        let store = &mut state(app).thread_drafts;
+        crate::threads::take_chat_drafts(store, &thread)
+    };
+    let (thread_drafts, open_thread, thread_draft) = crate::threads::restore_chat_threads(saved);
     state(app).chat = Some(Chat {
         at,
         thread: thread.clone(),
@@ -433,9 +448,9 @@ pub fn sync_chat(app: &mut App, tx: &mut Tx) {
         draft: TextEdit::new(draft),
         reply: None,
         threads: Vec::new(),
-        open_thread: None,
-        thread_draft: TextEdit::default(),
-        thread_drafts: HashMap::new(),
+        open_thread,
+        thread_draft,
+        thread_drafts,
         thread_seq: 0,
         inbound: Vec::new(),
         inbound_selected: None,

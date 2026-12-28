@@ -1,10 +1,10 @@
 //! The morning brief and the routines that write in this bot's chat, each with its switch.
 
-use rune::{El, Tx, col, row, text};
+use rune::{El, Tx, col, el, row, text};
 use rune_kit::TimeField;
 use serde_json::{Map, Value, json};
 use t3_core::App;
-use t3_prefs::{Arg, t, t_in, tr};
+use t3_prefs::{Arg, server, t, t_in, tr};
 use t3_store::Id;
 use t3_ui::{
     Button, ButtonKind, ButtonSize, Confirm, Icon, MenuItem, confirm, font, menu, motion, switch,
@@ -62,6 +62,14 @@ fn of_thread<'a>(tasks: &'a [Task], thread: &str) -> Vec<&'a Task> {
 }
 
 pub fn view(app: &App, at: &BotRef, bot: &Bot) -> El {
+    if server::is_helmr(app) {
+        // The Dori adapter exposes no bot routine store; keep the section honest and read-only.
+        return section(app, "routines", t(app, "Routines", &[]), None).child(
+            col()
+                .w_full()
+                .child(el().px(8.0).pb(4.0).child(small(app, t(app, "No routines yet", &[])))),
+        );
+    }
     let machine = bots(app).machines.get(&at.environment);
     let tasks = machine.and_then(|it| it.tasks.as_deref());
     let routines = tasks.map(|tasks| of_thread(tasks, &bot.thread_id));

@@ -3,7 +3,7 @@
 use rune::{El, Key, KeyEvent, Tx, col, row, text};
 use serde_json::{Value, json};
 use t3_core::{App, EnvironmentId};
-use t3_prefs::t;
+use t3_prefs::{server, t};
 use t3_ui::{Button, ButtonKind, ButtonSize, Icon, font, motion, text_area};
 
 use super::{Part, details, details_mut, listed, read_part, row_button, small};
@@ -15,6 +15,22 @@ const LONGEST: usize = 500;
 const EDITOR: &str = "note-editor";
 
 pub fn view(app: &App) -> El {
+    if server::is_helmr(app) {
+        // The Dori adapter exposes no note store and accepts no edits: read-only or honest empty.
+        return listed(app, Part::Memory, &details(app).notes, |notes| {
+            if notes.is_empty() {
+                return small(app, t(app, "No notes yet.", &[]));
+            }
+            col().w_full().gap(2.0).children(notes.iter().map(|note| {
+                text(note.text.clone())
+                    .font(font::SMALL)
+                    .color(app.colors.text)
+                    .wrap()
+                    .px(4.0)
+                    .py(3.0)
+            }))
+        });
+    }
     let notes = listed(app, Part::Memory, &details(app).notes, |notes| {
         if notes.is_empty() {
             return small(app, t(app, "No notes yet.", &[]));

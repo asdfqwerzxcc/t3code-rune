@@ -1187,6 +1187,14 @@ impl Core {
             }
         };
         let _ = self.inbound.set_push_status(&inbound_id, &status, error.as_deref());
+        if status == "failed" {
+            if self.inbound.effective_target().is_some() {
+                let _ = self.inbound.schedule_push_retry(&inbound_id, now_ms());
+            } else {
+                // Without a configured target the failure is permanent for this host process.
+                let _ = self.inbound.clear_push_retry(&inbound_id);
+            }
+        }
         self.inbound.record_outbound(json!({
             "kind": "dori-chat",
             "target": target,
@@ -1304,6 +1312,67 @@ impl Core {
             }
         }
         applied
+    }
+
+    /// Pushes a stored HelmR inbound row again, rewriting its Dori inbound record first so a
+    /// retry uses the same id, text and reply instruction as the original send.
+    fn push_existing_dori_inbound(&self, record: &Value) -> Result<inbound::DoriRoute, String> {
+        let helper = self.inbound.ensure_reply_helper()?;
+        let path = self.inbound.write_dori_inbound(record)?;
+        let payload = self.inbound.dori_push_payload(record, &path, &helper)?;
+        Ok(self.inbound.push_helmr_inbound(&payload))
+    }
+
+    /// Retries failed HelmR→Dori pushes whose backoff is due. A recovered push updates the row and
+    /// outbound status and broadcasts inbound_changed; a still-failed push schedules the next
+    /// retry or stays failed with the real reason after the last one. Returns how many recovered.
+    fn retry_failed_dori_pushes(&mut self, now: u64) -> usize {
+        let due = self.inbound.due_push_retries(now);
+        if due.is_empty() {
+            return 0;
+        }
+        let mut recovered = 0usize;
+        let mut changed = false;
+        for record in due {
+            let id = record.get("id").and_then(Value::as_str).unwrap_or("").to_string();
+            if id.is_empty() {
+                continue;
+            }
+            if self.inbound.effective_target().is_none() {
+                // No target can appear inside this process; keep the failure and stop retrying.
+                let _ = self.inbound.clear_push_retry(&id);
+                changed = true;
+                continue;
+            }
+            let route = self.push_existing_dori_inbound(&record);
+            changed = true;
+            match route {
+                Ok(inbound::DoriRoute::Delivered) => {
+                    let _ = self.inbound.set_push_status(&id, "delivered", None);
+                    let _ = self.inbound.clear_push_retry(&id);
+                    self.inbound.update_outbound_by_inbound(&id, "delivered", None);
+                    recovered += 1;
+                }
+                Ok(inbound::DoriRoute::Queued) => {
+                    let _ = self.inbound.set_push_status(&id, "queued", None);
+                    let _ = self.inbound.clear_push_retry(&id);
+                    self.inbound.update_outbound_by_inbound(&id, "queued", None);
+                    recovered += 1;
+                }
+                Ok(inbound::DoriRoute::Failed(why)) => {
+                    let _ = self.inbound.set_push_status(&id, "failed", Some(&why));
+                    let _ = self.inbound.schedule_push_retry(&id, now);
+                }
+                Err(why) => {
+                    let _ = self.inbound.set_push_status(&id, "failed", Some(&why));
+                    let _ = self.inbound.schedule_push_retry(&id, now);
+                }
+            }
+        }
+        if changed {
+            self.broadcast_inbound();
+        }
+        recovered
     }
 
     /// Routes an inbound answer to its original source and stores the real delivery state.
@@ -3081,6 +3150,7 @@ impl Shared {
                     std::thread::sleep(Duration::from_millis(250));
                     let mut core = watcher_core.lock().unwrap_or_else(|p| p.into_inner());
                     core.poll_dori_replies();
+                    core.retry_failed_dori_pushes(now_ms());
                 }
             });
         Self { core, terminals }
@@ -4837,6 +4907,15 @@ fn dispatch_until_as(
         "dori_status" => {
             let mut core = shared.lock();
             core.dori_status_reply()
+        }
+        "dori_activity" => {
+            let limit = request.get("limit").and_then(Value::as_u64).unwrap_or(25) as usize;
+            let core = shared.lock();
+            core.inbound.dori_activity(limit)
+        }
+        "dori_skills" => {
+            let core = shared.lock();
+            core.inbound.dori_skills()
         }
         "thread_visit" => {
             let thread_id = request.get("threadId").and_then(Value::as_str).unwrap_or("");
@@ -6653,6 +6732,158 @@ mod tests {
             "junk outbox lines add no bubble"
         );
         assert_eq!(core.inbound.get(&inbound_id).unwrap()["status"], "seen");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Builds a tiny real executable that behaves like an online Dori CLI for the retry test.
+    /// Batch scripts cannot receive the multi-line HelmR payload on Windows, so use rustc.
+    fn build_fake_dori_exe(path: &std::path::Path) {
+        let source = path.with_extension("rs");
+        std::fs::write(&source, "fn main() { println!(\"DELIVERED\"); }\n").unwrap();
+        let rustc = option_env!("RUSTC").unwrap_or("rustc");
+        let output =
+            std::process::Command::new(rustc).arg(&source).arg("-o").arg(path).output().unwrap();
+        assert!(
+            output.status.success(),
+            "compile fake dori: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    fn dori_fake_exe_path(dori_home: &std::path::Path) -> std::path::PathBuf {
+        dori_home.join(if cfg!(windows) { "fake-dori.exe" } else { "fake-dori" })
+    }
+
+    #[test]
+    fn offline_dori_push_retries_with_backoff_and_recovers() {
+        let base = std::env::temp_dir().join(format!(
+            "helmr-host-dori-retry-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let state_dir = base.join("state").join("host");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let dori_home = base.join("dori-home");
+        std::fs::create_dir_all(dori_home.join("state/inbound")).unwrap();
+        std::fs::write(dori_home.join("roles.json"), r#"{"lead":"hc:t1"}"#).unwrap();
+        let script = dori_fake_exe_path(&dori_home);
+        let mut opts = test_options("dori-retry");
+        opts.state_dir = state_dir.clone();
+        opts.dori_home = dori_home.clone();
+        opts.dori_bin = script.to_string_lossy().into_owned();
+        opts.dori_bridge_target = Some("lead".into());
+        let mut core = Core::new(opts);
+
+        let root = core.dori_chat_send("Offline root", Some("msg-offline-root")).unwrap();
+        assert_eq!(root["status"], "failed");
+        let root_inbound = root["inboundId"].as_str().unwrap().to_string();
+        let thread = core
+            .dori_thread_send("msg-offline-root", "Offline thread", Some("msg-offline-thread"))
+            .unwrap();
+        assert_eq!(thread["status"], "failed");
+        let thread_inbound = thread["inboundId"].as_str().unwrap().to_string();
+
+        let row = core.inbound.get(&root_inbound).unwrap();
+        assert_eq!(row["doriPushStatus"], "failed");
+        assert_eq!(row["doriPushAttempts"], 1, "the initial failure is recorded");
+        let root_due = row["doriPushNextAt"].as_u64().expect("first retry is scheduled");
+        assert!(root_due >= 10_000, "first backoff is real: {root_due}");
+        let thread_row = core.inbound.get(&thread_inbound).unwrap();
+        assert_eq!(thread_row["parentId"], "msg-offline-root");
+        assert_eq!(thread_row["doriPushAttempts"], 1, "thread pushes follow the same policy");
+        let thread_due = thread_row["doriPushNextAt"].as_u64().expect("thread retry is scheduled");
+        let due = root_due.max(thread_due);
+
+        // The retry schedule is written to disk with the row, so a restart keeps it.
+        let stored: Value =
+            serde_json::from_slice(&std::fs::read(state_dir.join("bot-inbound.json")).unwrap())
+                .unwrap();
+        let stored_row = stored["inbound"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == root_inbound.as_str())
+            .unwrap();
+        assert_eq!(stored_row["doriPushAttempts"], 1);
+        assert_eq!(stored_row["doriPushNextAt"], root_due);
+
+        // Before either backoff is due nothing is retried.
+        assert_eq!(core.retry_failed_dori_pushes(root_due.min(thread_due).saturating_sub(1)), 0);
+        assert_eq!(core.inbound.get(&root_inbound).unwrap()["doriPushStatus"], "failed");
+
+        // Dori becomes reachable: both due rows deliver, with no fabricated reply.
+        build_fake_dori_exe(&script);
+        assert_eq!(core.retry_failed_dori_pushes(due), 2);
+        for id in [&root_inbound, &thread_inbound] {
+            let row = core.inbound.get(id).unwrap();
+            assert_eq!(row["doriPushStatus"], "delivered");
+            assert!(row["doriPushError"].is_null());
+            assert!(row["doriPushNextAt"].is_null(), "no retry remains after delivery");
+            assert_eq!(row["status"], "seen", "delivery to Dori is not an answer");
+            assert!(row["reply"].is_null() && row["replyStatus"].is_null());
+        }
+        assert_eq!(
+            core.inbound.outbound().iter().filter(|row| row["status"] == "delivered").count(),
+            2,
+            "the outbound log follows the recovered pushes"
+        );
+        let dori_thread = core.dori_thread().unwrap();
+        assert_eq!(dori_thread.messages.iter().filter(|m| m.role == "user").count(), 2);
+        assert_eq!(
+            dori_thread.messages.iter().filter(|m| m.role == "assistant").count(),
+            1,
+            "only the Dori status seed; no fake reply"
+        );
+        assert_eq!(core.retry_failed_dori_pushes(due + 10_000_000), 0);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn offline_dori_push_stops_after_three_retries_and_keeps_the_real_error() {
+        let base = std::env::temp_dir().join(format!(
+            "helmr-host-dori-retry-exhaust-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let state_dir = base.join("state").join("host");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let dori_home = base.join("dori-home");
+        std::fs::create_dir_all(dori_home.join("state/inbound")).unwrap();
+        std::fs::write(dori_home.join("roles.json"), r#"{"lead":"hc:t1"}"#).unwrap();
+        let missing =
+            dori_home.join(if cfg!(windows) { "missing-dori.exe" } else { "missing-dori" });
+        let mut opts = test_options("dori-retry-exhaust");
+        opts.state_dir = state_dir.clone();
+        opts.dori_home = dori_home.clone();
+        opts.dori_bin = missing.to_string_lossy().into_owned();
+        opts.dori_bridge_target = Some("lead".into());
+        let mut core = Core::new(opts);
+
+        let sent = core.dori_chat_send("Still offline", Some("msg-still-offline")).unwrap();
+        assert_eq!(sent["status"], "failed");
+        let id = sent["inboundId"].as_str().unwrap().to_string();
+        let mut due = core.inbound.get(&id).unwrap()["doriPushNextAt"].as_u64().unwrap();
+        for attempt in 2..=4 {
+            assert_eq!(core.retry_failed_dori_pushes(due), 0, "still offline at attempt {attempt}");
+            let row = core.inbound.get(&id).unwrap();
+            assert_eq!(row["doriPushAttempts"], attempt);
+            if attempt < 4 {
+                let next = row["doriPushNextAt"].as_u64().expect("next backoff is scheduled");
+                assert!(next > due, "backoff grows between attempts");
+                due = next;
+            }
+        }
+        let row = core.inbound.get(&id).unwrap();
+        assert!(row["doriPushNextAt"].is_null(), "the policy is bounded");
+        assert_eq!(row["doriPushStatus"], "failed");
+        assert!(
+            row["doriPushError"].as_str().unwrap().contains("could not run"),
+            "the last real error is kept: {row}"
+        );
+        assert_eq!(core.retry_failed_dori_pushes(due + 10_000_000), 0);
+        let thread = core.dori_thread().unwrap();
+        assert_eq!(thread.messages.iter().filter(|m| m.role == "user").count(), 1);
+        assert_eq!(thread.messages.iter().filter(|m| m.role == "assistant").count(), 1);
         let _ = std::fs::remove_dir_all(&base);
     }
 

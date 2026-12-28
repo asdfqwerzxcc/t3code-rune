@@ -52,6 +52,66 @@ fn draft_for(drafts: &HashMap<Id, rune::TextEdit>, item: &Id) -> rune::TextEdit 
     drafts.get(item).cloned().unwrap_or_default()
 }
 
+/// Thread drafts and the docked thread panel kept while the user is away from a bot chat.
+#[derive(Clone, Debug, Default)]
+pub struct SavedThreadDrafts {
+    drafts: HashMap<Id, String>,
+    open: Option<Id>,
+}
+
+/// Drafts of every bot chat the user left, keyed by their chat thread.
+pub type ThreadDraftStore = HashMap<t3_core::ThreadRef, SavedThreadDrafts>;
+
+/// Snapshots a chat's thread drafts (including the active one) before its chat closes.
+pub fn snapshot_chat_threads(
+    open: Option<&Id>,
+    active: &rune::TextEdit,
+    drafts: &HashMap<Id, rune::TextEdit>,
+) -> SavedThreadDrafts {
+    let mut edited = drafts.clone();
+    remember_draft(&mut edited, open, active);
+    let saved = edited
+        .into_iter()
+        .filter(|(_, draft)| !draft.text.trim().is_empty())
+        .map(|(item, draft)| (item, draft.text.clone()))
+        .collect();
+    SavedThreadDrafts { drafts: saved, open: open.cloned() }
+}
+
+/// Restores the drafts and active thread panel of a chat on return.
+pub fn restore_chat_threads(
+    saved: SavedThreadDrafts,
+) -> (HashMap<Id, rune::TextEdit>, Option<Id>, rune::TextEdit) {
+    let drafts: HashMap<Id, rune::TextEdit> =
+        saved.drafts.into_iter().map(|(item, words)| (item, rune::TextEdit::new(words))).collect();
+    let active = saved.open.as_ref().and_then(|item| drafts.get(item)).cloned().unwrap_or_default();
+    (drafts, saved.open, active)
+}
+
+/// Saves a closing chat's thread drafts under its thread; an empty chat leaves no entry.
+pub fn save_chat_drafts(
+    store: &mut ThreadDraftStore,
+    thread: &t3_core::ThreadRef,
+    open: Option<&Id>,
+    active: &rune::TextEdit,
+    drafts: &HashMap<Id, rune::TextEdit>,
+) {
+    let saved = snapshot_chat_threads(open, active, drafts);
+    if saved.drafts.is_empty() && saved.open.is_none() {
+        store.remove(thread);
+    } else {
+        store.insert(thread.clone(), saved);
+    }
+}
+
+/// Takes a returning chat's saved thread drafts so the live chat owns them again.
+pub fn take_chat_drafts(
+    store: &mut ThreadDraftStore,
+    thread: &t3_core::ThreadRef,
+) -> SavedThreadDrafts {
+    store.remove(thread).unwrap_or_default()
+}
+
 /// A failed send returns the words to the thread that was sent to, never to whichever thread
 /// happens to be open when the error arrives. Returns the words to show in the active field only
 /// when that thread is still the open one.
@@ -464,6 +524,29 @@ mod tests {
         let restored = restore_failed_draft(&mut drafts, Some(&a), &a, "retry words");
         assert_eq!(restored.expect("active draft restored").text, "retry words");
         assert_eq!(drafts.get(&a).unwrap().text, "retry words");
+    }
+
+    #[test]
+    fn leaving_and_returning_to_a_chat_keeps_each_threads_draft() {
+        let thread = t3_core::ThreadRef { environment: "env".into(), thread: "bot-dori".into() };
+        let mut store = ThreadDraftStore::new();
+        let a: Id = "item-a".into();
+        let b: Id = "item-b".into();
+        let mut drafts = HashMap::new();
+        drafts.insert(a.clone(), rune::TextEdit::new("draft for a"));
+        let active = rune::TextEdit::new("draft for b");
+        save_chat_drafts(&mut store, &thread, Some(&b), &active, &drafts);
+        assert!(store.contains_key(&thread), "leaving the chat stores its thread drafts");
+        let saved = take_chat_drafts(&mut store, &thread);
+        let (mut restored, open, active) = restore_chat_threads(saved);
+        assert_eq!(open, Some(b.clone()), "the open thread panel returns");
+        assert_eq!(active.text, "draft for b", "the active thread draft returns");
+        assert_eq!(draft_for(&restored, &a).text, "draft for a");
+        assert_eq!(draft_for(&restored, &b).text, "draft for b");
+        assert!(!store.contains_key(&thread), "taking it hands ownership to the chat");
+        restored.remove(&b);
+        assert_eq!(draft_for(&restored, &a).text, "draft for a", "sending one keeps the other");
+        assert_eq!(draft_for(&restored, &b).text, "", "a sent thread draft is gone");
     }
 
     #[test]
