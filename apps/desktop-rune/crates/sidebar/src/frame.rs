@@ -56,6 +56,10 @@ pub fn glass_surface(app: &App, cx: &Cx<App>) -> bool {
     )
 }
 
+fn sidebar_surface(canvas: rune::Color, glass: bool, open: bool) -> rune::Color {
+    if glass && open { canvas.alpha(0.2) } else { canvas }
+}
+
 fn glass_enabled(
     helmr: bool,
     backdrop: rune::WindowBackdrop,
@@ -68,7 +72,6 @@ fn glass_enabled(
 /// Puts `content` in the pane. `over` floats above everything, placed from the window's corner.
 pub fn view(app: &App, cx: &Cx<App>, content: El, over: Option<El>) -> El {
     let c = &app.colors;
-    let surface = if glass_surface(app, cx) { c.canvas.alpha(0.74) } else { c.canvas };
     let frame = &app.get::<Sidebar>().frame;
     let max = (cx.window_width() - CONTENT).max(MIN);
     let width = frame.width.clamp(MIN, max);
@@ -77,6 +80,7 @@ pub fn view(app: &App, cx: &Cx<App>, content: El, over: Option<El>) -> El {
         frame.peeking.set(false);
     }
     let peeking = frame.peeking.get();
+    let surface = sidebar_surface(c.canvas, glass_surface(app, cx), open);
     let edge = SplitHandle::new("sidebar-edge", SplitAxis::Horizontal, width, 0.0..=max)
         .reset(DEFAULT)
         .on_resize(resize)
@@ -185,5 +189,24 @@ mod tests {
         assert!(!super::glass_enabled(false, WindowBackdrop::Mica, true, false));
         assert!(!super::glass_enabled(true, WindowBackdrop::Mica, true, true));
         assert!(super::glass_enabled(true, WindowBackdrop::Mica, true, false));
+    }
+
+    #[test]
+    fn glass_sidebar_fill_is_translucent_only_while_open_as_a_pane() {
+        let canvas = rune::Color::BLACK;
+        let glass = super::sidebar_surface(canvas, true, true);
+        assert_eq!(glass, canvas.alpha(0.2));
+        assert_eq!(glass.a, 0.2);
+        let solid = super::sidebar_surface(canvas, false, true);
+        assert_eq!(solid, canvas);
+        assert_eq!(solid.a, 1.0);
+    }
+
+    #[test]
+    fn glass_sidebar_fill_stays_opaque_when_closed_or_peeking_over_content() {
+        let canvas = rune::Color::BLACK;
+        let overlay = super::sidebar_surface(canvas, true, false);
+        assert_eq!(overlay, canvas);
+        assert_eq!(overlay.a, 1.0);
     }
 }
