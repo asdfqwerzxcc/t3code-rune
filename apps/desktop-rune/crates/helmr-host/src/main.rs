@@ -123,7 +123,16 @@ fn parse_bot_tokens(spec: &str) -> Result<Vec<(String, String)>, String> {
     spec.split(',').map(str::trim).filter(|item| !item.is_empty()).map(parse_bot_token).collect()
 }
 
+fn args_request_help(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == "-h" || arg == "--help")
+}
+
 fn parse_args() -> Result<Options, String> {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if args_request_help(&raw_args) {
+        print_help();
+        std::process::exit(0);
+    }
     let mut opts = Options {
         addr: std::env::var("HELMR_HOST_ADDR").unwrap_or_else(|_| DEFAULT_ADDR.to_string()),
         state_dir: std::env::temp_dir().join("helmr-host"),
@@ -153,7 +162,7 @@ fn parse_args() -> Result<Options, String> {
             .transpose()?
             .unwrap_or_default(),
     };
-    let mut args = std::env::args().skip(1);
+    let mut args = raw_args.into_iter();
     while let Some(arg) = args.next() {
         let mut take = |name: &str| -> Result<String, String> {
             args.next().ok_or_else(|| format!("{name} needs a value"))
@@ -3857,6 +3866,17 @@ struct GitGate {
     approval_id: Option<String>,
 }
 
+fn git_repo_key(kind: &str, request: &Value, cwd: &std::path::Path) -> String {
+    let initializes = kind == "git_init"
+        || (kind == "git_approval_grant"
+            && request.get("action").and_then(Value::as_str) == Some("init"));
+    if initializes {
+        git_permissions::canonical_repo(cwd)
+    } else {
+        git_permissions::canonical_repo(&git_support::repo_root(cwd))
+    }
+}
+
 fn git_gate(
     shared: &Arc<Shared>,
     request: &Value,
@@ -3875,7 +3895,7 @@ fn git_gate(
             return Err(response);
         }
     };
-    let repo = git_permissions::canonical_repo(&git_support::repo_root(&cwd));
+    let repo = git_repo_key(kind, request, &cwd);
     let scope =
         git_permissions::scope_for_request(kind, request).unwrap_or("repo.write").to_string();
     let approval_id = git_permissions::authorize(
@@ -4982,7 +5002,7 @@ fn dispatch_until_as(
                 }
             };
             let state_dir = shared.lock().opts.state_dir.clone();
-            let repo = git_permissions::canonical_repo(&git_support::repo_root(&cwd));
+            let repo = git_repo_key("git_approval_grant", request, &cwd);
             git_permissions::grant(&state_dir, principal, request, &repo)
         }
         "github_pr_list"
@@ -7252,6 +7272,13 @@ mod tests {
         assert!(!text.contains("bot-env-secret"));
         assert!(!text.contains("shim-env-secret"));
         assert!(!text.contains("t3-env-secret"));
+    }
+
+    #[test]
+    fn help_args_are_recognized_before_env_validation() {
+        assert!(args_request_help(&["--help".into()]));
+        assert!(args_request_help(&["-h".into()]));
+        assert!(!args_request_help(&["--fixture".into()]));
     }
 
     #[test]

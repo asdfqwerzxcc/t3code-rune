@@ -1744,3 +1744,128 @@ fn poc_canonical_repo_is_lossless_on_unix() {
     assert_ne!(key, git_permissions::canonical_repo(&base.join("non-\u{fffd}")));
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn poc_option_like_git_refs_are_rejected_and_cannot_write_files() {
+    let base = scratch_base("option-refs");
+    let repo = init_repo(&base);
+    let shared = poc_host(&repo, &base);
+    let cwd = repo.display().to_string();
+    let reader = bot("dori-bot");
+
+    for (index, (kind, extra)) in [
+        ("git_diff_preview", json!({"sourceKind": "commit"})),
+        ("git_diff_preview", json!({"sourceKind": "branch-range"})),
+        ("git_branch_commits", json!({})),
+        ("git_file_contents", json!({"sourceKind": "commit", "newPath": "README.md"})),
+        ("git_file_contents", json!({"sourceKind": "other", "newPath": "README.md"})),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let out = base.join(format!("injected-{index}.txt"));
+        let payload = format!("--output={}", out.display());
+        let mut request = extra;
+        request["type"] = json!(kind);
+        request["cwd"] = json!(cwd);
+        if (kind == "git_diff_preview" && request["sourceKind"] == "branch-range")
+            || kind == "git_branch_commits"
+        {
+            request["baseRef"] = json!(payload);
+        } else if request["sourceKind"] == "other" {
+            request["headRef"] = json!(payload);
+        } else {
+            request["commitSha"] = json!(payload);
+        }
+        let reply = dispatch_as(&shared, &request, &reader).unwrap();
+        assert_eq!(reply["type"], "workspace_error", "{kind} {index}: {reply}");
+        assert!(!out.exists(), "option-like ref must not create {}", out.display());
+    }
+
+    let valid = dispatch_as(
+        &shared,
+        &json!({
+            "type": "git_diff_preview",
+            "cwd": cwd,
+            "sourceKind": "commit",
+            "commitSha": "HEAD"
+        }),
+        &reader,
+    )
+    .unwrap();
+    assert_ne!(valid["type"], "workspace_error", "valid HEAD ref must still work: {valid}");
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn poc_git_init_binds_directory_being_initialized() {
+    let base = scratch_base("init-binding");
+    let repo = init_repo(&base);
+    let sub = repo.join("sub");
+    let sub2 = repo.join("sub2");
+    fs::create_dir_all(&sub).unwrap();
+    fs::create_dir_all(&sub2).unwrap();
+    let shared = poc_host(&repo, &base);
+    let thread =
+        dispatch(&shared, &json!({"type": "create_thread", "title": "Init thread"})).unwrap();
+    let thread_id = thread["thread"]["id"].as_str().expect("thread id").to_string();
+
+    let sub_grant = dispatch_as(
+        &shared,
+        &json!({
+            "type": "git_approval_grant",
+            "threadId": thread_id,
+            "cwd": sub.display().to_string(),
+            "grantee": "dori-bot",
+            "action": "init"
+        }),
+        &Principal::Human,
+    )
+    .unwrap();
+    assert_eq!(sub_grant["ok"], true, "{sub_grant}");
+    assert_eq!(sub_grant["repo"], git_permissions::canonical_repo(&sub), "{sub_grant}");
+    assert_ne!(sub_grant["repo"], git_permissions::canonical_repo(&repo));
+    let sub_approval = sub_grant["approvalId"].as_str().expect("approval id");
+    let initialized = dispatch_as(
+        &shared,
+        &json!({
+            "type": "git_init",
+            "threadId": thread_id,
+            "cwd": sub.display().to_string(),
+            "approvalId": sub_approval
+        }),
+        &bot("dori-bot"),
+    )
+    .unwrap();
+    assert_eq!(initialized["ok"], true, "{initialized}");
+    assert!(sub.join(".git").exists());
+
+    let root_grant = dispatch_as(
+        &shared,
+        &json!({
+            "type": "git_approval_grant",
+            "grantee": "dori-bot",
+            "cwd": repo.display().to_string(),
+            "action": "init"
+        }),
+        &Principal::Human,
+    )
+    .unwrap();
+    assert_eq!(root_grant["ok"], true, "{root_grant}");
+    let root_approval = root_grant["approvalId"].as_str().expect("approval id");
+    let wrong_target = dispatch_as(
+        &shared,
+        &json!({
+            "type": "git_init",
+            "threadId": thread_id,
+            "cwd": sub2.display().to_string(),
+            "approvalId": root_approval
+        }),
+        &bot("dori-bot"),
+    )
+    .unwrap();
+    assert_eq!(wrong_target["ok"], false, "{wrong_target}");
+    assert_eq!(wrong_target["reason"], "approval_mismatch", "{wrong_target}");
+    assert!(!sub2.join(".git").exists());
+    let _ = fs::remove_dir_all(&base);
+}

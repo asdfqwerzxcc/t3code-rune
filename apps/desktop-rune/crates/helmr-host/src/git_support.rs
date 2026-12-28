@@ -546,23 +546,41 @@ struct ChangeSet {
     untracked: Vec<String>,
 }
 
+fn validate_commit_ref(root: &Path, raw: &str, label: &str) -> Result<String, String> {
+    let value = raw.trim();
+    if value.is_empty() {
+        return Err(format!("{label} is empty."));
+    }
+    if value.starts_with('-') || value.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+        return Err(format!("{label} is not a valid git reference: {raw}"));
+    }
+    let (ok, out) = run_git(
+        root,
+        &["rev-parse", "--verify", "--quiet", "--end-of-options", &format!("{value}^{{commit}}")],
+        true,
+    )?;
+    let sha = out.trim();
+    if ok && !sha.is_empty() && sha.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        Ok(sha.to_string())
+    } else {
+        Err(format!("{label} is not a valid commit reference: {raw}"))
+    }
+}
+
 fn resolve_base(root: &Path, base_ref: Option<&str>) -> Result<String, String> {
     if let Some(base) = base_ref.filter(|value| !value.trim().is_empty()) {
-        return Ok(base.to_string());
+        return validate_commit_ref(root, base, "baseRef");
     }
     if let Ok(name) =
         git_ok(root, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"])
+        && !name.is_empty()
+        && let Ok(sha) = validate_commit_ref(root, &name, "origin/HEAD")
     {
-        if !name.is_empty() {
-            return Ok(name);
-        }
+        return Ok(sha);
     }
     for candidate in ["main", "master"] {
-        let ok = run_git(root, &["rev-parse", "--verify", candidate], true)
-            .map(|(ok, _)| ok)
-            .unwrap_or(false);
-        if ok {
-            return Ok(candidate.to_string());
+        if let Ok(sha) = validate_commit_ref(root, candidate, candidate) {
+            return Ok(sha);
         }
     }
     Err("No base branch is available for branch-range changes. Choose Uncommitted in the diff scope.".into())
@@ -717,16 +735,19 @@ fn changeset(
             })
         }
         "commit" => {
-            let sha = commit_sha
+            let raw = commit_sha
                 .filter(|value| !value.trim().is_empty())
                 .ok_or("A commit scope needs a commit SHA.")?;
-            let subject =
-                git_ok(root, &["log", "-1", "--format=%s", sha]).ok().filter(|it| !it.is_empty());
+            let sha = validate_commit_ref(root, raw, "commitSha")?;
+            let sha_arg = sha.as_str();
+            let subject = git_ok(root, &["log", "-1", "--format=%s", sha_arg])
+                .ok()
+                .filter(|it| !it.is_empty());
             let has_parent = run_git(root, &["rev-parse", "--verify", &format!("{sha}^")], true)
                 .map(|(ok, _)| ok)
                 .unwrap_or(false);
-            let range = if has_parent { format!("{sha}^") } else { sha.to_string() };
-            let second = if has_parent { sha.to_string() } else { String::new() };
+            let range = if has_parent { format!("{sha}^") } else { sha.clone() };
+            let second = if has_parent { sha.clone() } else { String::new() };
             let mut numstat_args = vec!["diff", "--numstat", "-z"];
             numstat_args.push(&range);
             if !second.is_empty() {
@@ -901,11 +922,17 @@ pub fn diff_file_contents(root: &Path, payload: &Value) -> Value {
             }
         }
         "commit" => {
-            let revision = payload
+            let raw = payload
                 .get("commitSha")
                 .and_then(Value::as_str)
                 .or_else(|| payload.get("headRef").and_then(Value::as_str))
                 .unwrap_or("HEAD");
+            let revision = match validate_commit_ref(root, raw, "revision") {
+                Ok(sha) => sha,
+                Err(error) => {
+                    return workspace::error("operation_failed", "read", &error, Some(path));
+                }
+            };
             match run_git(root, &["show", &format!("{revision}:{path}")], true) {
                 Ok((true, text)) => json!({ "newContents": text }),
                 Ok((false, _)) => workspace::error(
@@ -918,7 +945,13 @@ pub fn diff_file_contents(root: &Path, payload: &Value) -> Value {
             }
         }
         _ => {
-            let revision = payload.get("headRef").and_then(Value::as_str).unwrap_or("HEAD");
+            let raw = payload.get("headRef").and_then(Value::as_str).unwrap_or("HEAD");
+            let revision = match validate_commit_ref(root, raw, "headRef") {
+                Ok(sha) => sha,
+                Err(error) => {
+                    return workspace::error("operation_failed", "read", &error, Some(path));
+                }
+            };
             match run_git(root, &["show", &format!("{revision}:{path}")], true) {
                 Ok((true, text)) => json!({ "newContents": text }),
                 Ok((false, _)) => workspace::error(
@@ -1072,16 +1105,22 @@ pub fn branch_commits(root: &Path, payload: &Value) -> Value {
     if !has_head(&cwd) {
         return json!({ "commits": [], "truncated": false });
     }
-    let current = current_branch(&cwd);
     let explicit = payload
         .get("baseRef")
         .and_then(Value::as_str)
         .map(str::trim)
         .filter(|value| !value.is_empty());
-    let base = explicit.map(str::to_string).or_else(|| resolve_base(&cwd, None).ok());
+    let base = match explicit {
+        Some(raw) => match validate_commit_ref(&cwd, raw, "baseRef") {
+            Ok(sha) => Some(sha),
+            Err(error) => return action_error("commits", "operation_failed", &error, None),
+        },
+        None => resolve_base(&cwd, None).ok(),
+    };
+    let head_sha = git_ok(&cwd, &["rev-parse", "HEAD"]).ok();
     let mut range = base
         .as_deref()
-        .filter(|base| Some(*base) != current.as_deref())
+        .filter(|base| Some(*base) != head_sha.as_deref())
         .map(|base| format!("{base}..HEAD"));
     let mut lines = Vec::new();
     let run_log = |range: Option<&str>| -> Result<Vec<String>, String> {

@@ -54,8 +54,16 @@ fn resolve_host_token_env(env: Option<String>) -> Result<String, String> {
         .ok_or_else(|| "a host token is required via HELMR_HOST_TOKEN".to_string())
 }
 
-fn parse_args() -> Result<Opts, String> {
-    let host_token = resolve_host_token_env(std::env::var("HELMR_HOST_TOKEN").ok())?;
+fn args_request_help(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == "-h" || arg == "--help")
+}
+
+fn parse_args_from(
+    raw_args: Vec<String>,
+    t3_env: Option<String>,
+    host_env: Option<String>,
+) -> Result<Opts, String> {
+    let host_token = resolve_host_token_env(host_env)?;
     let mut opts = Opts {
         addr: "127.0.0.1:0".into(),
         host_addr: String::new(),
@@ -63,17 +71,14 @@ fn parse_args() -> Result<Opts, String> {
         host_token,
         exit_on_stdin_eof: false,
     };
-    let mut args = std::env::args().skip(1);
+    let mut args = raw_args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--addr" => opts.addr = args.next().ok_or("--addr needs a value")?,
             "--host-addr" => opts.host_addr = args.next().ok_or("--host-addr needs a value")?,
             "--token" => opts.token = args.next().ok_or("--token needs a value")?,
             "--exit-on-stdin-eof" => opts.exit_on_stdin_eof = true,
-            "-h" | "--help" => {
-                print_help();
-                std::process::exit(0);
-            }
+            "-h" | "--help" => return Err("--help".into()),
             other => return Err(format!("unknown argument: {other}")),
         }
     }
@@ -81,8 +86,21 @@ fn parse_args() -> Result<Opts, String> {
         return Err("--host-addr is required".into());
     }
     let flag = if opts.token.trim().is_empty() { None } else { Some(opts.token) };
-    opts.token = resolve_adapter_token(flag, std::env::var("HELMR_T3_TOKEN").ok())?;
+    opts.token = resolve_adapter_token(flag, t3_env)?;
     Ok(opts)
+}
+
+fn parse_args() -> Result<Opts, String> {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if args_request_help(&raw_args) {
+        print_help();
+        std::process::exit(0);
+    }
+    parse_args_from(
+        raw_args,
+        std::env::var("HELMR_T3_TOKEN").ok(),
+        std::env::var("HELMR_HOST_TOKEN").ok(),
+    )
 }
 
 fn main() {
@@ -10094,6 +10112,20 @@ mod tests {
 
     #[test]
     fn shim_requires_adapter_token_and_verifies_host_auth_reply() {
+        assert!(args_request_help(&["--help".into()]));
+        assert!(args_request_help(&["-h".into()]));
+        assert!(!args_request_help(&["--host-addr".into()]));
+        assert!(
+            parse_args_from(vec!["--host-addr".into(), "127.0.0.1:1".into()], None, None).is_err()
+        );
+        let parsed = parse_args_from(
+            vec!["--host-addr".into(), "127.0.0.1:1".into()],
+            Some("adapter".into()),
+            Some("host".into()),
+        )
+        .unwrap();
+        assert_eq!(parsed.host_token, "host");
+        assert_eq!(parsed.token, "adapter");
         assert!(resolve_host_token_env(None).is_err());
         assert!(resolve_host_token_env(Some("  ".into())).is_err());
         assert_eq!(resolve_host_token_env(Some(" host-tok ".into())).unwrap(), "host-tok");

@@ -137,10 +137,10 @@ fn log_pair(state_dir: &Path, name: &str) -> Result<(std::fs::File, std::fs::Fil
 /// T3 main app at the adapter. Call once before the app registers its crates.
 pub fn launch() -> Result<(), String> {
     if let Some((url, _token)) = existing_attach() {
-        // SAFETY: called on the main thread before any app/worker threads read these variables.
         unsafe {
             std::env::set_var("HELMR_ACTIVE", "1");
         }
+        scrub_launcher_env();
         eprintln!("helmr: T3 main UI attached to existing shim {url}");
         return Ok(());
     }
@@ -182,6 +182,7 @@ pub fn launch() -> Result<(), String> {
         std::env::set_var("T3_TOKEN", &token);
         std::env::set_var("HELMR_ACTIVE", "1");
     }
+    scrub_launcher_env();
     eprintln!("helmr: T3 main UI attached to {url} (host {host_addr})");
     Ok(())
 }
@@ -245,6 +246,19 @@ fn spawn_host(state_dir: &Path, host_dir: &Path, host_token: &str) -> Result<(),
         label: "helmr-host",
     });
     Ok(())
+}
+
+fn scrub_launcher_env() {
+    unsafe {
+        for name in [
+            "HELMR_HOST_HUMAN_TOKEN",
+            "HELMR_HOST_TOKEN",
+            "HELMR_HOST_BOT_TOKENS",
+            "HELMR_T3_TOKEN",
+        ] {
+            std::env::remove_var(name);
+        }
+    }
 }
 
 fn scrub_host_spawn_env(command: &mut Command, host_token: &str) {
@@ -452,6 +466,25 @@ mod tests {
         }
         for value in ["", "0", "false", "no", "off", "other"] {
             assert!(!truthy_value(value), "{value}");
+        }
+    }
+
+    #[test]
+    fn launcher_env_scrubs_helmr_tokens() {
+        unsafe {
+            std::env::set_var("HELMR_HOST_HUMAN_TOKEN", "a");
+            std::env::set_var("HELMR_HOST_TOKEN", "b");
+            std::env::set_var("HELMR_HOST_BOT_TOKENS", "c");
+            std::env::set_var("HELMR_T3_TOKEN", "d");
+        }
+        scrub_launcher_env();
+        for name in [
+            "HELMR_HOST_HUMAN_TOKEN",
+            "HELMR_HOST_TOKEN",
+            "HELMR_HOST_BOT_TOKENS",
+            "HELMR_T3_TOKEN",
+        ] {
+            assert!(std::env::var_os(name).is_none(), "{name} must be scrubbed from app env");
         }
     }
 

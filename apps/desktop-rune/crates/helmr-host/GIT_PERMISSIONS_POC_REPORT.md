@@ -35,9 +35,25 @@ Review rounds:
   `C:/Users/USER/.dori/receipts/asdfqwerzxcc__Helmr_11@95710d455fcb3993fac986bb694080dedd520474.review.txt`):
   Unix approval repo key was lossy/non-injective, read audits could disagree with the
   repository actually read, residual token env vars were inherited, shim could run without a
-  host token, and `shutdown` was un-gated/omitted from limits — fixed in this revision.
+  host token, and `shutdown` was un-gated/omitted from limits — fixed in `f3a1fcf`.
+- PR #11 seventh gate at `f3a1fcf` (BLOCK, 1 HIGH + 2 MEDIUM + 2 LOW, receipt
+  `C:/Users/USER/.dori/receipts/asdfqwerzxcc__Helmr_11@f3a1fcf48c782430f80d4f5ebf85005802c44b9f.review.txt`):
+  caller refs reached git read commands as options (`--output`), `git_init` bound the enclosing
+  repo instead of the initialized directory, `HELMR_*` tokens stayed in app/SSH/WSL helper env,
+  `--help` failed without tokens, and report/PR evidence was inconsistent — fixed in this
+  revision.
 
 ## Diff plan
+
+Seventh-round changes: every caller-supplied git ref (`commitSha`, `baseRef`, `headRef`) is
+rejected when option-like/whitespace/control and resolved strictly with `rev-parse --verify
+--quiet --end-of-options <ref>^{commit}` before use in log/diff/show/merge-base; `git_init`
+(and its `init` grant) binds/audits `canonical_repo(cwd)` instead of the enclosing repo;
+`helmr-main` scrubs HELMR token vars from the launcher env after passing them, and
+`backend::paths::clean_env` strips `HELMR_` along with `T3*` for SSH/WSL helpers; host and
+shim handle `-h`/`--help` before token env validation; report claims corrected.
+
+Sixth-round changes retained:
 
 Sixth-round changes: `canonical_repo` is lossless on Unix (`unix:` + hex `OsStr` bytes) and
 normalizes separators only on Windows; read RPCs use the resolved `workspace_cwd` from
@@ -157,9 +173,10 @@ human cleanup paths append `repo.worktree.remove` audit entries with actor/repo/
 failed stage/init/file-read operations are not audited as `ok`.
 
 Shim error surfacing: `Host::call` converts `type: "error"`, `type: "git_permission_denied"`,
-and any `denied: true` reply into an error (message prefixed with `reason` when present). The
-shim's `vcs.stage`/`vcs.unstage`/`vcs.init` handler succeeds only on `ok: true`; refusals
-return an RPC Failure carrying `failure`, `operation`, and `message`.
+and any `denied: true` reply into an error string (prefixed `reason: message` when a reason
+is present). The shim's `vcs.stage`/`vcs.unstage`/`vcs.init` handler succeeds only on `ok:
+true`; converted denials return an RPC Failure whose error carries that message (structured
+`failure`/`operation`/`message` fields are returned for non-converted `Ok(reply)` refusals).
 
 Audit entry fields (one JSON object per line in `<state>/git-audit.jsonl`): `at`, `actor`,
 `action`, `repo`, `approval` (`null`, approval id, or `human-direct`), `result` (`allowed`,
@@ -206,19 +223,26 @@ CARGO_TARGET_DIR=.../helmr-dori-bot-permissions/target cargo +1.99.1-x86_64-pc-w
 
 ### Current verification (this tree)
 
-`cargo +1.99.1-x86_64-pc-windows-gnu test -p helmr-host` → `test result: ok. 200 passed;
-0 failed; 0 ignored` (24 git-permission tests including one Unix-only canonical-path test not
+`cargo +1.99.1-x86_64-pc-windows-gnu test -p helmr-host` → `test result: ok. 203 passed;
+0 failed; 0 ignored` (26 git-permission tests including one Unix-only canonical-path test not
 run on Windows, rollback unit tests, host env-scrub and bot-token validation tests, and
 existing suite).
 
 New in this round:
 
 ```
-poc_read_audit_matches_repository_actually_read
-poc_shutdown_requires_human_principal
-poc_canonical_repo_is_lossless_on_unix (#[cfg(unix)]; not run on this Windows workstation)
-spawn_env_scrubs_unrelated_tokens
+poc_option_like_git_refs_are_rejected_and_cannot_write_files
+poc_git_init_binds_directory_being_initialized
+help_args_are_recognized_before_env_validation
+launcher_env_scrubs_helmr_tokens
+clean_env_removes_helmr_and_t3_variables
 ```
+
+Retained sixth-round tests: `poc_read_audit_matches_repository_actually_read`,
+`poc_shutdown_requires_human_principal`, `poc_canonical_repo_is_lossless_on_unix
+(#[cfg(unix)]; not run on this Windows workstation)`, `spawn_env_scrubs_unrelated_tokens`.
+Shim tests also assert `--help` arg recognition, missing-host-token rejection, and parse
+success with valid env.
 
 Retained fifth-round tests: `poc_workspace_write_file_requires_human_or_approval`,
 `rollback_grant_success_removes_persisted_approval`, `rollback_grant_failure_is_surfaced`,
@@ -238,7 +262,8 @@ Retained from earlier rounds: `host_credentials_are_removed_from_process_env_bef
 `shim_requires_adapter_token_and_verifies_host_auth_reply`, `attach_requires_an_explicit_host_token`,
 `rng_failure_is_an_error_not_a_zero_token`.
 
-Suites: `helmr-t3shim` → `53 passed; 0 failed`; `t3-helmr` → `9 passed; 0 failed`.
+Suites: `helmr-t3shim` → `53 passed; 0 failed`; `t3-helmr` → `10 passed; 0 failed`;
+`t3-backend paths::tests` → `2 passed; 0 failed`.
 
 `rustfmt --check` clean on all changed files; clippy has no warnings in
 `git_permissions.rs`/`git_permissions_tests.rs`; `cargo build -p helmr-host -p helmr-t3shim`
@@ -274,7 +299,7 @@ Reproducible driver: `apps/desktop-rune/crates/helmr-host/scripts/poc_git_permis
 bun apps/desktop-rune/crates/helmr-host/scripts/poc_git_permissions_e2e.mjs
 ```
 
-Latest run against the built binaries with isolated repo/state/dori-home: **10 PASS,
+Latest run against the built binaries with isolated repo/state/dori-home: **12 PASS,
 0 FAIL, exit 0**:
 
 ```
@@ -288,6 +313,8 @@ PASS real shim grant route issues approval usable by bot over direct host
 PASS real shim grant route rejects invalid grantee
 PASS shim /ws without ticket rejected (401)
 PASS connection tokens never persist or appear in logs
+PASS host --help works with malformed token env
+PASS shim --help works without token env
 ```
 
 Isolated paths: `$HOME/.cache/dori-scratch/helmr-dori-bot-permissions/e2e-*`; no live
@@ -333,4 +360,6 @@ updates the PR body).
 - Environment note: default `cargo` (msvc) fails to link here because Git's `link.exe`
   shadows the missing MSVC linker; verification used the installed
   `1.99.1-x86_64-pc-windows-gnu` toolchain.
-- No base defects were observed in the touched paths.
+- Pre-existing gap fixed in this PoC: `git_support` previously forwarded caller refs to git
+  read commands without option/ref validation; this is now validated and covered by the
+  option-injection regression test. No other base defects were observed in the touched paths.

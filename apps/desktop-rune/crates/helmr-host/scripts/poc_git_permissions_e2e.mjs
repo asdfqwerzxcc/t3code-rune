@@ -177,6 +177,23 @@ const stateText = allText(state);
 const outputText = [...hostLogs, ...shimLogs].join("\n");
 const leaked = [humanToken, botToken, shimToken].filter((t) => stateText.includes(t) || outputText.includes(t));
 record("connection tokens never persist or appear in logs", leaked.length === 0, { leakedCount: leaked.length });
+const hostHelp = await new Promise((resolve) => {
+  const child = spawn(hostBin, ["--help"], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env: { ...hostEnv, HELMR_HOST_BOT_TOKENS: "malformed", HELMR_T3_TOKEN: "x" } });
+  let out = "";
+  createInterface({ input: child.stdout }).on("line", (l) => (out += l + "\n"));
+  child.on("exit", (code) => resolve({ code, out }));
+});
+record("host --help works with malformed token env", hostHelp.code === 0 && hostHelp.out.includes("Usage:"), { code: hostHelp.code });
+const shimHelpEnv = { ...process.env, ...hostEnv };
+delete shimHelpEnv.HELMR_T3_TOKEN;
+delete shimHelpEnv.HELMR_HOST_TOKEN;
+const shimHelp = await new Promise((resolve) => {
+  const child = spawn(shimBin, ["--help"], { windowsHide: true, stdio: ["ignore", "pipe", "pipe"], env: shimHelpEnv });
+  let out = "";
+  createInterface({ input: child.stdout }).on("line", (l) => (out += l + "\n"));
+  child.on("exit", (code) => resolve({ code, out }));
+});
+record("shim --help works without token env", shimHelp.code === 0 && shimHelp.out.includes("USAGE:"), { code: shimHelp.code, out: shimHelp.out.split("\n")[0] });
 console.log(logs.join("\n"));
 console.log("SUMMARY " + JSON.stringify({ integrity: { isolatedRepo: repo, isolatedState: state, isolatedDoriHome: doriHome }, results }, null, 2));
 for (const c of [anon, bot, human]) c.sock.end();
