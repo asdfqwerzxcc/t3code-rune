@@ -43,7 +43,7 @@ pub fn groups(scene: &Scene) -> Groups {
     let narrow = |row: &&Row| {
         let involved = match scene.involvement {
             Involvement::All => true,
-            Involvement::Reviewing => row.viewer_review_requested,
+            Involvement::Reviewing => row.viewer_review_requested == Some(true),
             Involvement::Authored => merged.authored_by_viewer(row),
         };
         involved && fits(row)
@@ -85,7 +85,8 @@ fn filled(groups: [(Group, Vec<Row>); 3]) -> Groups {
 fn by_involvement(merged: &Merged, rows: Vec<Row>) -> Groups {
     let (authored, rest): (Vec<_>, Vec<_>) =
         rows.into_iter().partition(|row| merged.authored_by_viewer(row));
-    let (reviewing, others) = rest.into_iter().partition(|row| row.viewer_review_requested);
+    let (reviewing, others) =
+        rest.into_iter().partition(|row| row.viewer_review_requested == Some(true));
     filled([
         (Group::Authored, authored),
         (Group::ReviewRequested, reviewing),

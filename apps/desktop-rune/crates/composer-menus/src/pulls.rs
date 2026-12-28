@@ -26,6 +26,7 @@ pub struct Repository {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct PullRequest {
+    pub provider: String,
     pub host: String,
     pub repository: String,
     pub number: u64,
@@ -45,6 +46,7 @@ impl PullRequest {
         let url = text("url");
         let host = value["host"].as_str().map(str::to_owned);
         Some(Self {
+            provider: text("provider"),
             host: host.unwrap_or_else(|| url.split('/').nth(2).unwrap_or_default().to_owned()),
             repository: text("repository"),
             number: value["number"].as_u64()?,
@@ -183,12 +185,32 @@ impl Pulls {
     }
 }
 
+/// Resolves a linked PR's provider from the environment's repository identities.
+fn linked_provider(store: Option<&Store>, host: &str, repository: &str) -> String {
+    let Some(store) = store else { return String::new() };
+    let key = format!("{host}/{repository}").to_lowercase();
+    let web = format!("https://{host}/{repository}").to_lowercase();
+    for (_, project) in store.projects() {
+        let Some(identity) = &project.repository_identity else { continue };
+        let matches = identity.canonical_key.to_lowercase() == key
+            || identity
+                .web_url
+                .as_deref()
+                .is_some_and(|url| url.trim_end_matches('/').eq_ignore_ascii_case(&web));
+        if matches && let Some(provider) = &identity.provider {
+            return provider.to_string();
+        }
+    }
+    String::new()
+}
+
 /// The thread's pull requests with what their host last said about them.
-pub fn linked(thread: Option<&Thread>) -> Vec<PullRequest> {
+pub fn linked(store: Option<&Store>, thread: Option<&Thread>) -> Vec<PullRequest> {
     let links = thread.into_iter().flat_map(|thread| thread.pull_requests.iter().flatten());
     let read = |link: &t3_store::PullRequestLink| {
         let said = link.snapshot.as_ref().filter(|_| &*link.source != "stack-dismissed")?;
         Some(PullRequest {
+            provider: linked_provider(store, &link.host, &link.repository),
             host: link.host.clone(),
             repository: link.repository.clone(),
             number: link.number,
@@ -374,5 +396,65 @@ mod tests {
         pulls.words = Some(("sync".into(), answer));
         assert!(!pulls.is_pending());
         assert_eq!(found(&pulls, &[]), [1, 3]);
+    }
+
+    #[test]
+    fn read_carries_the_provider_for_gitlab_wording() {
+        let pr = PullRequest::read(&json!({
+            "provider": "gitlab",
+            "host": "code.acme.dev",
+            "repository": "acme/tool",
+            "number": 7,
+            "title": "Fix",
+            "url": "https://code.acme.dev/acme/tool/-/merge_requests/7"
+        }))
+        .expect("pull request reads");
+        assert_eq!(pr.provider, "gitlab");
+        assert_eq!(pr.host, "code.acme.dev");
+    }
+
+    #[test]
+    fn linked_rows_resolve_provider_from_project_identity() {
+        let mut app = App::default();
+        t3_store::register(&mut app);
+        t3_store::fixtures::fill(&mut app);
+        t3_store::fixtures::replace_projects(
+            &mut app,
+            vec![json!({
+                "id": "gl",
+                "title": "GL",
+                "workspaceRoot": "/work/gl",
+                "repositoryIdentity": {
+                    "canonicalKey": "code.acme.dev/acme/tool",
+                    "webUrl": "https://code.acme.dev/acme/tool",
+                    "displayName": "acme/tool",
+                    "provider": "gitlab",
+                    "owner": "acme",
+                    "name": "tool"
+                }
+            })],
+        );
+        let thread = Thread {
+            pull_requests: Some(vec![t3_store::PullRequestLink {
+                host: "code.acme.dev".into(),
+                repository: "acme/tool".into(),
+                number: 7,
+                url: "https://code.acme.dev/acme/tool/-/merge_requests/7".into(),
+                source: "manual".into(),
+                snapshot: Some(t3_store::PullRequestSnapshot {
+                    state: t3_store::PullRequestState::Open,
+                    title: "Fix".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }]),
+            ..Default::default()
+        };
+        let store = app.get::<Store>();
+        let rows = linked(Some(store), Some(&thread));
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].provider, "gitlab");
+        assert_eq!(rows[0].host, "code.acme.dev");
+        assert_eq!(rows[0].number, 7);
     }
 }

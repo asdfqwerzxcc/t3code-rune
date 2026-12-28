@@ -4,6 +4,7 @@
 //! `gh issue list`, `gh issue view` and `gh api` GET calls. No mutation command is ever built,
 //! and no token is read or stored by this host: `gh` uses its own existing authentication.
 
+use std::cell::Cell;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -24,13 +25,25 @@ const MAX_PR_FILE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_REVIEW_COMMENTS: usize = 100;
 
 const PR_LIST_FIELDS: &str = "additions,author,baseRefName,createdAt,deletions,headRefName,isDraft,labels,mergeable,number,reviewDecision,state,statusCheckRollup,title,updatedAt,url";
+thread_local! {
+    static GH_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+struct GhDeadlineGuard(Option<Instant>);
+
+impl Drop for GhDeadlineGuard {
+    fn drop(&mut self) {
+        GH_DEADLINE.with(|slot| slot.set(self.0));
+    }
+}
+
 const PR_VIEW_FIELDS: &str = "additions,author,baseRefName,body,changedFiles,closedAt,comments,commits,createdAt,deletions,headRefName,headRefOid,headRepository,headRepositoryOwner,isDraft,labels,latestReviews,maintainerCanModify,mergeStateStatus,mergeable,mergedAt,number,reviewDecision,reviewRequests,reviews,state,statusCheckRollup,title,updatedAt,url";
 const ISSUE_VIEW_FIELDS: &str = "assignees,author,body,closedAt,comments,createdAt,labels,number,state,stateReason,title,updatedAt,url";
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-struct GitHubRemote {
-    name: String,
-    repository: String,
+pub struct GitHubRemote {
+    pub name: String,
+    pub repository: String,
 }
 
 #[derive(Debug)]
@@ -62,28 +75,39 @@ fn trim_message(text: &str) -> String {
 }
 
 /// Parses HTTPS, SSH and `git@github.com:` GitHub remotes into `owner/repository`.
-fn parse_github_remote(url: &str) -> Option<String> {
+pub fn parse_github_remote(url: &str) -> Option<String> {
     let url = url.trim();
     if url.is_empty() {
         return None;
     }
-    let path = if let Some(rest) = url.strip_prefix("git@github.com:") {
-        rest.to_string()
-    } else if let Some(rest) = url.strip_prefix("ssh://git@github.com/") {
-        rest.to_string()
-    } else if let Some(rest) = url.strip_prefix("git://github.com/") {
-        rest.to_string()
-    } else if let Some(rest) = url
-        .strip_prefix("https://github.com/")
-        .or_else(|| url.strip_prefix("http://github.com/"))
-        .or_else(|| url.strip_prefix("https://www.github.com/"))
-    {
-        rest.to_string()
-    } else if let Some(rest) = url.strip_prefix("git@github.com/") {
-        rest.to_string()
-    } else {
-        return None;
+    let is_github_host = |host: &str| {
+        let host = host.trim_end_matches('.').to_ascii_lowercase();
+        host == "github.com" || host == "www.github.com"
     };
+    let (host_ok, path) = if let Some((scheme, rest)) = url.split_once("://") {
+        if !matches!(scheme.to_ascii_lowercase().as_str(), "https" | "http" | "ssh" | "git") {
+            return None;
+        }
+        let rest = rest.split(['?', '#']).next()?;
+        let (authority, path) = rest.split_once('/')?;
+        let host_port = authority.rsplit('@').next().unwrap_or(authority);
+        let host = host_port.split(':').next().unwrap_or(host_port);
+        (is_github_host(host), path)
+    } else {
+        // scp-like `[user@]host:path` or `[user@]host/path`.
+        let rest = url.rsplit_once('@').map(|(_, rest)| rest).unwrap_or(url);
+        let (host, path) = if let Some((host, path)) = rest.split_once(':') {
+            (host, path)
+        } else if let Some((host, path)) = rest.split_once('/') {
+            (host, path)
+        } else {
+            return None;
+        };
+        (is_github_host(host), path)
+    };
+    if !host_ok {
+        return None;
+    }
     let path = path.split(['?', '#']).next()?.trim_matches('/');
     let mut parts = path.split('/').filter(|part| !part.is_empty());
     let owner = parts.next()?;
@@ -179,7 +203,23 @@ fn classify_gh_failure(stderr: &str, stdout: &str) -> GhFailure {
     GhFailure { reason: reason.into(), message: trim_message(message) }
 }
 
+#[cfg(test)]
 fn run_gh_with(bin: &str, cwd: &Path, args: &[String]) -> Result<String, GhFailure> {
+    run_gh_with_deadline(bin, cwd, args, Instant::now() + GH_TIMEOUT)
+}
+
+fn run_gh_with_deadline(
+    bin: &str,
+    cwd: &Path,
+    args: &[String],
+    deadline: Instant,
+) -> Result<String, GhFailure> {
+    if Instant::now() >= deadline {
+        return Err(GhFailure {
+            reason: "timeout".into(),
+            message: "The GitHub CLI command exceeded its shared time budget.".into(),
+        });
+    }
     let mut child = Command::new(bin)
         .args(args)
         .current_dir(if cwd.is_dir() { cwd } else { Path::new(".") })
@@ -245,7 +285,6 @@ fn run_gh_with(bin: &str, cwd: &Path, args: &[String]) -> Result<String, GhFailu
         }
         buf
     });
-    let deadline = Instant::now() + GH_TIMEOUT;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -255,7 +294,9 @@ fn run_gh_with(bin: &str, cwd: &Path, args: &[String]) -> Result<String, GhFailu
                     let _ = child.wait();
                     return Err(GhFailure {
                         reason: "timeout".into(),
-                        message: "The GitHub CLI command timed out.".into(),
+                        message:
+                            "The GitHub CLI command timed out or exceeded its shared time budget."
+                                .into(),
                     });
                 }
                 std::thread::sleep(Duration::from_millis(25));
@@ -287,7 +328,9 @@ fn run_gh_with(bin: &str, cwd: &Path, args: &[String]) -> Result<String, GhFailu
 }
 
 fn run_gh(root: &Path, args: &[String]) -> Result<String, GhFailure> {
-    run_gh_with(&gh_bin(), root, args)
+    let deadline =
+        GH_DEADLINE.with(|slot| slot.get()).unwrap_or_else(|| Instant::now() + GH_TIMEOUT);
+    run_gh_with_deadline(&gh_bin(), root, args, deadline)
 }
 
 fn args(items: &[&str]) -> Vec<String> {
@@ -315,6 +358,12 @@ fn selected_projects(projects: &[Project], request: &Value) -> Vec<Project> {
         .filter(|id| !id.is_empty())
         .map(str::to_string);
     let excluded = string_list(request.get("excludeProjectIds"));
+    let host_filter = request
+        .get("host")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|host| !host.is_empty())
+        .map(str::to_ascii_lowercase);
     projects
         .iter()
         .filter(|project| project.archived_at.is_none())
@@ -326,6 +375,13 @@ fn selected_projects(projects: &[Project], request: &Value) -> Vec<Project> {
             } else {
                 !excluded.iter().any(|id| id == &project.id)
             }
+        })
+        .filter(|project| match &host_filter {
+            Some(wanted) => {
+                *wanted == "github.com"
+                    && matches!(github_remote_for(&project.root_path()), Ok(Some(_)))
+            }
+            None => true,
         })
         .cloned()
         .collect()
@@ -342,6 +398,8 @@ fn resolve_projects(projects: &[Project], request: &Value) -> (Vec<ResolvedProje
                 errors.push(json!({
                     "projectId": project.id,
                     "projectTitle": project.title,
+                    "provider": "github",
+                    "host": "github.com",
                     "reason": "no-github-remote",
                     "message": "No GitHub remote is configured for this project (add an origin or other GitHub remote URL).",
                 }));
@@ -351,6 +409,8 @@ fn resolve_projects(projects: &[Project], request: &Value) -> (Vec<ResolvedProje
                 errors.push(json!({
                     "projectId": project.id,
                     "projectTitle": project.title,
+                    "provider": "github",
+                    "host": "github.com",
                     "reason": "git-error",
                     "message": error,
                 }));
@@ -369,6 +429,7 @@ fn project_payload(resolved: &ResolvedProject) -> Value {
         "workspaceRoot": resolved.project.workspace_root,
         "repository": resolved.remote.repository,
         "host": "github.com",
+        "provider": "github",
         "remoteName": resolved.remote.name,
     })
 }
@@ -558,6 +619,8 @@ fn handle_pr_list(projects: &[Project], request: &Value) -> Value {
                     errors.push(json!({
                         "projectId": project.project.id,
                         "projectTitle": project.project.title,
+                        "provider": "github",
+                        "host": "github.com",
                         "reason": "operation-failed",
                         "message": "gh pr list returned a response that was not a JSON array.",
                     }));
@@ -567,6 +630,8 @@ fn handle_pr_list(projects: &[Project], request: &Value) -> Value {
                 let mut entry = error.value();
                 entry["projectId"] = json!(project.project.id);
                 entry["projectTitle"] = json!(project.project.title);
+                entry["provider"] = json!("github");
+                entry["host"] = json!("github.com");
                 errors.push(entry);
             }
         }
@@ -994,6 +1059,9 @@ fn handle_issue_list(projects: &[Project], request: &Value) -> Value {
                     errors.push(json!({
                         "projectId": project.project.id,
                         "projectTitle": project.project.title,
+                        "repository": project.remote.repository,
+                        "provider": "github",
+                        "host": "github.com",
                         "reason": "operation-failed",
                         "message": "gh api search/issues returned invalid JSON.",
                     }));
@@ -1004,6 +1072,8 @@ fn handle_issue_list(projects: &[Project], request: &Value) -> Value {
                 entry["projectId"] = json!(project.project.id);
                 entry["projectTitle"] = json!(project.project.title);
                 entry["repository"] = json!(project.remote.repository);
+                entry["provider"] = json!("github");
+                entry["host"] = json!("github.com");
                 errors.push(entry);
             }
         }
@@ -1050,7 +1120,18 @@ fn handle_issue_detail(projects: &[Project], request: &Value) -> Value {
 
 /// The host entry point for the read-only GitHub RPCs. `projects` is a snapshot; no network call
 /// holds the core mutex.
+#[cfg(test)]
 pub fn handle(projects: &[Project], request: &Value) -> Value {
+    handle_until(projects, request, Instant::now() + GH_TIMEOUT)
+}
+
+/// Host entry point with the caller's absolute forge deadline; every `gh` child shares it.
+pub(crate) fn handle_until(projects: &[Project], request: &Value, deadline: Instant) -> Value {
+    let _guard = GhDeadlineGuard(GH_DEADLINE.with(|slot| slot.replace(Some(deadline))));
+    handle_inner(projects, request)
+}
+
+fn handle_inner(projects: &[Project], request: &Value) -> Value {
     match request.get("type").and_then(Value::as_str).unwrap_or("") {
         "github_pr_list" => handle_pr_list(projects, request),
         "github_pr_view" => handle_pr_view(projects, request),
@@ -1100,7 +1181,24 @@ mod tests {
             parse_github_remote("ssh://git@github.com/owner/repo").as_deref(),
             Some("owner/repo")
         );
+        assert_eq!(
+            parse_github_remote("https://GitHub.COM/Owner/Repo.git").as_deref(),
+            Some("Owner/Repo")
+        );
+        assert_eq!(
+            parse_github_remote("git@GITHUB.COM:Owner/Repo.git").as_deref(),
+            Some("Owner/Repo")
+        );
+        assert_eq!(
+            parse_github_remote("SSH://git@GITHUB.COM:22/Owner/Repo.git").as_deref(),
+            Some("Owner/Repo")
+        );
+        assert_eq!(
+            parse_github_remote("ssh://git@github.com:22/Owner/Repo").as_deref(),
+            Some("Owner/Repo")
+        );
         assert_eq!(parse_github_remote("https://gitlab.com/owner/repo.git"), None);
+        assert_eq!(parse_github_remote("https://notgithub.com/owner/repo.git"), None);
         assert_eq!(parse_github_remote("C:/tmp/bare.git"), None);
         assert_eq!(parse_github_remote(""), None);
     }
@@ -1199,6 +1297,71 @@ mod tests {
         );
         assert_eq!(contents["ok"], false);
         assert_eq!(contents["reason"], "no-github-remote");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn selected_projects_keeps_only_github_projects_for_the_github_host_filter() {
+        let gh_dir = scratch("host-gh");
+        git(&gh_dir, &["init"]);
+        git(&gh_dir, &["remote", "add", "origin", "https://github.com/acme/atlas.git"]);
+        let gl_dir = scratch("host-gl");
+        git(&gl_dir, &["init"]);
+        git(&gl_dir, &["remote", "add", "origin", "https://gitlab.example.com/acme/atlas.git"]);
+        let make = |id: &str, root: &Path| Project {
+            id: id.into(),
+            title: id.into(),
+            workspace_root: root.display().to_string(),
+            created_at: 0,
+            updated_at: 0,
+            archived_at: None,
+            default_thread_env_mode: None,
+            default_provider: None,
+            default_model: None,
+            default_runtime_mode: None,
+        };
+        let projects = vec![make("gh", &gh_dir), make("gl", &gl_dir)];
+        let selected = selected_projects(&projects, &json!({ "host": "github.com" }));
+        assert_eq!(
+            selected.iter().map(|project| project.id.as_str()).collect::<Vec<_>>(),
+            vec!["gh"]
+        );
+        let none = selected_projects(&projects, &json!({ "host": "gitlab.example.com" }));
+        assert!(none.is_empty());
+        let _ = std::fs::remove_dir_all(&gh_dir);
+        let _ = std::fs::remove_dir_all(&gl_dir);
+    }
+
+    #[test]
+    fn shared_deadline_expires_before_spawning_gh_for_a_ready_project() {
+        let dir = scratch("shared-deadline");
+        git(&dir, &["init"]);
+        git(&dir, &["remote", "add", "origin", "https://github.com/acme/atlas.git"]);
+        let project = Project {
+            id: "p-deadline".into(),
+            title: "Deadline".into(),
+            workspace_root: dir.display().to_string(),
+            created_at: 0,
+            updated_at: 0,
+            archived_at: None,
+            default_thread_env_mode: None,
+            default_provider: None,
+            default_model: None,
+            default_runtime_mode: None,
+        };
+        let started = Instant::now();
+        let reply = handle_until(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_pr_view", "projectId": "p-deadline", "number": 1}),
+            Instant::now() - Duration::from_millis(1),
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "an expired budget must not wait for a gh child"
+        );
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(reply["reason"], "timeout", "{reply}");
+        assert!(reply["message"].as_str().unwrap_or("").contains("budget"), "{reply}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

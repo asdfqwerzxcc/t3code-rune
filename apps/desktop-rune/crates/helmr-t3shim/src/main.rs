@@ -534,8 +534,7 @@ fn handle_http(
                     return Ok(());
                 }
             };
-            let mut request = payload;
-            request["type"] = json!("github_pr_diff");
+            let request = diff_route_request(payload);
             match host.call(request) {
                 Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {
                     let page = build_pr_diff_page(&reply);
@@ -1320,7 +1319,7 @@ fn github_failure_fields(reply: &Value, operation: &str) -> Value {
         .get("message")
         .and_then(Value::as_str)
         .filter(|text| !text.trim().is_empty())
-        .unwrap_or("The GitHub read failed.");
+        .unwrap_or("The source control read failed.");
     let reason = reply.get("reason").and_then(Value::as_str).unwrap_or("operation-failed");
     json!({
         "failure": "operation_failed",
@@ -1346,6 +1345,10 @@ fn gh_author(value: &Value) -> Value {
         .and_then(Value::as_str)
         .filter(|name| !name.is_empty());
     json!({ "login": login, "name": name })
+}
+
+fn gh_actors(value: &Value) -> Vec<Value> {
+    value.as_array().map(|items| items.iter().map(gh_author).collect()).unwrap_or_default()
 }
 
 fn gh_labels(value: &Value) -> Vec<Value> {
@@ -1392,11 +1395,14 @@ fn pr_review_decision(value: &str) -> Option<&'static str> {
     }
 }
 
-/// T3 checks from a real gh pr view/list statusCheckRollup array.
-fn gh_checks(value: &Value) -> (Vec<Value>, Option<&'static str>) {
+/// T3 checks from a real gh pr view/list statusCheckRollup array. GitLab manual/skipped
+/// pipelines stay neutral/skipped (non-completing), while GitHub neutral/skipped checks count
+/// as successful as they did before the GitLab port.
+fn gh_checks(value: &Value, gitlab: bool) -> (Vec<Value>, Option<&'static str>) {
     let mut checks = Vec::new();
     let mut failed = false;
     let mut pending = false;
+    let mut passed = false;
     if let Some(items) = value.as_array() {
         for item in items {
             let name = item
@@ -1416,7 +1422,16 @@ fn gh_checks(value: &Value) -> (Vec<Value>, Option<&'static str>) {
                 .unwrap_or("")
                 .to_ascii_uppercase();
             let status = match raw_state.as_str() {
-                "SUCCESS" | "NEUTRAL" | "SKIPPED" => "success",
+                "SUCCESS" | "COMPLETED" => {
+                    passed = true;
+                    "success"
+                }
+                "NEUTRAL" if gitlab => "neutral",
+                "SKIPPED" if gitlab => "skipped",
+                "NEUTRAL" | "SKIPPED" => {
+                    passed = true;
+                    "success"
+                }
                 "FAILURE" | "ERROR" | "TIMED_OUT" | "CANCELLED" | "STARTUP_FAILURE" => {
                     failed = true;
                     "failure"
@@ -1429,7 +1444,6 @@ fn gh_checks(value: &Value) -> (Vec<Value>, Option<&'static str>) {
                     pending = true;
                     "pending"
                 }
-                "COMPLETED" => "success",
                 _ => {
                     pending = true;
                     "pending"
@@ -1457,18 +1471,23 @@ fn gh_checks(value: &Value) -> (Vec<Value>, Option<&'static str>) {
         Some("failing")
     } else if pending {
         Some("pending")
-    } else {
+    } else if passed {
         Some("passing")
+    } else {
+        None
     };
     (checks, overall)
 }
 
 fn build_pr_entry(project: &Value, item: &Value) -> Value {
-    let (_, overall) = gh_checks(&item["statusCheckRollup"]);
+    let provider = project["provider"].as_str().unwrap_or("github");
+    let (_, overall) = gh_checks(&item["statusCheckRollup"], provider == "gitlab");
     let review = item["reviewDecision"].as_str().unwrap_or("");
+    let host = project["host"].as_str().unwrap_or("github.com");
+    let states_unavailable = project["statesUnavailable"].as_bool().unwrap_or(false);
     json!({
-        "provider": "github",
-        "host": "github.com",
+        "provider": provider,
+        "host": host,
         "projectId": project["projectId"],
         "repository": project["repository"],
         "number": item["number"],
@@ -1487,54 +1506,101 @@ fn build_pr_entry(project: &Value, item: &Value) -> Value {
         "labels": gh_labels(&item["labels"]),
         "reviewDecision": pr_review_decision(review),
         "checksState": overall,
-        "viewerReviewRequested": false,
+        "viewer": item["viewer"].as_str(),
+        "viewerReviewRequested": item["viewerReviewRequested"]
+            .as_bool()
+            .or_else(|| (!states_unavailable).then_some(false)),
     })
+}
+
+fn push_forge_provider(
+    providers: &mut Vec<(String, String, Vec<Value>)>,
+    project: &Value,
+    project_id: &str,
+) {
+    let kind = project["provider"].as_str().unwrap_or("github").to_string();
+    let host = project["host"].as_str().unwrap_or("github.com").to_string();
+    if host.is_empty() {
+        return;
+    }
+    let id = json!(project_id);
+    if providers.iter().any(|(_, _, ids)| ids.contains(&id)) {
+        return;
+    }
+    match providers.iter_mut().find(|(k, h, _)| *k == kind && *h == host) {
+        Some((_, _, ids)) => ids.push(id),
+        None => providers.push((kind, host, vec![id])),
+    }
 }
 
 fn build_pr_list(reply: &Value) -> Value {
     let mut entries = Vec::new();
-    let mut project_ids = Vec::new();
+    let mut grouped: Vec<(String, String, Vec<Value>)> = Vec::new();
+    let mut viewers = serde_json::Map::new();
     let mut truncated = false;
+    let mut errors = Vec::new();
     if let Some(results) = reply["results"].as_array() {
         for result in results {
             if let Some(id) = result["projectId"].as_str() {
-                project_ids.push(json!(id));
+                push_forge_provider(&mut grouped, result, id);
+            }
+            if let Some(viewer) = result["viewer"].as_str().filter(|viewer| !viewer.is_empty()) {
+                let host = result["host"].as_str().unwrap_or("github.com");
+                viewers.insert(host.to_string(), json!(viewer));
             }
             truncated |= result["truncated"].as_bool().unwrap_or(false);
+            let states_unavailable = result["statesUnavailable"].as_bool().unwrap_or(false);
+            if states_unavailable {
+                errors.push(json!({
+                    "projectId": result["projectId"],
+                    "projectTitle": result["projectTitle"].as_str().unwrap_or("workspace"),
+                    "provider": result["provider"],
+                    "host": result["host"],
+                    "reason": "review-state-unavailable",
+                    "message": "Review state could not be read for this project; review decisions and requests may be incomplete.",
+                }));
+            }
             if let Some(items) = result["items"].as_array() {
-                entries.extend(items.iter().map(|item| build_pr_entry(result, item)));
+                entries.extend(items.iter().map(|item| {
+                    let mut entry = build_pr_entry(result, item);
+                    if states_unavailable {
+                        entry["reviewDecision"] = Value::Null;
+                        entry["viewerReviewRequested"] = Value::Null;
+                        entry["reviewStateUnavailable"] = json!(true);
+                    }
+                    entry
+                }));
             }
         }
     }
-    let mut errors = Vec::new();
     if let Some(list) = reply["errors"].as_array() {
         for error in list {
-            if let Some(id) =
-                error["projectId"].as_str().filter(|id| !project_ids.iter().any(|p| p == id))
-            {
-                project_ids.push(json!(id));
+            if let Some(id) = error["projectId"].as_str() {
+                push_forge_provider(&mut grouped, error, id);
             }
             errors.push(json!({
                 "projectTitle": error["projectTitle"].as_str().unwrap_or("workspace"),
-                "message": error["message"].as_str().unwrap_or("GitHub could not be read for this project."),
+                "message": error["message"].as_str().unwrap_or("Source control could not be read for this project."),
                 "reason": error["reason"].as_str(),
             }));
         }
     }
-    let providers = if project_ids.is_empty() {
-        Vec::new()
-    } else {
-        vec![json!({
-            "host": "github.com",
-            "kind": "github",
-            "searchesOnHost": true,
-            "actions": [],
-            "projectIds": project_ids,
-            "configured": true,
-        })]
-    };
+    let providers: Vec<Value> = grouped
+        .into_iter()
+        .map(|(kind, host, project_ids)| {
+            let searches_on_host = matches!(kind.as_str(), "github" | "gitlab");
+            json!({
+                "host": host,
+                "kind": kind,
+                "searchesOnHost": searches_on_host,
+                "actions": [],
+                "projectIds": project_ids,
+                "configured": true,
+            })
+        })
+        .collect();
     json!({
-        "viewers": {},
+        "viewers": viewers,
         "providers": providers,
         "entries": entries,
         "errors": errors,
@@ -1545,11 +1611,12 @@ fn build_pr_list(reply: &Value) -> Value {
 
 fn build_pr_detail(reply: &Value) -> Value {
     let data = &reply["data"];
-    let (checks, _) = gh_checks(&data["statusCheckRollup"]);
+    let provider = reply["provider"].as_str().unwrap_or("github");
+    let (checks, _) = gh_checks(&data["statusCheckRollup"], provider == "gitlab");
     let review = data["reviewDecision"].as_str().unwrap_or("");
     let merged_by = data["mergedBy"].as_object().map(|_| gh_author(&data["mergedBy"]));
     json!({
-        "provider": "github",
+        "provider": provider,
         "capabilities": {
             "diff": true,
             "comment": false,
@@ -1604,7 +1671,7 @@ fn build_pr_detail(reply: &Value) -> Value {
         "mergedAt": data["mergedAt"],
         "mergedBy": merged_by,
         "closedAt": data["closedAt"],
-        "reviewers": [],
+        "reviewers": gh_actors(&data["reviewers"]),
         "labels": gh_labels(&data["labels"]),
         "checks": checks,
         "mergeCapabilities": {"merge": false, "squash": false, "rebase": false, "fast-forward": false},
@@ -1687,10 +1754,10 @@ fn build_pr_activity(reply: &Value) -> Value {
     json!({
         "currentApprovers": latest_reviews,
         "author": gh_author(&data["author"]),
-        "reviewers": [],
+        "reviewers": gh_actors(&data["reviewers"]),
         "comments": comments,
         "commentCount": comments.len(),
-        "commentsTruncated": false,
+        "commentsTruncated": data["commentsTruncated"].as_bool().unwrap_or(false),
         "reviewThreads": build_review_threads(data),
         "overviewThreads": [],
         "commits": commits,
@@ -1699,7 +1766,10 @@ fn build_pr_activity(reply: &Value) -> Value {
 }
 
 fn build_pr_checks(reply: &Value) -> Value {
-    let (checks, _) = gh_checks(&reply["data"]["statusCheckRollup"]);
+    let (checks, _) = gh_checks(
+        &reply["data"]["statusCheckRollup"],
+        reply["provider"].as_str() == Some("gitlab"),
+    );
     json!({
         "observedAt": iso(now_ms()),
         "checks": checks,
@@ -1797,7 +1867,10 @@ fn build_review_threads(data: &Value) -> Vec<Value> {
         .map(|(id, items)| {
             let root = items[0];
             let line = root["line"].as_u64().or_else(|| root["original_line"].as_u64());
-            let outdated = root["line"].is_null() && root["original_line"].as_u64().is_some();
+            let outdated = root["is_outdated"].as_bool().unwrap_or_else(|| {
+                root["line"].is_null() && root["original_line"].as_u64().is_some()
+            });
+            let is_resolved = root["is_resolved"].as_bool().unwrap_or(false);
             let side = match root["side"].as_str().unwrap_or("RIGHT").to_ascii_lowercase().as_str()
             {
                 "left" => "left",
@@ -1825,7 +1898,7 @@ fn build_review_threads(data: &Value) -> Vec<Value> {
                 "path": root["path"].as_str().unwrap_or(""),
                 "line": line,
                 "side": side,
-                "isResolved": false,
+                "isResolved": is_resolved,
                 "isOutdated": outdated,
                 "comments": comments,
                 "commentCount": comments.len(),
@@ -1858,9 +1931,11 @@ fn build_issue_summary(project: &Value, item: &Value) -> Value {
     let number = item["number"].as_u64().unwrap_or(0);
     let repository = project["repository"].as_str().unwrap_or("");
     let state = item["state"].as_str().unwrap_or("OPEN");
+    let tracker = project["provider"].as_str().unwrap_or("github");
+    let host = project["host"].as_str().unwrap_or("github.com");
     json!({
-        "tracker": "github",
-        "host": "github.com",
+        "tracker": tracker,
+        "host": host,
         "scope": repository,
         "key": number.to_string(),
         "displayKey": format!("{repository}#{number}"),
@@ -1877,33 +1952,72 @@ fn build_issue_summary(project: &Value, item: &Value) -> Value {
         "closedAt": item["closedAt"].as_str().or_else(|| item["closed_at"].as_str()),
         "assignees": gh_people(item.get("assignees").unwrap_or(&Value::Null)),
         "labels": gh_issue_labels(item.get("labels").unwrap_or(&Value::Null)),
-        "commentCount": item["comments"].as_i64().or_else(|| item["comments"].as_array().map(|a| a.len() as i64)).unwrap_or(0),
+        "commentCount": item["commentCount"].as_i64().or_else(|| item["comments"].as_i64()).or_else(|| item["comments"].as_array().map(|a| a.len() as i64)).unwrap_or(0),
     })
+}
+
+fn push_issue_tracker(trackers: &mut Vec<(String, String, Vec<String>)>, project: &Value) {
+    if project["repository"].as_str().is_none_or(str::is_empty) {
+        return;
+    }
+    let project_id = project["projectId"].as_str().unwrap_or("");
+    let host = project["host"].as_str().unwrap_or("github.com");
+    if project_id.is_empty() || host.is_empty() {
+        return;
+    }
+    let tracker = project["provider"].as_str().unwrap_or("github");
+    match trackers
+        .iter_mut()
+        .find(|(known_tracker, known_host, _)| known_tracker == tracker && known_host == host)
+    {
+        Some((_, _, ids)) => {
+            if !ids.iter().any(|known| known == project_id) {
+                ids.push(project_id.to_string());
+            }
+        }
+        None => {
+            trackers.push((tracker.to_string(), host.to_string(), vec![project_id.to_string()]))
+        }
+    }
 }
 
 fn build_issue_list(reply: &Value) -> Value {
     let mut entries = Vec::new();
     let mut scopes = Vec::new();
-    let mut project_ids = Vec::new();
+    let mut seen_scopes: Vec<(String, String, String)> = Vec::new();
+    let mut trackers: Vec<(String, String, Vec<String>)> = Vec::new();
     let mut next_cursors = serde_json::Map::new();
+    let push_scope =
+        |project: &Value, scopes: &mut Vec<Value>, seen: &mut Vec<(String, String, String)>| {
+            let project_id = project["projectId"].as_str().unwrap_or("");
+            let repository = project["repository"].as_str().unwrap_or("");
+            if project_id.is_empty() || repository.is_empty() {
+                return;
+            }
+            let tracker = project["provider"].as_str().unwrap_or("github").to_string();
+            let host = project["host"].as_str().unwrap_or("github.com").to_string();
+            let key = (project_id.to_string(), tracker.clone(), host.clone());
+            if seen.contains(&key) {
+                return;
+            }
+            seen.push(key);
+            scopes.push(json!({
+                "projectId": project_id,
+                "tracker": tracker,
+                "host": host,
+                "scope": repository,
+            }));
+        };
     if let Some(results) = reply["results"].as_array() {
         for result in results {
             let project_id = result["projectId"].as_str().unwrap_or("");
             let repository = result["repository"].as_str().unwrap_or("");
-            if !project_ids.iter().any(|id| id == project_id) {
-                project_ids.push(project_id.to_string());
-                if !repository.is_empty() {
-                    scopes.push(json!({
-                        "projectId": project_id,
-                        "tracker": "github",
-                        "host": "github.com",
-                        "scope": repository,
-                    }));
-                }
-            }
+            let host = result["host"].as_str().unwrap_or("github.com");
+            push_scope(result, &mut scopes, &mut seen_scopes);
+            push_issue_tracker(&mut trackers, result);
             if let Some(cursor) = result["nextCursor"].as_str().filter(|cursor| !cursor.is_empty())
             {
-                next_cursors.insert(format!("github.com {}", repository), json!(cursor));
+                next_cursors.insert(format!("{host} {repository}"), json!(cursor));
             }
             if let Some(items) = result["items"].as_array() {
                 for item in items {
@@ -1919,48 +2033,40 @@ fn build_issue_list(reply: &Value) -> Value {
     let mut errors = Vec::new();
     if let Some(list) = reply["errors"].as_array() {
         for error in list {
-            if let (Some(project_id), Some(repository)) = (
-                error["projectId"].as_str(),
-                error["repository"].as_str().filter(|repo| !repo.is_empty()),
-            ) {
-                if !project_ids.iter().any(|id| id == project_id) {
-                    project_ids.push(project_id.to_string());
-                    scopes.push(json!({
-                        "projectId": project_id,
-                        "tracker": "github",
-                        "host": "github.com",
-                        "scope": repository,
-                    }));
-                }
-            }
+            push_scope(error, &mut scopes, &mut seen_scopes);
+            push_issue_tracker(&mut trackers, error);
             errors.push(json!({
                 "projectId": error["projectId"],
                 "projectTitle": error["projectTitle"].as_str().unwrap_or("workspace"),
-                "message": error["message"].as_str().unwrap_or("GitHub issues could not be read for this project."),
+                "message": error["message"].as_str().unwrap_or("Issues could not be read for this project."),
             }));
         }
     }
-    let trackers = if project_ids.is_empty() {
-        Vec::new()
-    } else {
-        vec![json!({
-            "tracker": "github",
-            "host": "github.com",
-            "projectCount": project_ids.len(),
-            "capabilities": {
-                "create": false,
-                "edit": false,
-                "comment": false,
-                "labels": false,
-                "assignees": false,
-                "reactions": false,
-                "templates": false,
-                "search": false,
-                "commentReplies": false,
-            },
-            "configured": true,
-        })]
-    };
+    let trackers: Vec<Value> = trackers
+        .into_iter()
+        .map(|(tracker, host, project_ids)| {
+            // The host sends GitLab's server-side `search` parameter, so the UI must not drop
+            // description-only matches with its own title/display-key filter.
+            let searchable = matches!(tracker.as_str(), "gitlab");
+            json!({
+                "tracker": tracker,
+                "host": host,
+                "projectCount": project_ids.len(),
+                "capabilities": {
+                    "create": false,
+                    "edit": false,
+                    "comment": false,
+                    "labels": false,
+                    "assignees": false,
+                    "reactions": false,
+                    "templates": false,
+                    "search": searchable,
+                    "commentReplies": false,
+                },
+                "configured": true,
+            })
+        })
+        .collect();
     json!({
         "trackers": trackers,
         "entries": entries,
@@ -2027,10 +2133,15 @@ fn build_issue_detail(reply: &Value) -> Value {
     ]);
     detail["body"] = json!(data["body"].as_str().unwrap_or(""));
     detail["reactions"] = Value::Null;
+    let total_comments = detail["commentCount"].as_i64().unwrap_or(comments.len() as i64);
     detail["comments"] = json!(comments);
-    detail["commentCount"] = json!(comments.len());
+    detail["commentCount"] = json!(total_comments);
     detail["commentAudiences"] = json!(false);
-    detail["commentsCursor"] = Value::Null;
+    detail["commentsCursor"] = data
+        .get("commentsNextCursor")
+        .filter(|cursor| !cursor.is_null())
+        .cloned()
+        .unwrap_or(Value::Null);
     detail["commentsUnavailable"] = json!(false);
     detail["events"] = json!([]);
     detail["linkedPullRequests"] = json!([]);
@@ -2040,14 +2151,29 @@ fn build_issue_detail(reply: &Value) -> Value {
 
 fn build_issues_comments(reply: &Value) -> Value {
     let comments = build_issue_comments(&reply["data"]);
-    json!({ "comments": comments, "nextCursor": Value::Null })
+    let next_cursor = reply["data"]
+        .get("commentsNextCursor")
+        .filter(|cursor| !cursor.is_null())
+        .cloned()
+        .unwrap_or(Value::Null);
+    json!({ "comments": comments, "nextCursor": next_cursor })
+}
+
+fn diff_route_request(mut payload: Value) -> Value {
+    payload["type"] = json!("github_pr_diff");
+    // Withheld-file expansion is deferred to follow-up backlog helmr-glab-withheld-diff.
+    if let Some(object) = payload.as_object_mut() {
+        object.remove("path");
+    }
+    payload
 }
 
 fn build_pr_diff_page(reply: &Value) -> Value {
+    let next_cursor = reply.get("nextCursor").cloned().unwrap_or(Value::Null);
     json!({
         "patch": reply["patch"].as_str().unwrap_or(""),
         "truncated": reply["truncated"].as_bool().unwrap_or(false),
-        "nextCursor": Value::Null,
+        "nextCursor": next_cursor,
         "omittedFileStats": [],
         "withheldFilesReadable": false,
     })
@@ -2616,6 +2742,22 @@ fn handle_request(
                 Err(error) => vec![exit_failure(&id, &error)],
             }
         }
+        "pullRequests.listStats" => {
+            let request = json!({
+                "type": "github_pr_list_stats",
+                "refs": payload.get("refs").cloned().unwrap_or_else(|| json!([])),
+            });
+            match host.call(request) {
+                Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {
+                    vec![exit_success(&id, json!({ "stats": reply["stats"].clone() }))]
+                }
+                Ok(reply) => vec![exit_failure_fields(
+                    &id,
+                    &github_failure_fields(&reply, "pullRequests.listStats"),
+                )],
+                Err(error) => vec![exit_failure(&id, &error)],
+            }
+        }
         "pullRequests.detail" => {
             let mut request = payload.clone();
             request["type"] = json!("github_pr_view");
@@ -2851,7 +2993,7 @@ fn handle_request(
             &json!({
                 "failure": "operation_failed",
                 "operation": "pullRequests",
-                "message": "Mutating pull request actions are disabled in HelmR mode (read-only GitHub).",
+                "message": "Mutating pull request actions are disabled in HelmR mode (read-only source control).",
             }),
         )],
         "issues.list" => {
@@ -2924,7 +3066,7 @@ fn handle_request(
             &json!({
                 "failure": "operation_failed",
                 "operation": "issues",
-                "message": "Creating, editing, closing or commenting on issues is disabled in HelmR mode (read-only GitHub).",
+                "message": "Creating, editing, closing or commenting on issues is disabled in HelmR mode (read-only source control).",
             }),
         )],
         "git.runStackedAction" => {
@@ -6326,6 +6468,27 @@ impl ShimState {
                     self.pending_bots = Some(bot);
                 }
             }
+            Some("projects_updated") => {
+                if let Some(projects) = value.get("projects").and_then(Value::as_array) {
+                    let incoming: Vec<Value> = projects.clone();
+                    for project in incoming {
+                        let id = project.get("id").and_then(Value::as_str).unwrap_or("");
+                        if id.is_empty() {
+                            continue;
+                        }
+                        match self
+                            .projects
+                            .iter_mut()
+                            .find(|known| known.get("id").and_then(Value::as_str) == Some(id))
+                        {
+                            Some(existing) => *existing = project,
+                            None => self.projects.push(project),
+                        }
+                    }
+                    self.refresh_default_project_identity();
+                    self.dirty_shell = true;
+                }
+            }
             Some("threads_changed") => {
                 let now = now_ms();
                 if let Some(summaries) = value.get("threads").and_then(Value::as_array) {
@@ -8840,5 +9003,675 @@ mod tests {
         let request = thread.requests.iter().find(|request| request.id == "review-late").unwrap();
         assert_eq!(request.status, "resolved");
         assert_eq!(thread.pending_request, None);
+    }
+
+    #[test]
+    fn gitlab_pr_payloads_keep_provider_host_and_read_only_capabilities() {
+        let list_reply = json!({
+            "provider": "gitlab",
+            "results": [{
+                "projectId": "p1", "projectTitle": "API", "repository": "acme/platform/api",
+                "host": "gitlab.example.com", "provider": "gitlab", "truncated": false,
+                "items": [{
+                    "number": 7, "title": "Add button",
+                    "url": "https://gitlab.example.com/acme/platform/api/-/merge_requests/7",
+                    "author": {"login": "ada", "name": "Ada"},
+                    "headRefName": "feat/button", "baseRefName": "main", "state": "OPEN",
+                    "isDraft": true, "mergeable": "MERGEABLE", "additions": 0, "deletions": 0,
+                    "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-02T00:00:00Z",
+                    "labels": [{"name": "ui", "color": "ff0000"}], "reviewDecision": null,
+                    "statusCheckRollup": [{"name": "Pipeline #42", "state": "SUCCESS", "detailsUrl": "https://gitlab.example.com/acme/platform/api/-/pipelines/42"}]
+                }]
+            }],
+            "errors": []
+        });
+        let list = build_pr_list(&list_reply);
+        let entry = &list["entries"][0];
+        assert_eq!(entry["provider"], "gitlab");
+        assert_eq!(entry["host"], "gitlab.example.com");
+        assert_eq!(entry["checksState"], "passing");
+        assert_eq!(entry["isDraft"], true);
+        let provider = &list["providers"][0];
+        assert_eq!(provider["kind"], "gitlab");
+        assert_eq!(provider["host"], "gitlab.example.com");
+        assert_eq!(provider["searchesOnHost"], true);
+        assert_eq!(provider["projectIds"], json!(["p1"]));
+
+        let pr_data = json!({
+                "number": 7, "title": "Add button", "body": "Body",
+                "url": "https://gitlab.example.com/acme/platform/api/-/merge_requests/7",
+                "author": {"login": "ada"}, "state": "OPEN", "isDraft": false,
+                "mergeable": "CONFLICTING", "additions": 3, "deletions": 1, "changedFiles": 2,
+                "headRefName": "feat/button", "baseRefName": "main", "headRefOid": "abc",
+                "headRepository": {"nameWithOwner": "acme/platform/api"},
+                "createdAt": "2026-01-01T00:00:00Z", "updatedAt": "2026-01-02T00:00:00Z",
+                "mergedAt": null, "mergedBy": null, "closedAt": null, "labels": [],
+                "statusCheckRollup": [{"name": "Pipeline #42", "state": "FAILURE"}],
+                "reviewDecision": "APPROVED", "maintainerCanModify": false,
+                "comments": [{"id": "note-1", "author": {"login": "bob"}, "body": "Nice", "createdAt": "2026-01-02T00:00:00Z", "url": "u"}],
+                "reviews": [{"id": "approval-carol", "state": "APPROVED", "body": "", "author": {"login": "carol"}, "submittedAt": "2026-01-02T00:00:00Z"}],
+                "latestReviews": [],
+                "commits": [{"oid": "abc", "messageHeadline": "Fix", "committedDate": "2026-01-01T00:00:00Z"}],
+                "reviewComments": [{"id": 12, "in_reply_to_id": null, "path": "src/lib.rs", "line": 5, "original_line": 5, "side": "RIGHT", "user": {"login": "bob"}, "body": "inline", "created_at": "2026-01-02T00:01:00Z", "html_url": "u"}]
+        });
+        let detail_reply = json!({
+            "ok": true, "provider": "gitlab", "projectId": "p1", "repository": "acme/platform/api",
+            "workspaceRoot": "C:/repo", "host": "gitlab.example.com", "data": pr_data
+        });
+        let detail = build_pr_detail(&detail_reply);
+        assert_eq!(detail["provider"], "gitlab");
+        assert_eq!(detail["capabilities"]["diff"], true);
+        assert_eq!(detail["capabilities"]["comment"], false);
+        assert_eq!(detail["capabilities"]["actions"], json!([]));
+        assert_eq!(detail["viewerPermissions"]["verdicts"], json!([]));
+        assert_eq!(detail["reviewDecision"], "approved");
+        assert_eq!(detail["mergeability"], "conflicting");
+        assert_eq!(detail["checks"][0]["status"], "failure");
+        assert_eq!(detail["changedFiles"], 2);
+
+        let activity = build_pr_activity(&detail_reply);
+        assert_eq!(activity["comments"][0]["body"], "Nice");
+        assert_eq!(activity["currentApprovers"][0]["login"], "carol");
+        assert_eq!(activity["reviewThreads"][0]["path"], "src/lib.rs");
+        assert_eq!(activity["reviewThreads"][0]["comments"][0]["body"], "inline");
+        assert_eq!(activity["commits"][0]["oid"], "abc");
+
+        let checks = build_pr_checks(&detail_reply);
+        assert_eq!(checks["checks"][0]["name"], "Pipeline #42");
+        assert_eq!(checks["checks"][0]["status"], "failure");
+    }
+
+    #[test]
+    fn mixed_forge_list_reports_one_provider_per_host_and_dedupes_projects() {
+        let reply = json!({
+            "provider": "mixed",
+            "results": [
+                {"projectId": "p1", "projectTitle": "GH", "repository": "acme/atlas", "host": "github.com", "provider": "github", "items": [], "truncated": false},
+                {"projectId": "p2", "projectTitle": "GL", "repository": "acme/atlas", "host": "gitlab.example.com", "provider": "gitlab", "items": [], "truncated": false}
+            ],
+            "errors": [
+                {"projectId": "p1", "projectTitle": "GH", "host": "github.com", "provider": "github", "reason": "cli-unauthenticated", "message": "not signed in"},
+                {"projectId": "p3", "projectTitle": "GL2", "host": "gitlab.example.com", "provider": "gitlab", "reason": "denied", "message": "denied"},
+                {"projectId": "p3", "projectTitle": "GL2", "host": "gitlab.example.com", "provider": "gitlab", "reason": "offline", "message": "offline"}
+            ]
+        });
+        let list = build_pr_list(&reply);
+        let providers = list["providers"].as_array().unwrap();
+        assert_eq!(providers.len(), 2);
+        assert_eq!(providers[0]["kind"], "github");
+        assert_eq!(providers[0]["projectIds"], json!(["p1"]));
+        assert_eq!(providers[1]["kind"], "gitlab");
+        assert_eq!(providers[1]["host"], "gitlab.example.com");
+        assert_eq!(providers[1]["projectIds"], json!(["p2", "p3"]));
+        assert_eq!(list["errors"][0]["reason"], "cli-unauthenticated");
+        assert_eq!(list["errors"][1]["reason"], "denied");
+        assert_eq!(list["errors"][2]["reason"], "offline");
+    }
+
+    #[test]
+    fn gitlab_issue_payloads_keep_tracker_host_scope_and_cursors() {
+        let list_reply = json!({
+            "provider": "gitlab",
+            "results": [{
+                "projectId": "p1", "projectTitle": "API", "repository": "acme/platform/api",
+                "host": "gitlab.example.com", "provider": "gitlab",
+                "items": [{
+                    "number": 5, "title": "Broken",
+                    "html_url": "https://gitlab.example.com/acme/platform/api/-/issues/5",
+                    "state": "opened", "author": {"login": "ada", "name": "Ada"},
+                    "labels": [{"name": "bug", "color": "d73a4a"}],
+                    "assignees": [{"login": "bob", "name": "Bob"}],
+                    "comments": 2, "created_at": "2026-01-01T00:00:00Z",
+                    "updated_at": "2026-01-02T00:00:00Z"
+                }],
+                "nextCursor": "2"
+            }],
+            "errors": []
+        });
+        let list = build_issue_list(&list_reply);
+        let entry = &list["entries"][0];
+        assert_eq!(entry["tracker"], "gitlab");
+        assert_eq!(entry["host"], "gitlab.example.com");
+        assert_eq!(entry["scope"], "acme/platform/api");
+        assert_eq!(entry["commentCount"], 2);
+        assert_eq!(entry["displayKey"], "acme/platform/api#5");
+        assert_eq!(list["nextCursors"]["gitlab.example.com acme/platform/api"], "2");
+        assert_eq!(list["scopes"][0]["tracker"], "gitlab");
+        assert_eq!(list["scopes"][0]["host"], "gitlab.example.com");
+        assert_eq!(list["trackers"][0]["tracker"], "gitlab");
+        assert_eq!(list["trackers"][0]["host"], "gitlab.example.com");
+        assert_eq!(list["trackers"][0]["capabilities"]["create"], false);
+
+        let issue_data = json!({
+                "number": 5, "title": "Broken", "body": "It breaks",
+                "url": "https://gitlab.example.com/acme/platform/api/-/issues/5",
+                "state": "opened", "stateReason": null, "author": {"login": "ada"},
+                "assignees": [], "labels": [], "createdAt": "2026-01-01T00:00:00Z",
+                "updatedAt": "2026-01-02T00:00:00Z", "closedAt": null,
+                "comments": [{"id": "note-21", "author": {"login": "bob"}, "body": "Confirmed", "createdAt": "2026-01-02T00:00:00Z", "url": "u"}]
+        });
+        let detail_reply = json!({
+            "ok": true, "provider": "gitlab", "projectId": "p1", "projectTitle": "API",
+            "repository": "acme/platform/api", "host": "gitlab.example.com", "data": issue_data
+        });
+        let detail = build_issue_detail(&detail_reply);
+        assert_eq!(detail["tracker"], "gitlab");
+        assert_eq!(detail["host"], "gitlab.example.com");
+        assert_eq!(detail["body"], "It breaks");
+        assert_eq!(detail["writable"], false);
+        assert_eq!(detail["capabilities"]["edit"], false);
+        assert_eq!(detail["comments"][0]["body"], "Confirmed");
+        assert_eq!(build_issues_comments(&detail_reply)["comments"][0]["author"]["login"], "bob");
+    }
+
+    #[test]
+    fn issue_trackers_include_failed_providers_deduplicated_with_results() {
+        let error_only_github = build_issue_list(&json!({
+            "results": [],
+            "errors": [{
+                "projectId": "p1", "projectTitle": "GH", "repository": "acme/shop",
+                "provider": "github", "host": "github.com", "reason": "cli-unauthenticated",
+                "message": "not signed in"
+            }]
+        }));
+        let trackers = error_only_github["trackers"].as_array().unwrap();
+        assert_eq!(trackers.len(), 1);
+        assert_eq!(trackers[0]["tracker"], "github");
+        assert_eq!(trackers[0]["host"], "github.com");
+        assert_eq!(trackers[0]["projectCount"], 1);
+        assert_eq!(error_only_github["errors"][0]["message"], "not signed in");
+        assert_eq!(error_only_github["scopes"][0]["tracker"], "github");
+
+        let error_only_gitlab = build_issue_list(&json!({
+            "results": [],
+            "errors": [{
+                "projectId": "p2", "projectTitle": "GL", "repository": "acme/platform/api",
+                "provider": "gitlab", "host": "gitlab.example.com", "reason": "denied",
+                "message": "denied"
+            }]
+        }));
+        let trackers = error_only_gitlab["trackers"].as_array().unwrap();
+        assert_eq!(trackers.len(), 1);
+        assert_eq!(trackers[0]["tracker"], "gitlab");
+        assert_eq!(trackers[0]["host"], "gitlab.example.com");
+        assert_eq!(trackers[0]["projectCount"], 1);
+        assert_eq!(error_only_gitlab["scopes"][0]["host"], "gitlab.example.com");
+        assert_eq!(error_only_gitlab["entries"], json!([]));
+
+        let mixed = build_issue_list(&json!({
+            "results": [{
+                "projectId": "p1", "projectTitle": "GH", "repository": "acme/shop",
+                "provider": "github", "host": "github.com", "items": [], "nextCursor": null
+            }],
+            "errors": [
+                { "projectId": "p1", "projectTitle": "GH", "repository": "acme/shop", "provider": "github", "host": "github.com", "reason": "offline", "message": "offline" },
+                { "projectId": "p2", "projectTitle": "GL", "repository": "acme/platform/api", "provider": "gitlab", "host": "gitlab.example.com", "reason": "cli-missing", "message": "missing" }
+            ]
+        }));
+        let trackers = mixed["trackers"].as_array().unwrap();
+        assert_eq!(trackers.len(), 2);
+        assert_eq!(trackers[0]["tracker"], "github");
+        assert_eq!(trackers[0]["projectCount"], 1, "duplicate projectId must not be counted twice");
+        assert_eq!(trackers[1]["tracker"], "gitlab");
+        assert_eq!(trackers[1]["host"], "gitlab.example.com");
+        assert_eq!(trackers[1]["projectCount"], 1);
+        assert_eq!(mixed["errors"].as_array().unwrap().len(), 2);
+        assert_eq!(mixed["entries"], json!([]));
+    }
+
+    #[test]
+    fn gitlab_pagination_cursors_and_manual_pipeline_wire_through() {
+        let diff = build_pr_diff_page(&json!({
+            "patch": "diff --git a/a.txt b/a.txt\n",
+            "truncated": true,
+            "nextCursor": "12"
+        }));
+        assert_eq!(diff["nextCursor"], "12");
+        assert_eq!(diff["truncated"], true);
+
+        let detail_reply = json!({
+            "ok": true, "provider": "gitlab", "projectId": "p1", "projectTitle": "API",
+            "repository": "acme/api", "host": "gitlab.example.com",
+            "data": {
+                "number": 5, "title": "Broken", "body": "It breaks", "url": "u",
+                "state": "opened", "author": {"login": "ada"}, "assignees": [], "labels": [],
+                "comments": [{"id": "note-21", "author": {"login": "bob"}, "body": "Confirmed", "createdAt": "2026-01-02T00:00:00Z", "url": "u"}],
+                "commentsNextCursor": "2", "commentsTruncated": true
+            }
+        });
+        let detail = build_issue_detail(&detail_reply);
+        assert_eq!(detail["commentsCursor"], "2");
+        let page = build_issues_comments(&detail_reply);
+        assert_eq!(page["nextCursor"], "2");
+        assert_eq!(page["comments"][0]["body"], "Confirmed");
+
+        let activity_reply = json!({
+            "data": {
+                "comments": [{"id": "note-1", "author": {"login": "bob"}, "body": "Nice", "createdAt": "2026-01-02T00:00:00Z"}],
+                "commentsTruncated": true,
+                "reviews": [], "latestReviews": [], "commits": [], "reviewComments": []
+            }
+        });
+        let activity = build_pr_activity(&activity_reply);
+        assert_eq!(activity["commentsTruncated"], true);
+
+        let list = build_pr_list(&json!({
+            "provider": "gitlab",
+            "results": [{
+                "projectId": "p1", "projectTitle": "API", "repository": "acme/api",
+                "host": "gitlab.example.com", "provider": "gitlab", "truncated": false,
+                "items": [{
+                    "number": 4, "title": "Manual pipeline", "url": "u", "author": {"login": "ada"},
+                    "state": "OPEN", "labels": [], "statusCheckRollup": [{"name": "Pipeline #5", "state": "NEUTRAL"}]
+                }]
+            }],
+            "errors": []
+        }));
+        assert_eq!(
+            list["entries"][0]["checksState"],
+            Value::Null,
+            "manual pipeline must not surface as passing"
+        );
+        let manual_detail = build_pr_detail(&json!({
+            "provider": "gitlab", "projectId": "p1", "repository": "acme/api", "host": "gitlab.example.com",
+            "data": {
+                "number": 4, "title": "Manual pipeline", "body": "", "url": "u",
+                "author": {"login": "ada"}, "state": "OPEN", "labels": [],
+                "statusCheckRollup": [{"name": "Pipeline #5", "state": "NEUTRAL"}]
+            }
+        }));
+        assert_eq!(manual_detail["checks"][0]["status"], "neutral");
+        assert_eq!(list["providers"][0]["searchesOnHost"], true);
+    }
+
+    #[test]
+    fn viewer_review_request_and_thread_metadata_reach_the_ui_contract() {
+        let list = build_pr_list(&json!({
+            "provider": "gitlab",
+            "results": [{
+                "projectId": "p1", "projectTitle": "API", "repository": "acme/api",
+                "host": "gitlab.example.com", "provider": "gitlab", "viewer": "ada", "truncated": false,
+                "items": [
+                    {"number": 5, "title": "Pending", "url": "u5", "author": {"login": "erin"},
+                     "state": "OPEN", "labels": [], "viewer": "ada", "viewerReviewRequested": true},
+                    {"number": 6, "title": "Someone else's request", "url": "u6", "author": {"login": "ada"},
+                     "state": "OPEN", "labels": [], "viewer": "ada", "viewerReviewRequested": false}
+                ]
+            }],
+            "errors": []
+        }));
+        assert_eq!(list["viewers"]["gitlab.example.com"], "ada");
+        let entries = list["entries"].as_array().unwrap();
+        assert_eq!(entries[0]["viewer"], "ada");
+        assert_eq!(entries[0]["viewerReviewRequested"], true);
+        assert_eq!(entries[1]["viewer"], "ada");
+        assert_eq!(entries[1]["viewerReviewRequested"], false);
+
+        let activity = build_pr_activity(&json!({
+            "data": {
+                "comments": [], "reviews": [], "latestReviews": [], "commits": [],
+                "reviewComments": [
+                    {"id": 11, "in_reply_to_id": null, "path": "src/a.rs", "line": 7, "original_line": 7, "side": "LEFT",
+                     "is_resolved": true, "is_outdated": false, "user": {"login": "bob"}, "body": "left", "created_at": "t1"},
+                    {"id": 21, "in_reply_to_id": null, "path": "src/b.rs", "line": 9, "original_line": 9, "side": "RIGHT",
+                     "is_resolved": false, "is_outdated": true, "user": {"login": "bob"}, "body": "old", "created_at": "t2"},
+                    {"id": 31, "in_reply_to_id": null, "path": "asset.bin", "line": null, "original_line": null, "side": "RIGHT",
+                     "is_resolved": false, "is_outdated": false, "user": {"login": "bob"}, "body": "file", "created_at": "t3"},
+                    {"id": 41, "in_reply_to_id": null, "path": "old.rs", "line": null, "original_line": 5, "side": "RIGHT",
+                     "user": {"login": "bob"}, "body": "github outdated fallback", "created_at": "t4"}
+                ]
+            }
+        }));
+        let threads = activity["reviewThreads"].as_array().unwrap();
+        let left = threads.iter().find(|thread| thread["id"] == "review-11").unwrap();
+        assert_eq!(left["side"], "left");
+        assert_eq!(left["line"], 7);
+        assert_eq!(left["isResolved"], true);
+        assert_eq!(left["isOutdated"], false);
+        let outdated = threads.iter().find(|thread| thread["id"] == "review-21").unwrap();
+        assert_eq!(outdated["isOutdated"], true);
+        let file = threads.iter().find(|thread| thread["id"] == "review-31").unwrap();
+        assert_eq!(file["line"], Value::Null);
+        assert_eq!(file["isOutdated"], false);
+        let legacy = threads.iter().find(|thread| thread["id"] == "review-41").unwrap();
+        assert_eq!(legacy["isOutdated"], true, "GitHub line-null threads still fall back");
+
+        let detail = build_issue_detail(&json!({
+            "ok": true, "provider": "gitlab", "projectId": "p1", "projectTitle": "API",
+            "repository": "acme/api", "host": "gitlab.example.com",
+            "data": {
+                "number": 5, "title": "Busy", "body": "b", "url": "u", "state": "opened",
+                "author": {"login": "ada"}, "assignees": [], "labels": [],
+                "commentCount": 130, "commentsNextCursor": "2",
+                "comments": [{"id": "note-1", "author": {"login": "bob"}, "body": "c1", "createdAt": "t"}]
+            }
+        }));
+        assert_eq!(detail["commentCount"], 130, "total comment count survives paging");
+        assert_eq!(detail["comments"].as_array().map(Vec::len), Some(1));
+        assert_eq!(detail["commentsCursor"], "2");
+    }
+
+    #[test]
+    fn projects_updated_push_refreshes_identity_and_gitlab_issue_search_is_advertised() {
+        let hello = json!({
+            "project": { "id": "p1", "name": "GL", "root": "/work/gl" },
+            "projects": [{
+                "id": "p1", "title": "GL", "workspaceRoot": "/work/gl",
+                "repositoryIdentity": null
+            }],
+            "model": "m", "engine": "omo", "threads": []
+        });
+        let mut state = ShimState::new(&hello, "token");
+        assert!(state.projects[0]["repositoryIdentity"].is_null());
+        state.on_host_push(&json!({
+            "type": "projects_updated",
+            "projects": [{
+                "id": "p1", "title": "GL", "workspaceRoot": "/work/gl",
+                "repositoryIdentity": {
+                    "canonicalKey": "git.cold.test/acme/tool",
+                    "webUrl": "https://git.cold.test/acme/tool",
+                    "provider": "gitlab",
+                    "displayName": "acme/tool",
+                    "owner": "acme",
+                    "name": "tool"
+                }
+            }]
+        }));
+        assert_eq!(state.projects[0]["repositoryIdentity"]["provider"], "gitlab");
+        assert!(state.dirty_shell, "a fresh shell snapshot must be pushed after the refresh");
+        let snapshot = state.shell_event(1);
+        assert_eq!(
+            snapshot["snapshot"]["projects"][0]["repositoryIdentity"]["canonicalKey"],
+            "git.cold.test/acme/tool"
+        );
+
+        let list = build_issue_list(&json!({
+            "results": [{
+                "projectId": "p1", "projectTitle": "API", "repository": "acme/api",
+                "provider": "gitlab", "host": "gitlab.example.com",
+                "items": [{
+                    "number": 9, "title": "Unrelated title",
+                    "html_url": "https://gitlab.example.com/acme/api/-/issues/9",
+                    "state": "opened", "author": {"login": "ada"},
+                    "labels": [], "assignees": [], "comments": 0
+                }],
+                "nextCursor": null
+            }],
+            "errors": []
+        }));
+        assert_eq!(
+            list["trackers"][0]["capabilities"]["search"], true,
+            "GitLab server-side search must stop the UI dropping description-only matches"
+        );
+        assert_eq!(list["entries"][0]["title"], "Unrelated title");
+
+        let detail = build_pr_detail(&json!({
+            "ok": true, "provider": "gitlab", "projectId": "p1", "repository": "acme/api",
+            "host": "gitlab.example.com",
+            "data": {
+                "number": 3, "title": "Partial", "body": "", "url": "u",
+                "author": {"login": "ada"}, "state": "OPEN", "labels": [],
+                "reviewDecision": "REVIEW_REQUIRED", "statusCheckRollup": []
+            }
+        }));
+        assert_eq!(detail["reviewDecision"], "review-required");
+    }
+
+    #[test]
+    fn gitlab_detail_and_activity_keep_requested_reviewers() {
+        let reply = json!({
+            "ok": true, "provider": "gitlab", "projectId": "p1",
+            "repository": "acme/api", "host": "gitlab.example.com",
+            "data": {
+                "number": 3, "title": "Partial", "body": "", "url": "u",
+                "author": {"login": "ada", "name": "Ada"},
+                "state": "OPEN", "labels": [], "reviewDecision": "REVIEW_REQUIRED",
+                "statusCheckRollup": [],
+                "reviewers": [
+                    {"login": "carol", "name": "Carol"},
+                    {"login": "dave", "name": null}
+                ],
+                "comments": [], "reviews": [], "commits": []
+            }
+        });
+        let detail = build_pr_detail(&reply);
+        let reviewers = detail["reviewers"].as_array().expect("detail reviewers");
+        assert_eq!(reviewers.len(), 2);
+        assert_eq!(reviewers[0]["login"], "carol");
+        assert_eq!(reviewers[0]["name"], "Carol");
+        assert_eq!(reviewers[1]["login"], "dave");
+        let activity = build_pr_activity(&reply);
+        assert_eq!(activity["reviewers"], detail["reviewers"]);
+    }
+
+    #[test]
+    fn diff_pages_do_not_advertise_withheld_file_expansion() {
+        let gitlab = build_pr_diff_page(&json!({
+            "provider": "gitlab",
+            "patch": "diff --git a/big.bin b/big.bin\n",
+            "truncated": true,
+            "withheldPaths": ["big.bin"]
+        }));
+        assert_eq!(gitlab["withheldFilesReadable"], false);
+        assert_eq!(gitlab["truncated"], true);
+        assert_eq!(gitlab["withheldPaths"], Value::Null);
+        let github = build_pr_diff_page(&json!({
+            "patch": "diff --git a/big.bin b/big.bin\n",
+            "truncated": false
+        }));
+        assert_eq!(github["withheldFilesReadable"], false);
+
+        let routed = diff_route_request(json!({
+            "projectId": "p1", "host": "gitlab.example.com", "repository": "acme/api",
+            "number": 3, "path": "huge file.txt", "commit": "abc1234"
+        }));
+        assert_eq!(routed["type"], "github_pr_diff");
+        assert_eq!(routed["commit"], "abc1234");
+        assert!(routed.get("path").is_none(), "withheld path expansion is removed: {routed}");
+        let page = build_pr_diff_page(&json!({
+            "provider": "gitlab",
+            "patch": "diff --git a/a b/a\n+line\n",
+            "truncated": false, "nextCursor": "2"
+        }));
+        assert_eq!(page["withheldFilesReadable"], false);
+        assert_eq!(page["nextCursor"], "2");
+        assert!(page["patch"].as_str().is_some_and(|patch| patch.contains("+line")));
+    }
+
+    #[test]
+    fn issue_list_error_needs_repository_to_advertise_tracker_and_scope() {
+        let with_repo = build_issue_list(&json!({
+            "results": [],
+            "errors": [{
+                "projectId": "p1", "projectTitle": "GL", "provider": "gitlab",
+                "host": "code.acme.dev", "repository": "acme/tool",
+                "reason": "offline", "message": "offline"
+            }]
+        }));
+        assert_eq!(with_repo["trackers"][0]["tracker"], "gitlab");
+        assert_eq!(with_repo["trackers"][0]["host"], "code.acme.dev");
+        assert_eq!(with_repo["trackers"][0]["projectCount"], 1);
+        assert_eq!(with_repo["scopes"][0]["scope"], "acme/tool");
+        assert_eq!(with_repo["scopes"][0]["tracker"], "gitlab");
+
+        let without_repo = build_issue_list(&json!({
+            "results": [],
+            "errors": [{
+                "projectId": "p1", "projectTitle": "GL", "provider": "gitlab",
+                "host": "code.acme.dev",
+                "reason": "offline", "message": "offline"
+            }]
+        }));
+        assert_eq!(without_repo["trackers"], json!([]));
+        assert_eq!(without_repo["scopes"], Value::Null);
+    }
+
+    #[test]
+    fn github_neutral_and_skipped_checks_still_count_as_passing() {
+        let list = build_pr_list(&json!({
+            "provider": "github",
+            "results": [{
+                "projectId": "p1", "projectTitle": "GH", "repository": "acme/atlas",
+                "host": "github.com", "provider": "github", "truncated": false,
+                "items": [{
+                    "number": 3, "title": "Path filtered", "url": "u",
+                    "author": {"login": "ada"}, "state": "OPEN", "labels": [],
+                    "statusCheckRollup": [
+                        {"name": "build", "conclusion": "NEUTRAL"},
+                        {"name": "lint", "conclusion": "SKIPPED"}
+                    ]
+                }]
+            }],
+            "errors": []
+        }));
+        assert_eq!(list["entries"][0]["checksState"], "passing");
+
+        let detail_reply = json!({
+            "ok": true, "provider": "github", "projectId": "p1",
+            "repository": "acme/atlas", "host": "github.com",
+            "data": {
+                "number": 3, "title": "Path filtered", "body": "", "url": "u",
+                "author": {"login": "ada"}, "state": "OPEN", "labels": [],
+                "statusCheckRollup": [
+                    {"name": "build", "conclusion": "NEUTRAL"},
+                    {"name": "lint", "conclusion": "SKIPPED"}
+                ]
+            }
+        });
+        let detail = build_pr_detail(&detail_reply);
+        assert_eq!(detail["checks"][0]["status"], "success");
+        assert_eq!(detail["checks"][1]["status"], "success");
+        let checks = build_pr_checks(&detail_reply);
+        assert_eq!(checks["checks"][0]["status"], "success");
+    }
+
+    #[test]
+    fn gitlab_neutral_and_skipped_checks_do_not_count_as_passing() {
+        let list = build_pr_list(&json!({
+            "provider": "gitlab",
+            "results": [{
+                "projectId": "p1", "projectTitle": "GL", "repository": "acme/api",
+                "host": "gitlab.example.com", "provider": "gitlab", "truncated": false,
+                "items": [{
+                    "number": 4, "title": "Manual/skipped", "url": "u",
+                    "author": {"login": "ada"}, "state": "OPEN", "labels": [],
+                    "statusCheckRollup": [
+                        {"name": "manual", "state": "NEUTRAL"},
+                        {"name": "skipped", "state": "SKIPPED"}
+                    ]
+                }]
+            }],
+            "errors": []
+        }));
+        assert_eq!(list["entries"][0]["checksState"], Value::Null);
+    }
+
+    #[test]
+    fn gitlab_states_unavailable_marks_entries_and_warns() {
+        let list = build_pr_list(&json!({
+            "provider": "gitlab",
+            "results": [{
+                "projectId": "p1", "projectTitle": "API", "repository": "acme/api",
+                "host": "gitlab.example.com", "provider": "gitlab", "viewer": "ada",
+                "truncated": false, "statesUnavailable": true,
+                "items": [{
+                    "number": 5, "title": "Unknown review state", "url": "u5",
+                    "author": {"login": "erin"}, "state": "OPEN", "labels": [],
+                    "viewer": "ada", "viewerReviewRequested": null, "reviewDecision": null
+                }]
+            }],
+            "errors": []
+        }));
+        let entry = &list["entries"][0];
+        assert_eq!(entry["reviewStateUnavailable"], true);
+        assert_eq!(entry["reviewDecision"], Value::Null);
+        assert_eq!(
+            entry["viewerReviewRequested"],
+            Value::Null,
+            "unknown review state must not be presented as a definitive false"
+        );
+        let errors = list["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0]["reason"], "review-state-unavailable");
+        assert_eq!(errors[0]["projectId"], "p1");
+
+        // An available list without an explicit reviewer flag keeps the existing false default.
+        let normal = build_pr_list(&json!({
+            "provider": "gitlab",
+            "results": [{
+                "projectId": "p1", "projectTitle": "API", "repository": "acme/api",
+                "host": "gitlab.example.com", "provider": "gitlab", "truncated": false,
+                "items": [{
+                    "number": 6, "title": "Known default", "url": "u6",
+                    "author": {"login": "erin"}, "state": "OPEN", "labels": []
+                }]
+            }],
+            "errors": []
+        }));
+        assert_eq!(normal["entries"][0]["viewerReviewRequested"], false);
+    }
+
+    #[test]
+    fn list_stats_route_forwards_refs_and_returns_host_stats() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a fake host port");
+        let addr = listener.local_addr().expect("address");
+        let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen = Arc::clone(&captured);
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("the shim connects");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return;
+            }
+            let request: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+            seen.lock().unwrap().push(request.clone());
+            let reply = json!({
+                "type": "forge_result",
+                "ok": true,
+                "id": request["id"].clone(),
+                "stats": [{
+                    "projectId": "p1", "host": "gitlab.example.com",
+                    "repository": "acme/api", "number": 5,
+                    "additions": 12, "deletions": 4
+                }]
+            });
+            let _ = stream.write_all(format!("{reply}\n").as_bytes());
+            let _ = stream.flush();
+        });
+        let client = TcpStream::connect(addr).expect("connect to the fake host");
+        let host = Arc::new(Host::new(&client).expect("a host client"));
+        let hello = json!({
+            "project": { "name": "workspace", "root": "." },
+            "model": "test-model", "engine": "omo", "threads": []
+        });
+        let state = Arc::new(Mutex::new(ShimState::new(&hello, "token")));
+        std::thread::spawn({
+            let host = Arc::clone(&host);
+            let state = Arc::clone(&state);
+            let reader = client.try_clone().expect("clone");
+            move || host_reader(BufReader::new(reader), host, state)
+        });
+        let frames = handle_request(
+            "req-stats".into(),
+            "pullRequests.listStats".into(),
+            json!({"refs": [{
+                "projectId": "p1", "host": "gitlab.example.com",
+                "repository": "acme/api", "number": 5
+            }]}),
+            1,
+            &state,
+            &host,
+        );
+        assert_eq!(frames[0]["exit"]["_tag"], "Success", "frames: {frames:?}");
+        let stats = frames[0]["exit"]["value"]["stats"].as_array().expect("stats array");
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0]["number"], 5);
+        assert_eq!(stats[0]["additions"], 12);
+        assert_eq!(stats[0]["deletions"], 4);
+        let sent = captured.lock().unwrap();
+        assert_eq!(sent[0]["type"], "github_pr_list_stats");
+        assert_eq!(sent[0]["refs"][0]["projectId"], "p1");
+        assert_eq!(sent[0]["refs"][0]["number"], 5);
     }
 }

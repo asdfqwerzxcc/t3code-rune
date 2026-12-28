@@ -350,12 +350,12 @@ fn remote_url(root: &Path, name: &str) -> Option<String> {
 }
 
 fn provider_for_remote(url: &str) -> Option<Value> {
-    let lower = url.to_ascii_lowercase();
-    if lower.contains("github.com") {
-        Some(json!({ "kind": "github", "name": "GitHub", "baseUrl": "https://github.com" }))
-    } else {
-        None
+    if crate::github::parse_github_remote(url).is_some() {
+        return Some(
+            json!({ "kind": "github", "name": "GitHub", "baseUrl": "https://github.com" }),
+        );
     }
+    crate::gitlab::provider_for_remote_url(url)
 }
 
 fn upstream_of(root: &Path) -> Option<String> {
@@ -1591,5 +1591,52 @@ mod tests {
         assert_eq!(detached["phase"], "push");
         assert!(detached["message"].as_str().unwrap_or("").to_lowercase().contains("detached"));
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn local_git_status_diff_and_commit_work_on_a_gitlab_remote_without_any_cli() {
+        let root = std::env::temp_dir().join(format!("helmr-git-gitlab-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        run_git(&root, &["init"], false).unwrap();
+        run_git(&root, &["config", "user.email", "helmr-test@example.invalid"], false).unwrap();
+        run_git(&root, &["config", "user.name", "HelmR Test"], false).unwrap();
+        run_git(
+            &root,
+            &["remote", "add", "origin", "https://gitlab.example.com/team/app.git"],
+            false,
+        )
+        .unwrap();
+        std::fs::write(root.join("notes.txt"), "first\n").unwrap();
+
+        let local = status_local(&root).unwrap();
+        assert_eq!(local["isRepo"], true);
+        assert_eq!(local["sourceControlProvider"]["kind"], "gitlab");
+        assert_eq!(local["sourceControlProvider"]["name"], "GitLab Self-Hosted");
+        let (local, remote) = status_with_remote(&root).unwrap();
+        assert_eq!(local["hasWorkingTreeChanges"], true);
+        assert_eq!(remote["provider"]["kind"], "gitlab");
+        let preview = diff_preview(&root, &json!({ "sourceKind": "working-tree" }));
+        assert!(preview["sources"][0]["diff"].as_str().is_some_and(|diff| diff.contains("+first")));
+        assert_eq!(stage_files(&root, &json!({ "cwd": root, "paths": ["notes.txt"] }))["ok"], true);
+        let committed = run_stacked_action(
+            &root,
+            &json!({ "action": "commit", "cwd": root, "commitMessage": "local only" }),
+        );
+        assert_eq!(committed["ok"], true, "{committed:?}");
+        assert!(committed["commitSha"].as_str().is_some_and(|sha| sha.len() >= 7));
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn provider_for_remote_accepts_case_and_ssh_port_variants() {
+        for url in [
+            "https://GitHub.COM/acme/atlas.git",
+            "git@GitHub.com:acme/atlas.git",
+            "ssh://git@GITHUB.COM:22/acme/atlas.git",
+        ] {
+            let provider = provider_for_remote(url).unwrap_or_else(|| panic!("{url}"));
+            assert_eq!(provider["kind"], "github", "{url}");
+        }
     }
 }

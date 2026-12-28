@@ -202,7 +202,8 @@ pub fn parse(url: &str) -> Option<Link> {
         return link(Forge::AzureDevOps, &authority, 0, at, number);
     }
     if let Some((at, number)) = find(&["-", "merge_requests"]).filter(|_| parts[0] != "groups") {
-        return link(Forge::GitLab, &host, 0, at, number);
+        // GitLab self-managed identities keep an explicit web/API port in the authority.
+        return link(Forge::GitLab, &authority, 0, at, number);
     }
     if let Some((at, number)) = find(&["pull"]).filter(|(at, _)| *at == 2) {
         return link(Forge::GitHub, &host, 0, at, number);
@@ -223,20 +224,27 @@ pub fn parse(url: &str) -> Option<Link> {
 
 /// The project a pull request is read through: its own, or one on the same host.
 pub fn project_for(app: &App, environment: &EnvironmentId, link: &Link) -> Option<String> {
-    let host = link.host.split(':').next().unwrap_or_default();
-    let key = format!("{host}/{}", link.repository);
+    let host = link.host.to_lowercase();
+    let bare = host.split(':').next().unwrap_or_default().to_string();
+    let key = format!("{host}/{}", link.repository).to_lowercase();
+    let bare_key = format!("{bare}/{}", link.repository).to_lowercase();
     let store = app.try_get::<Store>()?;
     let mut nearby = None;
     for (_, project) in store.projects().filter(|(owner, _)| *owner == environment) {
         let Some(identity) = &project.repository_identity else { continue };
-        let own = identity.canonical_key.eq_ignore_ascii_case(&key)
+        let identity_key = identity.canonical_key.to_lowercase();
+        let identity_authority = identity_key.split('/').next().unwrap_or_default().to_string();
+        let own = identity_key == key
+            || (!identity_authority.contains(':') && identity_key == bare_key)
             || identity.web_url.as_deref().is_some_and(|web| {
                 web.trim_end_matches('/').eq_ignore_ascii_case(&link.repository_url)
             });
         if own {
             return Some(project.id.to_string());
         }
-        if identity.canonical_key.split('/').next() == Some(host) {
+        if identity_authority == host
+            || (!identity_authority.contains(':') && identity_authority == bare)
+        {
             nearby.get_or_insert_with(|| project.id.to_string());
         }
     }
@@ -246,6 +254,42 @@ pub fn project_for(app: &App, environment: &EnvironmentId, link: &Link) -> Optio
 #[cfg(test)]
 mod tests {
     use super::{Forge, parse};
+
+    #[test]
+    fn port_bearing_gitlab_link_resolves_the_port_project() {
+        let mut app = t3_core::App::default();
+        t3_store::register(&mut app);
+        t3_store::fixtures::fill(&mut app);
+        t3_store::fixtures::replace_projects(
+            &mut app,
+            vec![serde_json::json!({
+                "id": "gl-port",
+                "title": "GL",
+                "workspaceRoot": "/work/gl",
+                "repositoryIdentity": {
+                    "canonicalKey": "gitlab.example.com:8443/group/sub/app",
+                    "webUrl": "https://gitlab.example.com:8443/group/sub/app",
+                    "displayName": "group/sub/app",
+                    "provider": "gitlab",
+                    "owner": "group/sub",
+                    "name": "app"
+                }
+            })],
+        );
+        let env: t3_core::EnvironmentId = "fixtures".into();
+        let link =
+            parse("https://gitlab.example.com:8443/group/sub/app/-/merge_requests/7").unwrap();
+        assert_eq!(link.host, "gitlab.example.com:8443");
+        assert_eq!(super::project_for(&app, &env, &link).as_deref(), Some("gl-port"));
+        let portless =
+            parse("https://gitlab.example.com/group/sub/app/-/merge_requests/7").unwrap();
+        assert_eq!(portless.host, "gitlab.example.com");
+        assert_eq!(
+            super::project_for(&app, &env, &portless),
+            None,
+            "a portless link does not match a port-bearing GitLab identity"
+        );
+    }
 
     #[test]
     fn addresses_name_their_forge_and_repository() {
@@ -263,6 +307,10 @@ mod tests {
         assert_eq!(
             read("https://gitlab.com/group/sub/app/-/merge_requests/7"),
             is(Forge::GitLab, "gitlab.com", "group/sub/app", 7)
+        );
+        assert_eq!(
+            read("https://gitlab.example.com:8443/group/sub/app/-/merge_requests/7"),
+            is(Forge::GitLab, "gitlab.example.com:8443", "group/sub/app", 7)
         );
         assert_eq!(
             read("http://git.local:3000/me/app/pulls/3"),
