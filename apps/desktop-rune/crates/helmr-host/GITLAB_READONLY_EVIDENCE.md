@@ -56,13 +56,25 @@ are read-only), per the brief's dropped write-mutation scope.
   `gitlab::tests::issue_search_sends_the_query_and_keeps_description_only_matches`;
   GitLab `/approvals` boolean is authoritative so a partial approval
   (`approved: false` with approvers) reports `REVIEW_REQUIRED`, not `APPROVED`
-  (`gitlab::tests::partial_approval_reports_review_required`); a self-hosted GitLab URL
-  Withheld-file expansion is trimmed from PR #10 and moved to follow-up backlog
-  helmr-glab-withheld-diff: the host keeps normal paginated MR diffs, commit-scoped diffs,
-  truncation, and withheld markers, but the path-bearing expansion request, raw_diffs
-  parser, and `withheldFilesReadable: true` advertisement are removed. The shim always
-  reports `withheldFilesReadable: false` and drops a stray path field
-  (`tests::diff_pages_do_not_advertise_withheld_file_expansion`). Forge workers only hold a shared
+  (`gitlab::tests::partial_approval_reports_review_required`). GitLab withheld files are
+  served when the diff route receives a path-bearing request: the host extracts that file's
+  real unified-diff section from `merge_requests/:iid/raw_diffs`, preserving modified,
+  renamed, and deleted semantics
+  (`withheld_path_diff_serves_real_raw_diff_section_for_modified_file`,
+  `withheld_path_diff_preserves_rename_and_delete_semantics`), including a renamed
+  `too_large` file
+  (`withheld_renamed_too_large_page_marks_path_and_serves_renamed_section`); commit-level
+  and binary withheld reads return explicit `unsupported-change` errors
+  (`withheld_path_diff_rejects_unrepresentable_commit_and_binary_cases`). The diff page
+  advertises `withheldFilesReadable` only for merge-request pages, not commit pages
+  (`diff_page_advertises_withheld_readability_only_for_merge_request_pages`), and the shim
+  carries `withheldPaths` into the page while honoring that host field; `pr-code::Page::read`
+  marks listed paths withheld, including renamed `too_large`/`collapsed` files that would
+  otherwise read as pure renames
+  (`patch::tests::withheld_paths_mark_renamed_too_large_files_withheld_not_rename_pure`),
+  while an expanded raw section reads as changed
+  (`patch::tests::expanded_renamed_withheld_section_reads_as_changed_not_withheld`). Forge
+  workers only hold a shared
   optional sender, so shutdown closes the writer channel without waiting on them
   (`connection_output_closes_without_waiting_for_forge_worker`). Inner list/detail
   resolution receives the outer operation deadline instead of a fresh budget
@@ -142,9 +154,10 @@ are read-only), per the brief's dropped write-mutation scope.
   queries fetch the unsearched page and the host narrows title/description/iid
   (`short_merge_request_queries_are_narrowed_locally`,
   `short_issue_queries_are_narrowed_locally`). For GitLab diffs the shim advertises
-  `withheldFilesReadable: false` for GitLab and GitHub; withheld-file expansion is deferred
-  to follow-up backlog helmr-glab-withheld-diff
-  (`tests::diff_pages_do_not_advertise_withheld_file_expansion`).
+  `withheldFilesReadable` only when the host confirms the route can serve the file, carries
+  `withheldPaths` into the page, and leaves GitHub false
+  (`tests::diff_pages_carry_withheld_paths_and_advertise_only_when_host_serves`,
+  `tests::withheld_path_requests_keep_the_path_and_page_returns_the_raw_section`).
   `head_pipeline` remains the only GitLab check ported; stage/job/downstream
   pipeline checks are a documented scope limitation (carried in the PR body, lead-owned).
   Sixteenth gate-review fixes: explicit host/provider resolution keeps single-item requests
@@ -201,6 +214,9 @@ are read-only), per the brief's dropped write-mutation scope.
   remain); `list_state_from_node` treats `approved: true` as APPROVED even with empty
   `approvedBy`
   (`gitlab::tests::approved_true_with_empty_approvers_keeps_approved_verdict`).
+  Follow-up helmr-glab-withheld-diff restored withheld-file expansion end to end (host
+  `raw_diffs` section route, shim `withheldPaths` carry-through and host-confirmed
+  advertisement, `pr-code` `withheldPaths` marking for renamed/`too_large`/`collapsed` files).
 - r3 local Git served — `git_support::tests::local_git_status_diff_and_commit_work_on_a_gitlab_remote_without_any_cli`
   covers local Git status/diff/stage/commit with a GitLab remote and no GitLab CLI.
 - r3 ADE part handed-off: lead (dori) / Helmr ADE owner — **unmet here**: no ADE
@@ -223,8 +239,8 @@ Run from `apps/desktop-rune` with `cargo +1.99.1-x86_64-pc-windows-gnu`:
 - `cargo fmt --all -- --check`
 - `cargo clippy --locked -p helmr-host -p helmr-t3shim -p t3-composer-menus --all-targets --no-deps`
 
-Test counts after the twenty-first gate-review fixes: helmr-host 172 passed,
-helmr-t3shim 48 passed, t3-pr-code 15 passed; t3-pr-list 31 passed, t3-pr-detail 9 passed,
+Test counts after the helmr-glab-withheld-diff follow-up: helmr-host 179 passed,
+helmr-t3shim 49 passed, t3-pr-code 17 passed; t3-pr-list 31 passed, t3-pr-detail 9 passed,
 t3-composer-menus 24 passed in prior runs and were unchanged this round.
 
 ## Unverified / not tested

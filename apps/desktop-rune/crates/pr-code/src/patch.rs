@@ -17,6 +17,9 @@ pub struct File {
     pub diff: FileDiff,
     /// The id of its new contents, which says whether it changed since it was read.
     pub object: Option<String>,
+    /// The host listed this path in `withheldPaths`, so its missing lines were withheld
+    /// even when the patch header looks like a pure rename.
+    pub withheld: bool,
 }
 
 impl File {
@@ -31,7 +34,10 @@ impl File {
 
     /// The host sent its name and left its lines out.
     pub fn is_withheld(&self) -> bool {
-        self.diff.hunks.is_empty() && !self.diff.binary && self.change_type() != "rename-pure"
+        self.withheld
+            || (self.diff.hunks.is_empty()
+                && !self.diff.binary
+                && self.change_type() != "rename-pure")
     }
 
     /// The name `pullRequests.diffFileContents` has for this kind of change.
@@ -39,7 +45,11 @@ impl File {
         match self.diff.status {
             FileStatus::Added => "new",
             FileStatus::Deleted => "deleted",
-            FileStatus::Renamed | FileStatus::Copied if self.diff.hunks.is_empty() => "rename-pure",
+            FileStatus::Renamed | FileStatus::Copied
+                if self.diff.hunks.is_empty() && !self.withheld =>
+            {
+                "rename-pure"
+            }
             FileStatus::Renamed | FileStatus::Copied => "rename-changed",
             FileStatus::Modified => "change",
         }
@@ -59,7 +69,12 @@ pub struct Page {
 
 impl Page {
     pub fn read(cursor: Option<String>, answer: DiffPage) -> Self {
-        let files = order::for_review(read(&answer.patch), File::path);
+        let mut files = order::for_review(read(&answer.patch), File::path);
+        for file in &mut files {
+            if answer.withheld_paths.iter().any(|path| path == file.path()) {
+                file.withheld = true;
+            }
+        }
         Self { cursor, answer, files, bare: OnceLock::new() }
     }
 
@@ -92,7 +107,11 @@ pub fn read(patch: &str) -> Vec<File> {
     if objects.len() != files.len() {
         objects = vec![None; files.len()];
     }
-    files.into_iter().zip(objects).map(|(diff, object)| File { diff, object }).collect()
+    files
+        .into_iter()
+        .zip(objects)
+        .map(|(diff, object)| File { diff, object, withheld: false })
+        .collect()
 }
 
 /// Whether the server shortened a line of this patch, which it says at the line's end.
@@ -386,5 +405,94 @@ Binary files a/logo.png and b/logo.png differ
         assert_eq!(part.shown, 1);
         assert_eq!((part.diff.hunks[0].old_start, part.diff.hunks[0].old_count), (10, 0));
         assert!(slice(&first(), ExcerptSide::New, 60, 70).is_none());
+    }
+
+    #[test]
+    fn withheld_paths_mark_renamed_too_large_files_withheld_not_rename_pure() {
+        let answer: DiffPage = serde_json::from_value(serde_json::json!({
+            "patch": concat!(
+                "diff --git a/old_name.rs b/new_name.rs\n",
+                "rename from old_name.rs\n",
+                "rename to new_name.rs\n",
+                "--- a/old_name.rs\n",
+                "+++ b/new_name.rs\n",
+                "diff --git a/pure_old.rs b/pure_new.rs\n",
+                "similarity index 100%\n",
+                "rename from pure_old.rs\n",
+                "rename to pure_new.rs\n",
+                "diff --git a/huge.txt b/huge.txt\n",
+                "--- a/huge.txt\n",
+                "+++ b/huge.txt\n",
+                "diff --git a/gone.txt b/gone.txt\n",
+                "deleted file mode 100644\n",
+                "--- a/gone.txt\n",
+                "+++ /dev/null\n",
+            ),
+            "truncated": true,
+            "nextCursor": null,
+            "omittedFileStats": [],
+            "withheldFilesReadable": true,
+            "withheldPaths": ["new_name.rs", "huge.txt", "gone.txt"]
+        }))
+        .expect("the shim's diff page decodes");
+        let page = Page::read(None, answer);
+        assert_eq!(page.files.len(), 4);
+
+        let renamed = page.files.iter().find(|file| file.path() == "new_name.rs").unwrap();
+        assert!(
+            renamed.is_withheld(),
+            "a renamed too_large file named in withheldPaths is withheld"
+        );
+        assert_eq!(
+            renamed.change_type(),
+            "rename-changed",
+            "a withheld rename is not a pure rename"
+        );
+        assert_eq!(renamed.old_path(), "old_name.rs");
+        assert!(renamed.diff.hunks.is_empty());
+
+        let pure = page.files.iter().find(|file| file.path() == "pure_new.rs").unwrap();
+        assert!(!pure.is_withheld(), "an unlisted pure rename stays rename-pure");
+        assert_eq!(pure.change_type(), "rename-pure");
+
+        let huge = page.files.iter().find(|file| file.path() == "huge.txt").unwrap();
+        assert!(huge.is_withheld());
+        assert_eq!(huge.change_type(), "change");
+
+        let gone = page.files.iter().find(|file| file.path() == "gone.txt").unwrap();
+        assert!(gone.is_withheld());
+        assert_eq!(gone.change_type(), "deleted");
+        assert_eq!(page.answer.withheld_files_readable, Some(true));
+    }
+
+    #[test]
+    fn expanded_renamed_withheld_section_reads_as_changed_not_withheld() {
+        let answer: DiffPage = serde_json::from_value(serde_json::json!({
+            "patch": concat!(
+                "diff --git a/old_name.rs b/new_name.rs\n",
+                "similarity index 40%\n",
+                "rename from old_name.rs\n",
+                "rename to new_name.rs\n",
+                "--- a/old_name.rs\n",
+                "+++ b/new_name.rs\n",
+                "@@ -1,2 +1,2 @@\n",
+                "-let old = 1;\n",
+                "+let new = 1;\n",
+                " keep();\n",
+            ),
+            "truncated": false,
+            "nextCursor": null,
+            "omittedFileStats": [],
+            "withheldFilesReadable": true,
+            "withheldPaths": []
+        }))
+        .expect("the expanded raw section decodes");
+        let page = Page::read(None, answer);
+        let file = page.files.iter().find(|file| file.path() == "new_name.rs").unwrap();
+        assert!(!file.is_withheld(), "a loaded withheld section is no longer withheld");
+        assert_eq!(file.change_type(), "rename-changed");
+        assert_eq!(file.old_path(), "old_name.rs");
+        assert_eq!(file.diff.hunks.len(), 1);
+        assert_eq!((file.diff.additions(), file.diff.deletions()), (1, 1));
     }
 }
