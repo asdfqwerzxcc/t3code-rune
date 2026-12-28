@@ -58,9 +58,15 @@ are read-only), per the brief's dropped write-mutation scope.
   (`approved: false` with approvers) reports `REVIEW_REQUIRED`, not `APPROVED`
   (`gitlab::tests::partial_approval_reports_review_required`); a self-hosted GitLab URL
   Withheld GitLab files are served when the diff route receives a path-bearing request:
-  the host loads the raw file text at the requested commit and returns a single-file patch
-  the UI can render (`withheld_path_diff_serves_single_file_patch_from_file_contents`,
-  shim `diff_route_request` preserves path/commit). Forge workers only hold a shared
+  the host extracts that file's real unified-diff section from GitLab's
+  `merge_requests/:iid/raw_diffs` and preserves modified, renamed, and deleted semantics
+  (`withheld_path_diff_serves_real_raw_diff_section_for_modified_file`,
+  `withheld_path_diff_preserves_rename_and_delete_semantics`); commit-level and binary
+  withheld reads return explicit `unsupported-change` errors
+  (`withheld_path_diff_rejects_unrepresentable_commit_and_binary_cases`). The diff page
+  advertises `withheldFilesReadable` only for merge-request pages, not commit pages
+  (`diff_page_advertises_withheld_readability_only_for_merge_request_pages`), and the
+  shim honors that host field. Forge workers only hold a shared
   optional sender, so shutdown closes the writer channel without waiting on them
   (`connection_output_closes_without_waiting_for_forge_worker`). Inner list/detail
   resolution receives the outer operation deadline instead of a fresh budget
@@ -107,9 +113,15 @@ are read-only), per the brief's dropped write-mutation scope.
   For `involvement=authored` the server author constraint stays the viewer while a
   conflicting `filters.author` narrows client-side, so the intersection cannot leak the
   other author (`authored_involvement_intersects_with_conflicting_author_filter`).
-  Exact #N/!N/number queries match only the exact IID and never fall through to
-  title/description substring matching
-  (`hash_and_bang_iid_queries_match_locally_without_server_search`). Paged GitLab diffs
+  Exact #N/!N/number queries request `iids[]=<iid>` server-side for both merge requests
+  and issues, match only the exact IID, and never fall through to title/description
+  substring matching
+  (`hash_and_bang_iid_queries_match_locally_without_server_search`). GitLab remote
+  parsing accepts case-insensitive schemes (`HTTPS://`) and any `user@` scp-like
+  prefix, and `glab auth status` parsing keeps both the configured host and its
+  `REST API Endpoint` API host for unlabelled refinement
+  (`parses_https_ssh_and_self_managed_gitlab_remotes`,
+  `unlabelled_hosts_need_glab_auth_confirmation`). Paged GitLab diffs
   stop at page boundaries under the 2 MiB budget; a first page that alone exceeds the
   budget returns a classified `output-too-large` error with no skipping cursor instead
   of a truncated prefix
@@ -159,6 +171,11 @@ are read-only), per the brief's dropped write-mutation scope.
   `tests::gitlab_states_unavailable_marks_entries_and_warns` in helmr-t3shim). Forge
   requests run on a fixed worker pool with a bounded queue
   (`tests::forge_pool_bounds_workers_and_rejects_when_the_queue_is_full`).
+  Seventeenth gate-review fixes: exact number queries use `iids[]` server-side rather
+  than scanning at most 1,000 rows; withheld expansion serves real `raw_diffs`
+  sections for modified/renamed/deleted files with explicit unsupported errors and
+  page-aware readability advertisement; remote parsing accepts uppercase schemes and
+  arbitrary `user@` scp-like URLs; auth status parsing matches both host and API host.
 - r3 local Git served — `git_support::tests::local_git_status_diff_and_commit_work_on_a_gitlab_remote_without_any_cli`
   covers local Git status/diff/stage/commit with a GitLab remote and no GitLab CLI.
 - r3 ADE part handed-off: lead (dori) / Helmr ADE owner — **unmet here**: no ADE
@@ -181,7 +198,7 @@ Run from `apps/desktop-rune` with `cargo +1.99.1-x86_64-pc-windows-gnu`:
 - `cargo fmt --all -- --check`
 - `cargo clippy --locked -p helmr-host -p helmr-t3shim -p t3-composer-menus --all-targets --no-deps`
 
-Test counts after the sixteenth gate-review fixes: helmr-host 167 passed, helmr-t3shim
+Test counts after the seventeenth gate-review fixes: helmr-host 170 passed, helmr-t3shim
 47 passed; t3-composer-menus 24 passed and t3-pr-code 15 passed in prior runs and were
 unchanged this round.
 

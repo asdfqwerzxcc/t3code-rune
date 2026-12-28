@@ -2166,9 +2166,12 @@ fn diff_route_request(mut payload: Value) -> Value {
 
 fn build_pr_diff_page(reply: &Value) -> Value {
     let next_cursor = reply.get("nextCursor").cloned().unwrap_or(Value::Null);
-    // The GitLab host serves withheld files through pullRequests.diffFileContents; the older
-    // GitHub host path keeps its existing non-expandable behaviour.
-    let withheld_readable = reply.get("provider").and_then(Value::as_str) == Some("gitlab");
+    // The GitLab host serves withheld files through raw_diffs on merge-request pages; commit
+    // pages and the older GitHub host path are not expandable.
+    let withheld_readable = match reply.get("withheldFilesReadable").and_then(Value::as_bool) {
+        Some(value) => value,
+        None => reply.get("provider").and_then(Value::as_str) == Some("gitlab"),
+    };
     json!({
         "patch": reply["patch"].as_str().unwrap_or(""),
         "truncated": reply["truncated"].as_bool().unwrap_or(false),
@@ -9436,6 +9439,14 @@ mod tests {
             "withheldPaths": ["big.bin"]
         }));
         assert_eq!(gitlab["withheldFilesReadable"], true);
+        let commit_page = build_pr_diff_page(&json!({
+            "provider": "gitlab", "patch": "diff --git a/a b/a", "truncated": false,
+            "withheldFilesReadable": false
+        }));
+        assert_eq!(
+            commit_page["withheldFilesReadable"], false,
+            "a commit page cannot serve withheld files one at a time"
+        );
         let github = build_pr_diff_page(&json!({
             "patch": "diff --git a/big.bin b/big.bin\n",
             "truncated": false
