@@ -765,45 +765,71 @@ impl Core {
         true
     }
 
+    fn dori_thread_group(thread: &Thread, root: &Message) -> Value {
+        let replies: Vec<&Message> = thread
+            .messages
+            .iter()
+            .filter(|message| message.parent_id.as_deref() == Some(root.id.as_str()))
+            .collect();
+        let read_at = thread.thread_reads.get(&root.id).copied().unwrap_or(0);
+        let last_reply_at = replies.iter().map(|reply| reply.at).max().unwrap_or(0);
+        let unread = replies.iter().filter(|reply| reply.at > read_at).count();
+        json!({
+            "parentId": root.id,
+            "role": root.role,
+            "at": root.at,
+            "readAt": read_at,
+            "unread": unread,
+            "replyCount": replies.len(),
+            "lastReplyAt": last_reply_at,
+            "replies": replies.iter().map(|reply| json!({
+                "id": reply.id,
+                "parentId": root.id,
+                "role": reply.role,
+                "at": reply.at,
+            })).collect::<Vec<_>>(),
+        })
+    }
+
     /// The Dori chat's message threads: every root message (so any message can start a thread)
-    /// with its replies in order, reply count, last reply time and unread count.
+    /// with its replies in order, reply count, last reply time and unread count. Sent once when
+    /// the UI subscribes; later changes go out as per-parent deltas.
     fn dori_threads_snapshot(&self) -> Value {
         let Some(thread) = self.dori_thread() else { return json!([]) };
-        let mut roots = Vec::new();
-        for root in &thread.messages {
-            if root.parent_id.is_some() || root.id.is_empty() {
-                continue;
-            }
-            let replies: Vec<&Message> = thread
-                .messages
-                .iter()
-                .filter(|message| message.parent_id.as_deref() == Some(root.id.as_str()))
-                .collect();
-            let read_at = thread.thread_reads.get(&root.id).copied().unwrap_or(0);
-            let last_reply_at = replies.iter().map(|reply| reply.at).max().unwrap_or(0);
-            let unread = replies.iter().filter(|reply| reply.at > read_at).count();
-            roots.push(json!({
-                "parentId": root.id,
-                "role": root.role,
-                "at": root.at,
-                "readAt": read_at,
-                "unread": unread,
-                "replyCount": replies.len(),
-                "lastReplyAt": last_reply_at,
-                "replies": replies.iter().map(|reply| json!({
-                    "id": reply.id,
-                    "parentId": root.id,
-                    "role": reply.role,
-                    "text": reply.text,
-                    "at": reply.at,
-                })).collect::<Vec<_>>(),
-            }));
-        }
+        let roots: Vec<Value> = thread
+            .messages
+            .iter()
+            .filter(|root| root.parent_id.is_none() && !root.id.is_empty())
+            .map(|root| Self::dori_thread_group(thread, root))
+            .collect();
         Value::Array(roots)
     }
 
-    fn broadcast_dori_threads(&mut self) {
-        let threads = self.dori_threads_snapshot();
+    /// Only the thread groups named by `parent_ids`; a root message id names a new empty group.
+    fn dori_threads_delta(&self, parent_ids: &[String]) -> Value {
+        let Some(thread) = self.dori_thread() else { return json!([]) };
+        let mut seen = BTreeSet::new();
+        let mut groups = Vec::new();
+        for parent_id in parent_ids {
+            if !seen.insert(parent_id.clone()) {
+                continue;
+            }
+            if let Some(root) = thread
+                .messages
+                .iter()
+                .find(|message| message.id == *parent_id && message.parent_id.is_none())
+            {
+                groups.push(Self::dori_thread_group(thread, root));
+            }
+        }
+        Value::Array(groups)
+    }
+
+    fn broadcast_dori_threads(&mut self, parent_ids: &[String]) {
+        let threads = self.dori_threads_delta(parent_ids);
+        if threads.as_array().is_some_and(|groups| groups.is_empty()) {
+            return;
+        }
         self.broadcast(&json!({ "type": "dori_threads_changed", "threads": threads }));
     }
 
@@ -1117,6 +1143,7 @@ impl Core {
             thread.updated_at = now;
             thread.messages.last().unwrap().id.clone()
         };
+        let changed_parent = parent_id.map(str::to_string).unwrap_or_else(|| message.clone());
         self.persist();
         let mut user_event = json!({ "type": "user_message", "text": text, "messageId": message });
         if let Some(parent_id) = parent_id {
@@ -1125,7 +1152,7 @@ impl Core {
         self.broadcast_event(inbound::DORI_BOT_THREAD, user_event);
         self.broadcast_event(inbound::DORI_BOT_THREAD, json!({ "type": "run_started" }));
         self.broadcast_threads();
-        self.broadcast_dori_threads();
+        self.broadcast_dori_threads(&[changed_parent]);
         let status: String;
         let mut error: Option<String> = None;
         let helper = self.inbound.ensure_reply_helper();
@@ -1180,7 +1207,6 @@ impl Core {
             json!({ "type": "run_finished", "reason": "completed" }),
         );
         self.broadcast_threads();
-        self.broadcast_dori_threads();
         Ok(json!({
             "type": "dori_chat_send",
             "ok": true,
@@ -1221,10 +1247,12 @@ impl Core {
                         .and_then(Value::as_str)
                         .map(str::to_string);
                     let message_id = format!("reply-{}", out.reply_id);
+                    let mut appended_id = String::new();
                     self.ensure_dori_bot_thread();
                     if let Some(index) = self.thread_index(inbound::DORI_BOT_THREAD) {
                         let thread = &mut self.threads[index];
                         let message_id = next_unique_message_id(&thread.messages, Some(message_id));
+                        appended_id = message_id.clone();
                         thread.messages.push(Message {
                             role: "assistant".into(),
                             text: text.clone(),
@@ -1236,6 +1264,7 @@ impl Core {
                         thread.running = true;
                         thread.updated_at = now_ms();
                     }
+                    let changed_parent = parent_id.clone().unwrap_or(appended_id);
                     self.persist();
                     self.broadcast_inbound();
                     self.broadcast_event(
@@ -1249,7 +1278,7 @@ impl Core {
                             final_event["messageId"] = json!(message.id);
                         }
                     }
-                    if let Some(parent_id) = parent_id {
+                    if let Some(parent_id) = parent_id.as_deref() {
                         final_event["parentId"] = json!(parent_id);
                     }
                     self.broadcast_event(inbound::DORI_BOT_THREAD, final_event);
@@ -1264,7 +1293,7 @@ impl Core {
                         json!({ "type": "run_finished", "reason": "completed" }),
                     );
                     self.broadcast_threads();
-                    self.broadcast_dori_threads();
+                    self.broadcast_dori_threads(&[changed_parent]);
                     eprintln!(
                         "helmr-host: dori reply applied inbound={} replyId={}",
                         out.inbound_id, out.reply_id
@@ -4867,7 +4896,7 @@ fn dispatch_until_as(
                 request.get("visitedAt").and_then(Value::as_u64).unwrap_or_else(now_ms);
             let mut core = shared.lock();
             if core.mark_dori_thread_visited(parent_id, visited_at) {
-                core.broadcast_dori_threads();
+                core.broadcast_dori_threads(&[parent_id.to_string()]);
                 let read_at = core
                     .dori_thread()
                     .and_then(|thread| thread.thread_reads.get(parent_id).copied());
@@ -6840,10 +6869,11 @@ mod tests {
         assert_eq!(group["replyCount"], 2, "user reply and Dori's thread answer");
         assert_eq!(replies.len(), 2);
         assert_eq!(replies[0]["role"], "user");
-        assert_eq!(replies[0]["text"], "Thread question");
+        assert_eq!(replies[0]["id"], "msg-t1");
+        assert!(replies[0].get("text").is_none(), "thread snapshot omits reply text");
         assert_eq!(replies[1]["role"], "assistant");
-        assert_eq!(replies[1]["text"], "Thread answer");
         assert_eq!(replies[1]["at"], reply_at, "reply time is kept");
+        assert!(replies[1].get("text").is_none(), "thread snapshot omits reply text");
         assert_eq!(group["lastReplyAt"], reply_at);
         assert_eq!(
             group["unread"], 1,
@@ -6851,6 +6881,22 @@ mod tests {
         );
         assert_eq!(group["replies"][0]["parentId"], "msg-root");
         assert_eq!(group["replies"][1]["parentId"], "msg-root");
+
+        // A live thread event broadcasts only the changed parent group, never every root, and
+        // carries no reply text: per-event payload does not grow with total Dori history.
+        let (tx, rx) = mpsc::channel();
+        core.clients.push(ClientSink { id: 999, tx });
+        core.broadcast_dori_threads(&["msg-root".to_string()]);
+        let line = rx.recv_timeout(Duration::from_secs(1)).expect("thread delta broadcast");
+        let event: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(event["type"], "dori_threads_changed");
+        let delta = event["threads"].as_array().unwrap();
+        assert_eq!(delta.len(), 1, "only the changed parent is broadcast, not every root");
+        assert_eq!(delta[0]["parentId"], "msg-root");
+        assert_eq!(delta[0]["replyCount"], 2);
+        assert!(delta[0]["replies"][0].get("text").is_none(), "delta omits reply text");
+        assert!(rx.try_recv().is_err(), "one delta per broadcast");
+        core.clients.retain(|client| client.id != 999);
 
         // The main DM timeline's unread and last-reply stay root-level; thread replies show on
         // their parent thread instead of double-counting the DM badge.
@@ -6900,8 +6946,10 @@ mod tests {
             .unwrap();
         assert_eq!(reopened_group["replyCount"], 2, "reply relation survives a restart");
         assert_eq!(reopened_group["lastReplyAt"], reply_at);
-        assert_eq!(reopened_group["replies"][0]["text"], "Thread question");
-        assert_eq!(reopened_group["replies"][1]["text"], "Thread answer");
+        assert_eq!(reopened_group["replies"][0]["role"], "user");
+        assert_eq!(reopened_group["replies"][1]["role"], "assistant");
+        assert_eq!(reopened_group["replies"][1]["at"], reply_at);
+        assert!(reopened_group["replies"][0].get("text").is_none());
         let disk: Value =
             serde_json::from_slice(&std::fs::read(state_dir.join("threads.json")).unwrap())
                 .unwrap();

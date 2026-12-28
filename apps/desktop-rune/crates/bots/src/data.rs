@@ -79,6 +79,8 @@ pub struct Chat {
     pub open_thread: Option<Id>,
     /// Draft text of the thread panel's reply composer.
     pub thread_draft: TextEdit,
+    /// Unsent drafts kept per parent item across closing and reopening a thread.
+    pub thread_drafts: HashMap<Id, TextEdit>,
     /// Monotonic counter for locally generated thread reply message ids.
     pub thread_seq: u64,
     pub inbound: Vec<InboundItem>,
@@ -433,6 +435,7 @@ pub fn sync_chat(app: &mut App, tx: &mut Tx) {
         threads: Vec::new(),
         open_thread: None,
         thread_draft: TextEdit::default(),
+        thread_drafts: HashMap::new(),
         thread_seq: 0,
         inbound: Vec::new(),
         inbound_selected: None,
@@ -499,7 +502,8 @@ fn follow_in_chat(app: &mut App, method: &'static str) {
                         }
                     }
                     "bots.subscribeThreads" => {
-                        chat.threads = read_list(&mut value, "threads");
+                        let incoming = read_list(&mut value, "threads");
+                        crate::threads::merge_threads(&mut chat.threads, incoming);
                         // A reply arriving in the thread panel on screen is read at once.
                         visit_thread = chat.open_thread.as_ref().and_then(|item_id| {
                             chat.threads

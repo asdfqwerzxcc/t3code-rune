@@ -8,6 +8,7 @@ use t3_timeline_user::{Media, Source};
 use t3_ui::{Button, ButtonKind, ButtonSize, Icon, copy_button, font, icon, motion};
 
 use crate::data::Chat;
+use crate::model::BotThread;
 use crate::reply::{self, Quote, Reply};
 use crate::rows::{self, Bubble, ThreadInfo};
 use crate::{chat, composer, files, reactions, rules};
@@ -97,10 +98,10 @@ fn theirs(app: &App, cx: &mut Cx<App>, chat: &Chat, item: &Item, bubble: &Bubble
         },
     );
     let mut buttons = vec![react];
-    if !words.text.trim().is_empty() {
+    if !words.text.trim().is_empty() && quote_enabled(bubble) {
         buttons.push(reply_button(app, chat, bubble, words.text));
     }
-    if !bubble.in_thread {
+    if thread_action_available(&chat.threads, bubble) {
         buttons.push(thread_button(app, bubble));
     }
     let actions = actions(app, &key, said_at, buttons, words.text);
@@ -133,11 +134,11 @@ fn mine(app: &App, chat: &Chat, item: &Item, bubble: &Bubble) -> El {
     let tapback = reactions::tapback(app, chat, &message.message_id, true, &key);
     let gap =
         if bubble.joins_below { 4.0 } else { 12.0 } + if tapback.is_some() { 12.0 } else { 0.0 };
-    let mut buttons: Vec<Button> = (!said.trim().is_empty())
+    let mut buttons: Vec<Button> = (quote_enabled(bubble) && !said.trim().is_empty())
         .then(|| reply_button(app, chat, bubble, &said))
         .into_iter()
         .collect();
-    if !bubble.in_thread {
+    if thread_action_available(&chat.threads, bubble) {
         buttons.push(thread_button(app, bubble));
     }
     let actions = actions(app, &key, said_at, buttons, &said);
@@ -176,6 +177,17 @@ fn mine(app: &App, chat: &Chat, item: &Item, bubble: &Bubble) -> El {
         .child(entrance(line, said_at, true))
         .children(footer)
         .children(seen)
+}
+
+/// The thread action needs thread data for this message (present only on HelmR after its snapshot
+/// loads), so non-HelmR bot chats never show a dead control.
+pub fn thread_action_available(threads: &[BotThread], bubble: &Bubble) -> bool {
+    !bubble.in_thread && rows::thread_group(threads, &bubble.item, &bubble.message).is_some()
+}
+
+/// Quote-reply targets a row in the main timeline; a thread reply has no main row to reveal.
+pub fn quote_enabled(bubble: &Bubble) -> bool {
+    !bubble.in_thread
 }
 
 /// Opens the message's thread panel beside the chat.
@@ -441,4 +453,50 @@ fn file_chip(app: &App, source: Source, name: &str, bytes: u64) -> El {
         .child(icon(Icon::FileText, 14.0).color(c.text_muted))
         .child(text(name).font(font::ROW).color(c.text).truncate().shrink())
         .child(text(tr(app).bytes(bytes)).font(font::SMALL).color(c.text_muted))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn group(parent: &str, item: &str, message: &str) -> BotThread {
+        BotThread {
+            parent_id: parent.into(),
+            parent_item_id: item.into(),
+            parent_message_id: message.into(),
+            ..BotThread::default()
+        }
+    }
+
+    fn bubble(item: &str, in_thread: bool) -> Bubble {
+        Bubble {
+            item: item.into(),
+            message: format!("m-{item}").into(),
+            in_thread,
+            ..Bubble::default()
+        }
+    }
+
+    #[test]
+    fn thread_action_is_hidden_without_thread_data_and_inside_a_thread() {
+        let main = bubble("i-1", false);
+        assert!(!thread_action_available(&[], &main), "no thread data means no dead action");
+        let threads = vec![group("host-1", "i-1", "m-i-1")];
+        assert!(thread_action_available(&threads, &main), "thread data shows Reply in thread");
+        assert!(
+            !thread_action_available(&threads, &bubble("i-1", true)),
+            "replies inside the panel do not nest"
+        );
+        assert!(!thread_action_available(&threads, &bubble("i-other", false)));
+        assert!(thread_action_available(
+            &threads,
+            &Bubble { item: "i-2".into(), message: "m-i-1".into(), ..Bubble::default() }
+        ));
+    }
+
+    #[test]
+    fn quote_reply_is_disabled_inside_thread_panel() {
+        assert!(quote_enabled(&bubble("i-1", false)));
+        assert!(!quote_enabled(&bubble("i-1", true)));
+    }
 }

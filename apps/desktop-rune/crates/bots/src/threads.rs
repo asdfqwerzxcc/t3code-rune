@@ -1,6 +1,8 @@
 //! Message threads in the Dori DM: the reply-in-thread panel beside the chat, reading a thread
 //! when it is opened, and sending replies through the host reply pipeline.
 
+use std::collections::HashMap;
+
 use serde_json::json;
 
 use rune::{Cx, El, ScrollSpec, Tx, col, el, row, text};
@@ -23,6 +25,47 @@ pub fn group<'a>(chat: &'a Chat, item_id: &Id) -> Option<&'a BotThread> {
     chat.threads.iter().find(|group| group.parent_item_id == *item_id)
 }
 
+/// Merges initial thread data or a per-parent delta into the chat's thread list.
+pub fn merge_threads(current: &mut Vec<BotThread>, incoming: Vec<BotThread>) {
+    for group in incoming {
+        match current.iter_mut().find(|existing| existing.parent_id == group.parent_id) {
+            Some(existing) => *existing = group,
+            None => current.push(group),
+        }
+    }
+}
+
+fn remember_draft(
+    drafts: &mut HashMap<Id, rune::TextEdit>,
+    open: Option<&Id>,
+    draft: &rune::TextEdit,
+) {
+    let Some(item) = open else { return };
+    if draft.text.trim().is_empty() {
+        drafts.remove(item);
+    } else {
+        drafts.insert(item.clone(), draft.clone());
+    }
+}
+
+fn draft_for(drafts: &HashMap<Id, rune::TextEdit>, item: &Id) -> rune::TextEdit {
+    drafts.get(item).cloned().unwrap_or_default()
+}
+
+/// A failed send returns the words to the thread that was sent to, never to whichever thread
+/// happens to be open when the error arrives. Returns the words to show in the active field only
+/// when that thread is still the open one.
+fn restore_failed_draft(
+    drafts: &mut HashMap<Id, rune::TextEdit>,
+    open: Option<&Id>,
+    item: &Id,
+    words: &str,
+) -> Option<rune::TextEdit> {
+    let draft = rune::TextEdit::new(words);
+    drafts.insert(item.clone(), draft.clone());
+    (open == Some(item)).then_some(draft)
+}
+
 /// Opens the docked thread panel for a parent message and marks the thread read.
 pub fn open(app: &mut App, tx: &mut Tx, item_id: &Id) {
     let target = {
@@ -30,8 +73,10 @@ pub fn open(app: &mut App, tx: &mut Tx, item_id: &Id) {
         if chat.open_thread.as_ref() == Some(item_id) {
             return;
         }
+        let previous = chat.open_thread.clone();
+        remember_draft(&mut chat.thread_drafts, previous.as_ref(), &chat.thread_draft);
         chat.open_thread = Some(item_id.clone());
-        chat.thread_draft = rune::TextEdit::default();
+        chat.thread_draft = draft_for(&chat.thread_drafts, item_id);
         chat.revision += 1;
         group(chat, item_id).map(|group| (chat.at.clone(), group.parent_id.clone()))
     };
@@ -41,10 +86,13 @@ pub fn open(app: &mut App, tx: &mut Tx, item_id: &Id) {
     }
 }
 
-/// Closes the thread panel; the main DM timeline is unchanged.
+/// Closes the thread panel; the draft stays with its thread for the next open.
 pub fn close(app: &mut App, tx: &mut Tx) {
     if let Some(chat) = &mut state(app).chat {
+        let previous = chat.open_thread.clone();
+        remember_draft(&mut chat.thread_drafts, previous.as_ref(), &chat.thread_draft);
         chat.open_thread = None;
+        chat.thread_draft = rune::TextEdit::default();
         chat.revision += 1;
         tx.animated();
     }
@@ -78,11 +126,12 @@ fn send(app: &mut App, tx: &mut Tx) {
         chat.thread_seq += 1;
         let message_id = format!("thread-{}-{}", t3_store::Timestamp::now().0, chat.thread_seq);
         chat.thread_draft = rune::TextEdit::default();
+        chat.thread_drafts.remove(&item_id);
         chat.revision += 1;
         tx.animated();
-        (chat.at.clone(), parent_id, words, message_id)
+        (chat.at.clone(), item_id, parent_id, words, message_id)
     };
-    let (at, parent_id, words, message_id) = target;
+    let (at, item_id, parent_id, words, message_id) = target;
     let environment = at.environment.clone();
     let payload = json!({
         "botId": at.bot,
@@ -92,10 +141,17 @@ fn send(app: &mut App, tx: &mut Tx) {
     });
     app.call(&environment, "bots.threadReply", payload, move |app, tx, answer| {
         if let Err(error) = answer {
-            // A failed send keeps the user's words: put them back if they did not type since.
             if let Some(chat) = state(app).chat.as_mut().filter(|chat| chat.at == at) {
-                if chat.thread_draft.text.trim().is_empty() {
-                    chat.thread_draft = rune::TextEdit::new(words);
+                let open = chat.open_thread.clone();
+                if !(open.as_ref() == Some(&item_id) && !chat.thread_draft.text.trim().is_empty())
+                    && let Some(restored) = restore_failed_draft(
+                        &mut chat.thread_drafts,
+                        open.as_ref(),
+                        &item_id,
+                        &words,
+                    )
+                {
+                    chat.thread_draft = restored;
                 }
                 chat.revision += 1;
             }
@@ -316,22 +372,22 @@ mod tests {
     use crate::model::{BotThreadReply, InboundItem};
 
     fn group(parent: &str, item: &str, unread: u64, replies: &[(&str, &str)]) -> BotThread {
-        let mut group = BotThread::default();
-        group.parent_id = parent.into();
-        group.parent_item_id = item.into();
-        group.reply_count = replies.len() as u64;
-        group.unread = unread;
-        group.last_reply_at = 500;
-        group.replies = replies
-            .iter()
-            .map(|(id, item_id)| {
-                let mut reply = BotThreadReply::default();
-                reply.id = (*id).into();
-                reply.item_id = (*item_id).into();
-                reply
-            })
-            .collect();
-        group
+        BotThread {
+            parent_id: parent.into(),
+            parent_item_id: item.into(),
+            reply_count: replies.len() as u64,
+            unread,
+            last_reply_at: 500,
+            replies: replies
+                .iter()
+                .map(|(id, item_id)| BotThreadReply {
+                    id: (*id).into(),
+                    item_id: (*item_id).into(),
+                    ..BotThreadReply::default()
+                })
+                .collect(),
+            ..BotThread::default()
+        }
     }
 
     #[test]
@@ -351,14 +407,19 @@ mod tests {
 
     #[test]
     fn thread_bridge_reports_only_this_threads_pending_or_failed_push() {
-        let mut waiting = InboundItem::default();
-        waiting.source = "helmr".into();
-        waiting.status = "seen".into();
-        waiting.parent_id = Some("p1".into());
-        waiting.dori_push_status = Some("queued".into());
-        waiting.received_at = t3_store::Timestamp(10);
-        assert_eq!(bridge_state(&[waiting.clone()], "p1"), Some(rows::BridgeState::Waiting));
-        assert_eq!(bridge_state(&[waiting.clone()], "other"), None);
+        let waiting = InboundItem {
+            source: "helmr".into(),
+            status: "seen".into(),
+            parent_id: Some("p1".into()),
+            dori_push_status: Some("queued".into()),
+            received_at: t3_store::Timestamp(10),
+            ..InboundItem::default()
+        };
+        assert_eq!(
+            bridge_state(std::slice::from_ref(&waiting), "p1"),
+            Some(rows::BridgeState::Waiting)
+        );
+        assert_eq!(bridge_state(std::slice::from_ref(&waiting), "other"), None);
 
         let mut failed = waiting.clone();
         failed.dori_push_status = Some("failed".into());
@@ -371,5 +432,55 @@ mod tests {
         let mut answered = failed;
         answered.status = "answered".into();
         assert_eq!(bridge_state(&[answered], "p1"), None);
+    }
+
+    #[test]
+    fn closing_and_reopening_a_thread_keeps_its_draft() {
+        let mut drafts = HashMap::new();
+        let a: Id = "item-a".into();
+        let b: Id = "item-b".into();
+        let active = rune::TextEdit::new("unsent reply");
+        remember_draft(&mut drafts, Some(&a), &active);
+        assert_eq!(draft_for(&drafts, &a).text, "unsent reply");
+        assert_eq!(draft_for(&drafts, &b).text, "");
+        // Closing clears the active field only; the thread's draft waits for the next open.
+        remember_draft(&mut drafts, None, &rune::TextEdit::default());
+        assert_eq!(draft_for(&drafts, &a).text, "unsent reply");
+        // Sending or emptying the draft removes the stored copy.
+        remember_draft(&mut drafts, Some(&a), &rune::TextEdit::default());
+        assert_eq!(draft_for(&drafts, &a).text, "");
+    }
+
+    #[test]
+    fn failed_send_restores_only_to_the_thread_it_was_sent_to() {
+        let mut drafts = HashMap::new();
+        let a: Id = "item-a".into();
+        let b: Id = "item-b".into();
+        drafts.insert(b.clone(), rune::TextEdit::new("other draft"));
+        let restored = restore_failed_draft(&mut drafts, Some(&b), &a, "failed words");
+        assert!(restored.is_none(), "does not overwrite the open other thread");
+        assert_eq!(drafts.get(&a).unwrap().text, "failed words");
+        assert_eq!(drafts.get(&b).unwrap().text, "other draft");
+        let restored = restore_failed_draft(&mut drafts, Some(&a), &a, "retry words");
+        assert_eq!(restored.expect("active draft restored").text, "retry words");
+        assert_eq!(drafts.get(&a).unwrap().text, "retry words");
+    }
+
+    #[test]
+    fn thread_deltas_merge_by_parent_without_losing_other_groups() {
+        let mut current =
+            vec![group("p1", "item-p1", 1, &[("r1", "item-r1")]), group("p2", "item-p2", 0, &[])];
+        let incoming = vec![
+            group("p2", "item-p2", 2, &[("r4", "item-r4"), ("r5", "item-r5")]),
+            group("p3", "item-p3", 0, &[]),
+        ];
+        merge_threads(&mut current, incoming);
+        assert_eq!(current.len(), 3);
+        assert_eq!(current.iter().find(|g| g.parent_id == "p1".into()).unwrap().reply_count, 1);
+        assert_eq!(current.iter().find(|g| g.parent_id == "p2".into()).unwrap().reply_count, 2);
+        assert_eq!(
+            current.iter().find(|g| g.parent_id == "p3".into()).unwrap().parent_item_id,
+            "item-p3".into()
+        );
     }
 }

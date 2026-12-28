@@ -157,7 +157,6 @@ records! {
         message_id: Id,
         parent_id: Id,
         role: Id,
-        text: String,
         at: u64,
     }
     BotRun {
