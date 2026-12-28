@@ -57,16 +57,12 @@ are read-only), per the brief's dropped write-mutation scope.
   GitLab `/approvals` boolean is authoritative so a partial approval
   (`approved: false` with approvers) reports `REVIEW_REQUIRED`, not `APPROVED`
   (`gitlab::tests::partial_approval_reports_review_required`); a self-hosted GitLab URL
-  Withheld GitLab files are served when the diff route receives a path-bearing request:
-  the host extracts that file's real unified-diff section from GitLab's
-  `merge_requests/:iid/raw_diffs` and preserves modified, renamed, and deleted semantics
-  (`withheld_path_diff_serves_real_raw_diff_section_for_modified_file`,
-  `withheld_path_diff_preserves_rename_and_delete_semantics`); commit-level and binary
-  withheld reads return explicit `unsupported-change` errors
-  (`withheld_path_diff_rejects_unrepresentable_commit_and_binary_cases`). The diff page
-  advertises `withheldFilesReadable` only for merge-request pages, not commit pages
-  (`diff_page_advertises_withheld_readability_only_for_merge_request_pages`), and the
-  shim honors that host field. Forge workers only hold a shared
+  Withheld-file expansion is trimmed from PR #10 and moved to follow-up backlog
+  helmr-glab-withheld-diff: the host keeps normal paginated MR diffs, commit-scoped diffs,
+  truncation, and withheld markers, but the path-bearing expansion request, raw_diffs
+  parser, and `withheldFilesReadable: true` advertisement are removed. The shim always
+  reports `withheldFilesReadable: false` and drops a stray path field
+  (`tests::diff_pages_do_not_advertise_withheld_file_expansion`). Forge workers only hold a shared
   optional sender, so shutdown closes the writer channel without waiting on them
   (`connection_output_closes_without_waiting_for_forge_worker`). Inner list/detail
   resolution receives the outer operation deadline instead of a fresh budget
@@ -146,9 +142,9 @@ are read-only), per the brief's dropped write-mutation scope.
   queries fetch the unsearched page and the host narrows title/description/iid
   (`short_merge_request_queries_are_narrowed_locally`,
   `short_issue_queries_are_narrowed_locally`). For GitLab diffs the shim advertises
-  `withheldFilesReadable: true` because the host serves withheld files through
-  `pullRequests.diffFileContents`; GitHub keeps its pre-existing false behaviour
-  (`tests::gitlab_diff_advertises_withheld_file_reads_without_changing_github`).
+  `withheldFilesReadable: false` for GitLab and GitHub; withheld-file expansion is deferred
+  to follow-up backlog helmr-glab-withheld-diff
+  (`tests::diff_pages_do_not_advertise_withheld_file_expansion`).
   `head_pipeline` remains the only GitLab check ported; stage/job/downstream
   pipeline checks are a documented scope limitation (carried in the PR body, lead-owned).
   Sixteenth gate-review fixes: explicit host/provider resolution keeps single-item requests
@@ -172,9 +168,8 @@ are read-only), per the brief's dropped write-mutation scope.
   requests run on a fixed worker pool with a bounded queue
   (`tests::forge_pool_bounds_workers_and_rejects_when_the_queue_is_full`).
   Seventeenth gate-review fixes: exact number queries use `iids[]` server-side rather
-  than scanning at most 1,000 rows; withheld expansion serves real `raw_diffs`
-  sections for modified/renamed/deleted files with explicit unsupported errors and
-  page-aware readability advertisement; remote parsing accepts uppercase schemes and
+  than scanning at most 1,000 rows; withheld expansion (later trimmed to follow-up backlog
+  helmr-glab-withheld-diff); remote parsing accepts uppercase schemes and
   arbitrary `user@` scp-like URLs; auth status parsing matches both host and API host.
   Eighteenth gate-review fixes: Rune `pr-list` decodes `viewerReviewRequested` as
   `Option<bool>` plus `reviewStateUnavailable`, renders an unavailable review state
@@ -182,10 +177,8 @@ are read-only), per the brief's dropped write-mutation scope.
   (`t3-pr-list model::tests::degraded_review_state_null_keeps_the_pr_entry`);
   `pr-detail` preserves full GitLab authority including explicit ports in parsed links
   and project matching (`t3-pr-detail forge::tests::port_bearing_gitlab_link_resolves_the_port_project`);
-  the raw-diff withheld parser decodes Git C-style octal byte escapes for Unicode paths
-  and scans only the file-header block before the first `@@`
-  (`gitlab::tests::withheld_raw_diff_matches_quoted_octal_unicode_paths`,
-  `gitlab::tests::withheld_raw_diff_ignores_hunk_lines_that_look_like_file_headers`).
+  the raw-diff withheld parser (later trimmed to follow-up backlog helmr-glab-withheld-diff)
+  decoded Git C-style octal byte escapes and scanned only the file-header block.
   Nineteenth gate-review fixes: unlabelled candidate remotes get a final token-withheld
   `glab auth status --hostname <host>` probe (GITLAB_HOST for port hosts) even when old
   glab rejects `--all` (`gitlab::tests::candidate_host_probe_discovers_login_when_old_glab_rejects_all`);
@@ -203,6 +196,11 @@ are read-only), per the brief's dropped write-mutation scope.
   fork MR detail resolves distinct `source_project_id` through `projects/:id` when
   `source_project` is absent
   (`gitlab::tests::fork_mr_detail_resolves_source_project_id_when_object_is_absent`).
+  Twenty-first gate-review fixes (scope trim): removed the optional withheld-file expansion
+  advertisement/route from host and shim (normal paginated/commit diffs and withheld markers
+  remain); `list_state_from_node` treats `approved: true` as APPROVED even with empty
+  `approvedBy`
+  (`gitlab::tests::approved_true_with_empty_approvers_keeps_approved_verdict`).
 - r3 local Git served — `git_support::tests::local_git_status_diff_and_commit_work_on_a_gitlab_remote_without_any_cli`
   covers local Git status/diff/stage/commit with a GitLab remote and no GitLab CLI.
 - r3 ADE part handed-off: lead (dori) / Helmr ADE owner — **unmet here**: no ADE
@@ -225,9 +223,9 @@ Run from `apps/desktop-rune` with `cargo +1.99.1-x86_64-pc-windows-gnu`:
 - `cargo fmt --all -- --check`
 - `cargo clippy --locked -p helmr-host -p helmr-t3shim -p t3-composer-menus --all-targets --no-deps`
 
-Test counts after the twentieth gate-review fixes: helmr-host 177 passed, helmr-t3shim
-48 passed, t3-pr-list 31 passed, t3-pr-detail 9 passed; t3-composer-menus 24 passed and
-t3-pr-code 15 passed in prior runs and were unchanged this round.
+Test counts after the twenty-first gate-review fixes: helmr-host 172 passed,
+helmr-t3shim 48 passed, t3-pr-code 15 passed; t3-pr-list 31 passed, t3-pr-detail 9 passed,
+t3-composer-menus 24 passed in prior runs and were unchanged this round.
 
 ## Unverified / not tested
 
