@@ -9,11 +9,11 @@
 //! can be tested without a model call. Everything else (threads, protocol, UI) is identical.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
-use std::io::{BufRead, BufReader, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -27,6 +27,7 @@ mod git_support;
 mod github;
 mod gitlab;
 mod inbound;
+mod logger;
 mod projects;
 mod remote_status;
 mod secure_fs;
@@ -61,6 +62,7 @@ struct Options {
     dori_home: PathBuf,
     dori_bin: String,
     dori_bridge_target: Option<String>,
+    dori_send_timeout: Duration,
     human_token: Option<String>,
     bot_tokens: Vec<(String, String)>,
 }
@@ -158,6 +160,7 @@ fn parse_args() -> Result<Options, String> {
         dori_bridge_target: std::env::var("HELMR_DORI_BRIDGE_TARGET")
             .ok()
             .filter(|value| !value.trim().is_empty()),
+        dori_send_timeout: inbound::DORI_SEND_TIMEOUT,
         human_token: std::env::var("HELMR_HOST_HUMAN_TOKEN")
             .ok()
             .filter(|value| !value.trim().is_empty()),
@@ -216,6 +219,8 @@ struct Message {
     /// The root message this message is a thread reply to; `None` for main-timeline messages.
     #[serde(default)]
     parent_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    reply_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -360,9 +365,402 @@ impl Thread {
     }
 }
 
+const CLIENT_QUEUE_MAX_ITEMS: usize = 1024;
+const CLIENT_QUEUE_MAX_BYTES: usize = 2 * 1024 * 1024;
+
+#[derive(Clone)]
+enum Outbound {
+    Line(Arc<str>),
+    TextDelta { thread_id: String, delta: String },
+    TerminalOutput { thread_id: String, terminal_id: String, data: String, sequence: u64 },
+}
+
+impl Outbound {
+    fn from_broadcast(value: &Value) -> Self {
+        let kind = value.get("type").and_then(Value::as_str);
+        if kind == Some("event")
+            && let Some(event) = value.get("event")
+            && event.get("type").and_then(Value::as_str) == Some("text_delta")
+            && let Some(delta) = event.get("delta").and_then(Value::as_str)
+            && let Some(thread_id) = value.get("threadId").and_then(Value::as_str)
+        {
+            return Self::TextDelta { thread_id: thread_id.to_string(), delta: delta.to_string() };
+        }
+        if kind == Some("terminal_event")
+            && let Some(event) = value.get("event")
+            && event.get("type").and_then(Value::as_str) == Some("output")
+            && let Some(data) = event.get("data").and_then(Value::as_str)
+            && let Some(thread_id) = value.get("threadId").and_then(Value::as_str)
+            && let Some(terminal_id) = value.get("terminalId").and_then(Value::as_str)
+        {
+            return Self::TerminalOutput {
+                thread_id: thread_id.to_string(),
+                terminal_id: terminal_id.to_string(),
+                data: data.to_string(),
+                sequence: event.get("sequence").and_then(Value::as_u64).unwrap_or(0),
+            };
+        }
+        Self::Line(Arc::from(serde_json::to_string(value).unwrap_or_default()))
+    }
+
+    fn size(&self) -> usize {
+        match self {
+            Self::Line(line) => line.len(),
+            Self::TextDelta { thread_id, delta } => thread_id.len() + delta.len() + 64,
+            Self::TerminalOutput { thread_id, terminal_id, data, .. } => {
+                thread_id.len() + terminal_id.len() + data.len() + 96
+            }
+        }
+    }
+
+    fn can_merge(&self, other: &Self) -> bool {
+        matches!(
+            (self, other),
+            (Self::TextDelta { thread_id: a, .. }, Self::TextDelta { thread_id: b, .. }) if a == b
+        )
+    }
+
+    fn merged_extra(&self, other: &Self) -> Option<usize> {
+        match (self, other) {
+            (Self::TextDelta { thread_id: a, .. }, Self::TextDelta { thread_id: b, delta }) => {
+                (a == b).then_some(delta.len())
+            }
+            _ => None,
+        }
+    }
+
+    fn merge_from(&mut self, other: &Self) {
+        if let (Self::TextDelta { delta, .. }, Self::TextDelta { delta: next, .. }) = (self, other)
+        {
+            delta.push_str(next);
+        }
+    }
+
+    fn encode(&self) -> String {
+        match self {
+            Self::Line(line) => line.to_string(),
+            Self::TextDelta { thread_id, delta } => serde_json::to_string(&json!({
+                "type": "event",
+                "threadId": thread_id,
+                "event": { "type": "text_delta", "delta": delta },
+            }))
+            .unwrap_or_default(),
+            Self::TerminalOutput { thread_id, terminal_id, data, sequence } => {
+                serde_json::to_string(&json!({
+                    "type": "terminal_event",
+                    "threadId": thread_id,
+                    "terminalId": terminal_id,
+                    "event": { "type": "output", "data": data, "sequence": sequence },
+                }))
+                .unwrap_or_default()
+            }
+        }
+    }
+}
+
+struct ClientQueue {
+    state: Mutex<ClientQueueState>,
+    ready: Condvar,
+    senders: AtomicUsize,
+    shutdown: Mutex<Option<TcpStream>>,
+}
+
+#[derive(Clone)]
+struct QueuedOutbound {
+    item: Outbound,
+    direct: bool,
+}
+
+struct ClientQueueState {
+    items: VecDeque<QueuedOutbound>,
+    bytes: usize,
+    oversized_bytes: usize,
+    closed: bool,
+}
+
+impl ClientQueueState {
+    fn account_removed(&mut self, size: usize) {
+        self.bytes = self.bytes.saturating_sub(size);
+        if size > CLIENT_QUEUE_MAX_BYTES {
+            self.oversized_bytes = self.oversized_bytes.saturating_sub(size);
+        }
+    }
+
+    fn pop_merged(&mut self) -> Option<Outbound> {
+        let mut current = self.items.pop_front()?;
+        let current_size = current.item.size();
+        self.account_removed(current_size);
+        while let Some(next) = self.items.front() {
+            if current.direct
+                || next.direct
+                || current_size > CLIENT_QUEUE_MAX_BYTES
+                || next.item.size() > CLIENT_QUEUE_MAX_BYTES
+                || !current.item.can_merge(&next.item)
+            {
+                break;
+            }
+            let Some(next) = self.items.pop_front() else { break };
+            self.account_removed(next.item.size());
+            current.item.merge_from(&next.item);
+        }
+        Some(current.item)
+    }
+
+    fn push_direct(&mut self, item: Outbound) {
+        let item_size = item.size();
+        let item_oversized = item_size > CLIENT_QUEUE_MAX_BYTES;
+        if item_oversized && self.oversized_bytes == 0 {
+            self.bytes = self.bytes.saturating_add(item_size);
+            self.oversized_bytes = item_size;
+            self.items.push_back(QueuedOutbound { item, direct: true });
+            return;
+        }
+        loop {
+            let backlog_bytes = self.bytes.saturating_sub(self.oversized_bytes);
+            let over_bounds = self.items.len() >= CLIENT_QUEUE_MAX_ITEMS
+                || backlog_bytes.saturating_add(item_size) > CLIENT_QUEUE_MAX_BYTES;
+            if !over_bounds {
+                break;
+            }
+            let Some(position) = self.items.iter().position(|entry| !entry.direct) else {
+                break;
+            };
+            let Some(removed) = self.items.remove(position) else { break };
+            self.account_removed(removed.item.size());
+        }
+        self.bytes = self.bytes.saturating_add(item_size);
+        if item_oversized {
+            self.oversized_bytes = self.oversized_bytes.saturating_add(item_size);
+        }
+        self.items.push_back(QueuedOutbound { item, direct: true });
+    }
+
+    fn push_broadcast(&mut self, item: Outbound) -> bool {
+        let item_size = item.size();
+        let item_oversized = item_size > CLIENT_QUEUE_MAX_BYTES;
+        if item_oversized && self.oversized_bytes == 0 {
+            self.bytes = self.bytes.saturating_add(item_size);
+            self.oversized_bytes = item_size;
+            self.items.push_back(QueuedOutbound { item, direct: false });
+            return true;
+        }
+        let backlog_bytes = self.bytes.saturating_sub(self.oversized_bytes);
+        let over_bounds = self.items.len() >= CLIENT_QUEUE_MAX_ITEMS
+            || backlog_bytes.saturating_add(item_size) > CLIENT_QUEUE_MAX_BYTES;
+        if over_bounds {
+            let last_oversized =
+                self.items.back().is_some_and(|last| last.item.size() > CLIENT_QUEUE_MAX_BYTES);
+            let can_merge = !item_oversized
+                && !last_oversized
+                && self.items.back().is_some_and(|last| {
+                    !last.direct
+                        && last.item.merged_extra(&item).is_some_and(|extra| {
+                            backlog_bytes.saturating_add(extra) <= CLIENT_QUEUE_MAX_BYTES
+                        })
+                });
+            if can_merge {
+                let Some(last) = self.items.back_mut() else { return false };
+                let before = last.item.size();
+                last.item.merge_from(&item);
+                let after = last.item.size();
+                self.bytes = self.bytes.saturating_sub(before).saturating_add(after);
+                return true;
+            }
+            return false;
+        }
+        self.bytes = self.bytes.saturating_add(item_size);
+        if item_oversized {
+            self.oversized_bytes = self.oversized_bytes.saturating_add(item_size);
+        }
+        self.items.push_back(QueuedOutbound { item, direct: false });
+        true
+    }
+}
+
+impl ClientQueue {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(ClientQueueState {
+                items: VecDeque::new(),
+                bytes: 0,
+                oversized_bytes: 0,
+                closed: false,
+            }),
+            ready: Condvar::new(),
+            senders: AtomicUsize::new(1),
+            shutdown: Mutex::new(None),
+        })
+    }
+
+    fn is_closed(&self) -> bool {
+        self.state.lock().unwrap_or_else(|p| p.into_inner()).closed
+    }
+
+    fn set_shutdown_stream(&self, stream: TcpStream) {
+        *self.shutdown.lock().unwrap_or_else(|p| p.into_inner()) = Some(stream);
+    }
+
+    fn shutdown_socket(&self) {
+        let stream = self.shutdown.lock().unwrap_or_else(|p| p.into_inner()).take();
+        if let Some(stream) = stream {
+            let _ = stream.shutdown(Shutdown::Both);
+        }
+    }
+
+    fn push(&self, item: Outbound, direct: bool) -> bool {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.closed {
+            drop(state);
+            self.shutdown_socket();
+            return false;
+        }
+        let accepted = if direct {
+            state.push_direct(item);
+            true
+        } else {
+            state.push_broadcast(item)
+        };
+        if accepted {
+            self.ready.notify_one();
+        }
+        accepted
+    }
+
+    fn close(&self) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.closed = true;
+        self.ready.notify_all();
+    }
+
+    fn recv_batch(&self) -> Option<Vec<String>> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if !state.items.is_empty() {
+                break;
+            }
+            if state.closed {
+                return None;
+            }
+            state = self.ready.wait(state).unwrap_or_else(|p| p.into_inner());
+        }
+        let mut batch = Vec::new();
+        while batch.len() < 64 {
+            let Some(item) = state.pop_merged() else { break };
+            batch.push(item);
+        }
+        drop(state);
+        Some(batch.iter().map(Outbound::encode).collect())
+    }
+}
+
+struct ClientSender {
+    queue: Arc<ClientQueue>,
+}
+
+impl Clone for ClientSender {
+    fn clone(&self) -> Self {
+        self.queue.senders.fetch_add(1, Ordering::SeqCst);
+        Self { queue: Arc::clone(&self.queue) }
+    }
+}
+
+impl Drop for ClientSender {
+    fn drop(&mut self) {
+        if self.queue.senders.fetch_sub(1, Ordering::SeqCst) == 1 {
+            self.queue.close();
+        }
+    }
+}
+
+impl ClientSender {
+    fn channel() -> (Self, ClientReceiver) {
+        let queue = ClientQueue::new();
+        (Self { queue: Arc::clone(&queue) }, ClientReceiver { queue })
+    }
+
+    fn push(&self, item: Outbound) -> bool {
+        self.queue.push(item, false)
+    }
+
+    fn is_closed(&self) -> bool {
+        self.queue.is_closed()
+    }
+
+    fn set_shutdown_stream(&self, stream: TcpStream) {
+        self.queue.set_shutdown_stream(stream);
+    }
+
+    #[cfg(test)]
+    fn send_line(&self, line: String) -> bool {
+        self.queue.push(Outbound::Line(Arc::from(line)), false)
+    }
+
+    fn send_response(&self, line: String) -> bool {
+        self.queue.push(Outbound::Line(Arc::from(line)), true)
+    }
+
+    #[cfg(test)]
+    fn pending(&self) -> (usize, usize) {
+        let state = self.queue.state.lock().unwrap_or_else(|p| p.into_inner());
+        (state.items.len(), state.bytes)
+    }
+}
+
+struct ClientReceiver {
+    queue: Arc<ClientQueue>,
+}
+
+impl Drop for ClientReceiver {
+    fn drop(&mut self) {
+        self.queue.close();
+    }
+}
+
+impl ClientReceiver {
+    fn recv_batch(&self) -> Option<Vec<String>> {
+        self.queue.recv_batch()
+    }
+
+    fn shutdown_socket(&self) {
+        self.queue.shutdown_socket();
+    }
+
+    #[cfg(test)]
+    fn recv_timeout(&self, timeout: Duration) -> Option<String> {
+        let deadline = Instant::now() + timeout;
+        let mut state = self.queue.state.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if !state.items.is_empty() {
+                break;
+            }
+            if state.closed {
+                return None;
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (next, result) =
+                self.queue.ready.wait_timeout(state, remaining).unwrap_or_else(|p| p.into_inner());
+            state = next;
+            if result.timed_out() && state.items.is_empty() {
+                return None;
+            }
+        }
+        state.pop_merged().map(|item| item.encode())
+    }
+
+    #[cfg(test)]
+    fn try_recv(&self) -> Result<String, ()> {
+        let mut state = self.queue.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.pop_merged().map(|item| item.encode()).ok_or(())
+    }
+}
+
 struct ClientSink {
     id: u64,
-    tx: mpsc::Sender<String>,
+    tx: ClientSender,
     human: Arc<AtomicBool>,
 }
 
@@ -408,6 +806,105 @@ struct PendingPrompt {
     target_preset: String,
 }
 
+enum DoriChatStart {
+    Immediate(Value),
+    Ready(PreparedDoriChatSend),
+}
+
+struct PreparedDoriChatSend {
+    inbound_id: String,
+    message_id: Option<String>,
+    parent_id: Option<String>,
+    target: Option<String>,
+    text: String,
+    plan: Result<inbound::DoriSendPlan, String>,
+}
+
+impl PreparedDoriChatSend {
+    fn pending_response(&self) -> Value {
+        json!({
+            "type": "dori_chat_send",
+            "ok": true,
+            "duplicate": false,
+            "inboundId": self.inbound_id.clone(),
+            "originMessageId": self.message_id.clone(),
+            "parentId": self.parent_id.clone(),
+            "reply": "Sending to Dori…",
+            "status": "pending",
+            "target": self.target.clone(),
+        })
+    }
+}
+
+#[derive(Clone)]
+struct DoriPushJob {
+    id: String,
+    plan: Result<inbound::DoriSendPlan, String>,
+}
+
+struct DoriPushResult {
+    id: String,
+    route: Result<inbound::DoriRoute, String>,
+}
+
+#[derive(Clone)]
+struct DoriRetryBatch {
+    jobs: Vec<DoriPushJob>,
+    now: u64,
+    changed: bool,
+}
+
+struct PreparedDoriAnswer {
+    id: String,
+    clean: String,
+    action: String,
+    plan: inbound::DoriSendPlan,
+    response: Value,
+}
+
+const DORI_SEND_MAX_WORKERS: usize = 4;
+
+struct DoriSendSlots {
+    active: AtomicUsize,
+}
+
+impl DoriSendSlots {
+    fn new() -> Arc<Self> {
+        Arc::new(Self { active: AtomicUsize::new(0) })
+    }
+
+    fn try_acquire(self: &Arc<Self>) -> Option<DoriSendPermit> {
+        loop {
+            let current = self.active.load(Ordering::Acquire);
+            if current >= DORI_SEND_MAX_WORKERS {
+                return None;
+            }
+            if self
+                .active
+                .compare_exchange_weak(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some(DoriSendPermit { slots: Arc::clone(self) });
+            }
+        }
+    }
+}
+
+struct DoriSendPermit {
+    slots: Arc<DoriSendSlots>,
+}
+
+impl Drop for DoriSendPermit {
+    fn drop(&mut self) {
+        self.slots.active.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
+enum AnswerInboundStart {
+    Done(Value),
+    SendDori(Box<PreparedDoriAnswer>),
+}
+
 struct Core {
     opts: Options,
     project_root: PathBuf,
@@ -430,6 +927,9 @@ struct Core {
     current_assistant: bool,
     clients: Vec<ClientSink>,
     next_client_id: u64,
+    log_events: bool,
+    outbox_threads_pending: bool,
+    dori_sends_pending: usize,
     engine: &'static str,
     omo: Option<OmoProc>,
     omo_agent_prepared: bool,
@@ -689,6 +1189,9 @@ impl Core {
             current_assistant: false,
             clients: Vec::new(),
             next_client_id: 1,
+            log_events: logger::event_line_enabled(),
+            outbox_threads_pending: false,
+            dori_sends_pending: 0,
             engine,
             omo: None,
             omo_agent_prepared: false,
@@ -928,6 +1431,7 @@ impl Core {
                         at: now,
                         id: String::new(),
                         parent_id: None,
+                        reply_id: None,
                     },
                 );
                 changed = true;
@@ -950,6 +1454,7 @@ impl Core {
                 at: now,
                 id: format!("{}-seed", inbound::DORI_BOT_THREAD),
                 parent_id: None,
+                reply_id: None,
             }],
             running: false,
             archived_at: None,
@@ -1106,6 +1611,7 @@ impl Core {
     /// plus the real dori CLI lead push). The honest delivery state lives on the inbound row, so
     /// the chat shows only the user's message and Dori's replies. Duplicate sends are idempotent:
     /// they add no user message, no second push and no extra chat bubbles.
+    #[cfg(test)]
     fn dori_chat_send(&mut self, text: &str, message_id: Option<&str>) -> Result<Value, String> {
         self.dori_chat_send_in_thread(text, message_id, None)
     }
@@ -1113,6 +1619,7 @@ impl Core {
     /// Sends a reply into the thread under `parent_id` of the Dori chat. Same inbound/reply
     /// pipeline and idempotency as a main-timeline send, but the user message and Dori's answer
     /// carry `parent_id` and stay out of the main timeline.
+    #[cfg(test)]
     fn dori_thread_send(
         &mut self,
         parent_id: &str,
@@ -1122,12 +1629,29 @@ impl Core {
         self.dori_chat_send_in_thread(text, message_id, Some(parent_id))
     }
 
+    #[cfg(test)]
     fn dori_chat_send_in_thread(
         &mut self,
         text: &str,
         message_id: Option<&str>,
         parent_id: Option<&str>,
     ) -> Result<Value, String> {
+        match self.start_dori_chat_send_in_thread(text, message_id, parent_id)? {
+            DoriChatStart::Immediate(value) => Ok(value),
+            DoriChatStart::Ready(prepared) => {
+                let result =
+                    prepared.plan.as_ref().map(|plan| plan.execute()).map_err(|e| e.clone());
+                Ok(self.finish_dori_chat_send(prepared, result))
+            }
+        }
+    }
+
+    fn start_dori_chat_send_in_thread(
+        &mut self,
+        text: &str,
+        message_id: Option<&str>,
+        parent_id: Option<&str>,
+    ) -> Result<DoriChatStart, String> {
         let raw = text.trim();
         if raw.is_empty() {
             return Err("the message is empty".into());
@@ -1158,7 +1682,7 @@ impl Core {
         let target = self.inbound.effective_target();
         if duplicate {
             let (status, status_msg) = dori_duplicate_status(&record);
-            return Ok(json!({
+            return Ok(DoriChatStart::Immediate(json!({
                 "type": "dori_chat_send",
                 "ok": true,
                 "duplicate": true,
@@ -1168,7 +1692,7 @@ impl Core {
                 "reply": status_msg,
                 "status": status,
                 "target": target,
-            }));
+            })));
         }
         self.ensure_dori_bot_thread();
         let index = self.thread_index(inbound::DORI_BOT_THREAD).ok_or("Dori thread is missing")?;
@@ -1185,6 +1709,7 @@ impl Core {
                 at: now,
                 id,
                 parent_id: parent_id.map(str::to_string),
+                reply_id: None,
             });
             if let Some(parent_id) = parent_id {
                 // The user is in the thread as they write, so their own reply is already read.
@@ -1205,38 +1730,40 @@ impl Core {
         self.broadcast_event(inbound::DORI_BOT_THREAD, json!({ "type": "run_started" }));
         self.broadcast_threads();
         self.broadcast_dori_threads(&[changed_parent]);
-        let status: String;
-        let mut error: Option<String> = None;
-        let helper = self.inbound.ensure_reply_helper();
-        let written = match helper {
-            Ok(helper) => match self.inbound.write_dori_inbound(&record) {
-                Ok(path) => self
-                    .inbound
-                    .dori_push_payload(&record, &path, &helper)
-                    .map(|payload| self.inbound.push_helmr_inbound(&payload)),
-                Err(error) => Err(error),
-            },
-            Err(error) => Err(error),
-        };
-        let status_msg = match written {
+        let plan = self.inbound.plan_dori_push(&record, self.opts.dori_send_timeout);
+        self.dori_sends_pending += 1;
+        Ok(DoriChatStart::Ready(PreparedDoriChatSend {
+            inbound_id,
+            message_id: message_id.map(str::to_string),
+            parent_id: parent_id.map(str::to_string),
+            target,
+            text,
+            plan,
+        }))
+    }
+
+    fn finish_dori_chat_send(
+        &mut self,
+        prepared: PreparedDoriChatSend,
+        result: Result<inbound::DoriRoute, String>,
+    ) -> Value {
+        let PreparedDoriChatSend { inbound_id, message_id, parent_id, target, text, plan: _ } =
+            prepared;
+        let (status, error, status_msg) = match result {
             Ok(inbound::DoriRoute::Delivered) => {
-                status = "delivered".into();
-                "Sent to Dori".to_string()
+                ("delivered".to_string(), None, "Sent to Dori".to_string())
             }
             Ok(inbound::DoriRoute::Queued) => {
-                status = "queued".into();
-                "Waiting for Dori…".to_string()
+                ("queued".to_string(), None, "Waiting for Dori…".to_string())
             }
             Ok(inbound::DoriRoute::Failed(why)) => {
-                status = "failed".into();
-                error = Some(why.clone());
-                format!("Could not send to Dori: {why}")
+                ("failed".to_string(), Some(why.clone()), format!("Could not send to Dori: {why}"))
             }
-            Err(why) => {
-                status = "failed".into();
-                error = Some(why.clone());
-                format!("Could not prepare HelmR inbound: {why}")
-            }
+            Err(why) => (
+                "failed".to_string(),
+                Some(why.clone()),
+                format!("Could not prepare HelmR inbound: {why}"),
+            ),
         };
         let _ = self.inbound.set_push_status(&inbound_id, &status, error.as_deref());
         if status == "failed" {
@@ -1255,41 +1782,64 @@ impl Core {
             "status": status,
             "error": error,
         }));
+        self.dori_sends_pending = self.dori_sends_pending.saturating_sub(1);
+        let sends_pending = self.dori_sends_pending > 0;
         self.broadcast_inbound();
-        {
+        if let Some(index) = self.thread_index(inbound::DORI_BOT_THREAD) {
             let thread = &mut self.threads[index];
-            thread.running = false;
+            if !sends_pending {
+                thread.running = false;
+            }
             thread.updated_at = now_ms();
         }
         self.persist();
-        self.broadcast_event(
-            inbound::DORI_BOT_THREAD,
-            json!({ "type": "run_finished", "reason": "completed" }),
-        );
+        if !sends_pending {
+            self.broadcast_event(
+                inbound::DORI_BOT_THREAD,
+                json!({ "type": "run_finished", "reason": "completed" }),
+            );
+        }
         self.broadcast_threads();
-        Ok(json!({
+        json!({
             "type": "dori_chat_send",
             "ok": true,
-            "duplicate": duplicate,
+            "duplicate": false,
             "inboundId": inbound_id,
             "originMessageId": message_id,
             "parentId": parent_id,
             "reply": status_msg,
             "status": status,
             "target": target,
-        }))
+        })
     }
 
     /// Reads the HelmR-owned reply outbox and routes new Dori replies into the bot chat/inbound.
     /// Processed reply ids persist in bot-inbound.json, so restarts and duplicate lines are safe.
+    #[cfg(test)]
     fn poll_dori_replies(&mut self) -> usize {
-        let entries = self.inbound.reply_outbox_entries();
+        let (applied, compaction) = self.poll_dori_replies_locked();
+        if let Some(compaction) = compaction
+            && compaction.run()
+        {
+            self.inbound.finish_outbox_compaction();
+        }
+        applied
+    }
+
+    #[cfg(test)]
+    fn poll_dori_replies_locked(&mut self) -> (usize, Option<inbound::OutboxCompaction>) {
+        self.poll_dori_replies_state()
+    }
+
+    fn poll_dori_replies_state(&mut self) -> (usize, Option<inbound::OutboxCompaction>) {
+        let position = self.inbound.outbox_position();
+        let entries = self.inbound.drain_reply_outbox();
         if entries.is_empty() {
-            return 0;
+            return (0, self.inbound.pending_outbox_compaction());
         }
         let mut applied = 0;
         for entry in entries {
-            match self.inbound.apply_reply_entry(&entry) {
+            match self.inbound.apply_reply_entry_deferred(&entry) {
                 Ok(None) => continue,
                 Ok(Some(out)) => {
                     if out.row.is_none() {
@@ -1306,26 +1856,34 @@ impl Core {
                         .and_then(|row| row.get("parentId"))
                         .and_then(Value::as_str)
                         .map(str::to_string);
-                    let message_id = format!("reply-{}", out.reply_id);
+                    let base_message_id = format!("reply-{}", out.reply_id);
                     let mut appended_id = String::new();
                     self.ensure_dori_bot_thread();
                     if let Some(index) = self.thread_index(inbound::DORI_BOT_THREAD) {
                         let thread = &mut self.threads[index];
-                        let message_id = next_unique_message_id(&thread.messages, Some(message_id));
-                        appended_id = message_id.clone();
-                        thread.messages.push(Message {
-                            role: "assistant".into(),
-                            text: text.clone(),
-                            input_intent: None,
-                            at: out.at,
-                            id: message_id,
-                            parent_id: parent_id.clone(),
-                        });
+                        if let Some(existing) = thread.messages.iter().find(|message| {
+                            message.reply_id.as_deref() == Some(out.reply_id.as_str())
+                                || message.id == base_message_id
+                        }) {
+                            appended_id = existing.id.clone();
+                        } else {
+                            let message_id =
+                                next_unique_message_id(&thread.messages, Some(base_message_id));
+                            appended_id = message_id.clone();
+                            thread.messages.push(Message {
+                                role: "assistant".into(),
+                                text: text.clone(),
+                                input_intent: None,
+                                at: out.at,
+                                id: message_id,
+                                parent_id: parent_id.clone(),
+                                reply_id: Some(out.reply_id.clone()),
+                            });
+                        }
                         thread.running = true;
                         thread.updated_at = now_ms();
                     }
                     let changed_parent = parent_id.clone().unwrap_or(appended_id);
-                    self.persist();
                     self.broadcast_inbound();
                     self.broadcast_event(
                         inbound::DORI_BOT_THREAD,
@@ -1342,16 +1900,20 @@ impl Core {
                         final_event["parentId"] = json!(parent_id);
                     }
                     self.broadcast_event(inbound::DORI_BOT_THREAD, final_event);
+                    let sends_pending = self.dori_sends_pending > 0;
                     if let Some(index) = self.thread_index(inbound::DORI_BOT_THREAD) {
                         let thread = &mut self.threads[index];
-                        thread.running = false;
+                        if !sends_pending {
+                            thread.running = false;
+                        }
                         thread.updated_at = now_ms();
                     }
-                    self.persist();
-                    self.broadcast_event(
-                        inbound::DORI_BOT_THREAD,
-                        json!({ "type": "run_finished", "reason": "completed" }),
-                    );
+                    if !sends_pending {
+                        self.broadcast_event(
+                            inbound::DORI_BOT_THREAD,
+                            json!({ "type": "run_finished", "reason": "completed" }),
+                        );
+                    }
                     self.broadcast_threads();
                     self.broadcast_dori_threads(&[changed_parent]);
                     eprintln!(
@@ -1363,27 +1925,47 @@ impl Core {
                 Err(error) => eprintln!("helmr-host: dori reply entry skipped: {error}"),
             }
         }
-        applied
-    }
-
-    /// Pushes a stored HelmR inbound row again, rewriting its Dori inbound record first so a
-    /// retry uses the same id, text and reply instruction as the original send.
-    fn push_existing_dori_inbound(&self, record: &Value) -> Result<inbound::DoriRoute, String> {
-        let helper = self.inbound.ensure_reply_helper()?;
-        let path = self.inbound.write_dori_inbound(record)?;
-        let payload = self.inbound.dori_push_payload(record, &path, &helper)?;
-        Ok(self.inbound.push_helmr_inbound(&payload))
+        let threads_saved = if applied > 0 || self.outbox_threads_pending {
+            let saved = self.persist();
+            self.outbox_threads_pending = !saved;
+            saved
+        } else {
+            true
+        };
+        let inbound_saved = if threads_saved { self.inbound.flush_if_dirty() } else { false };
+        if inbound_saved && threads_saved {
+            (applied, self.inbound.pending_outbox_compaction())
+        } else {
+            self.inbound.rewind_reply_outbox(position);
+            (applied, None)
+        }
     }
 
     /// Retries failed HelmR→Dori pushes whose backoff is due. A recovered push updates the row and
     /// outbound status and broadcasts inbound_changed; a still-failed push schedules the next
     /// retry or stays failed with the real reason after the last one. Returns how many recovered.
+    #[cfg(test)]
     fn retry_failed_dori_pushes(&mut self, now: u64) -> usize {
+        let Some(batch) = self.prepare_dori_retry_batch(now) else {
+            return 0;
+        };
+        let results = batch
+            .jobs
+            .iter()
+            .map(|job| DoriPushResult {
+                id: job.id.clone(),
+                route: job.plan.as_ref().map(|plan| plan.execute()).map_err(|e| e.clone()),
+            })
+            .collect();
+        self.finish_dori_retry_batch(batch, results)
+    }
+
+    fn prepare_dori_retry_batch(&mut self, now: u64) -> Option<DoriRetryBatch> {
         let due = self.inbound.due_push_retries(now);
         if due.is_empty() {
-            return 0;
+            return None;
         }
-        let mut recovered = 0usize;
+        let mut jobs = Vec::new();
         let mut changed = false;
         for record in due {
             let id = record.get("id").and_then(Value::as_str).unwrap_or("").to_string();
@@ -1396,9 +1978,29 @@ impl Core {
                 changed = true;
                 continue;
             }
-            let route = self.push_existing_dori_inbound(&record);
-            changed = true;
-            match route {
+            let plan = self.inbound.plan_dori_push(&record, self.opts.dori_send_timeout);
+            jobs.push(DoriPushJob { id, plan });
+        }
+        if jobs.is_empty() {
+            if changed {
+                self.broadcast_inbound();
+            }
+            return None;
+        }
+        Some(DoriRetryBatch { jobs, now, changed })
+    }
+
+    fn finish_dori_retry_batch(
+        &mut self,
+        batch: DoriRetryBatch,
+        results: Vec<DoriPushResult>,
+    ) -> usize {
+        let now = batch.now;
+        let changed = batch.changed || !results.is_empty();
+        let mut recovered = 0usize;
+        for result in results {
+            let id = result.id;
+            match result.route {
                 Ok(inbound::DoriRoute::Delivered) => {
                     let _ = self.inbound.set_push_status(&id, "delivered", None);
                     let _ = self.inbound.clear_push_retry(&id);
@@ -1428,43 +2030,113 @@ impl Core {
     }
 
     /// Routes an inbound answer to its original source and stores the real delivery state.
-    fn answer_inbound(&mut self, id: &str, text: &str, action: &str) -> Value {
+    fn start_answer_inbound(&mut self, id: &str, text: &str, action: &str) -> AnswerInboundStart {
         let Some(row) = self.inbound.get(id) else {
-            return json!({ "type": "inbound_reply", "ok": false, "error": format!("unknown inbound item: {id}"), });
+            return AnswerInboundStart::Done(
+                json!({ "type": "inbound_reply", "ok": false, "error": format!("unknown inbound item: {id}"), }),
+            );
         };
         let source = row.get("source").and_then(Value::as_str).unwrap_or("helmr");
         let raw_text = text.trim();
         if raw_text.is_empty() {
-            return json!({ "type": "inbound_reply", "ok": false, "error": "reply text is empty" });
+            return AnswerInboundStart::Done(
+                json!({ "type": "inbound_reply", "ok": false, "error": "reply text is empty" }),
+            );
         }
         if raw_text.chars().count() > inbound::MAX_TEXT_CHARS {
-            return json!({ "type": "inbound_reply", "ok": false, "error": format!("reply exceeds {} characters", inbound::MAX_TEXT_CHARS) });
+            return AnswerInboundStart::Done(
+                json!({ "type": "inbound_reply", "ok": false, "error": format!("reply exceeds {} characters", inbound::MAX_TEXT_CHARS) }),
+            );
         }
         if source == "helmr" {
-            return json!({
+            return AnswerInboundStart::Done(json!({
                 "type": "inbound_reply",
                 "ok": false,
                 "error": "HelmR inbound is answered from the Dori chat or reply helper.",
-            });
+            }));
         }
         let clean = inbound::sanitize_text(raw_text, inbound::MAX_TEXT_CHARS);
-        let (final_status, error) = match source {
+        match source {
             "paired-device" => {
                 let device_id = row.get("originDeviceId").and_then(Value::as_str).unwrap_or("");
                 let message_id = row.get("originMessageId").and_then(Value::as_str).unwrap_or("");
-                match self.pairing.send_bot_reply(device_id, id, message_id, &clean) {
-                    Ok(()) => ("delivered", None),
-                    Err(error) => ("failed", Some(error)),
-                }
+                let (final_status, error) =
+                    match self.pairing.send_bot_reply(device_id, id, message_id, &clean) {
+                        Ok(()) => ("delivered", None),
+                        Err(error) => ("failed", Some(error)),
+                    };
+                AnswerInboundStart::Done(self.finish_inbound_answer(
+                    id,
+                    &clean,
+                    action,
+                    final_status,
+                    error.as_deref(),
+                ))
             }
-            "dori" => match self.inbound.send_to_dori(&clean) {
-                inbound::DoriRoute::Delivered => ("delivered", None),
-                inbound::DoriRoute::Queued => ("queued", None),
-                inbound::DoriRoute::Failed(error) => ("failed", Some(error)),
-            },
-            _ => ("delivered", None),
+            "dori" => {
+                let response = json!({
+                    "type": "inbound_reply",
+                    "ok": true,
+                    "pending": true,
+                });
+                AnswerInboundStart::SendDori(Box::new(PreparedDoriAnswer {
+                    id: id.to_string(),
+                    clean: clean.clone(),
+                    action: action.to_string(),
+                    plan: self.inbound.plan_dori_text_send(&clean, self.opts.dori_send_timeout),
+                    response,
+                }))
+            }
+            _ => AnswerInboundStart::Done(self.finish_inbound_answer(
+                id,
+                &clean,
+                action,
+                "delivered",
+                None,
+            )),
+        }
+    }
+
+    fn finish_answer_inbound_route(
+        &mut self,
+        id: &str,
+        clean: &str,
+        action: &str,
+        route: inbound::DoriRoute,
+    ) -> Value {
+        if let Some(row) = self.inbound.get(id) {
+            let status = row.get("status").and_then(Value::as_str).unwrap_or("");
+            if matches!(status, "answered" | "ignored") {
+                let snapshot = self.inbound.snapshot();
+                let error = (status == "ignored")
+                    .then_some("inbound item was ignored before the reply landed");
+                return json!({
+                    "type": "inbound_reply",
+                    "ok": status == "answered",
+                    "error": error,
+                    "item": row,
+                    "inbound": snapshot["inbound"].clone(),
+                    "unread": snapshot["unread"].clone(),
+                });
+            }
+        }
+        let (final_status, error) = match route {
+            inbound::DoriRoute::Delivered => ("delivered", None),
+            inbound::DoriRoute::Queued => ("queued", None),
+            inbound::DoriRoute::Failed(error) => ("failed", Some(error)),
         };
-        match self.inbound.mark_reply(id, &clean, action, final_status, error.as_deref()) {
+        self.finish_inbound_answer(id, clean, action, final_status, error.as_deref())
+    }
+
+    fn finish_inbound_answer(
+        &mut self,
+        id: &str,
+        clean: &str,
+        action: &str,
+        final_status: &str,
+        error: Option<&str>,
+    ) -> Value {
+        match self.inbound.mark_reply(id, clean, action, final_status, error) {
             Ok(item) => {
                 self.broadcast_inbound();
                 let snapshot = self.inbound.snapshot();
@@ -1965,10 +2637,10 @@ impl Core {
         }
     }
 
-    fn persist(&self) {
+    fn persist(&self) -> bool {
         if let Err(error) = secure_fs::secure_dir(&self.opts.state_dir) {
             eprintln!("helmr-host: cannot create state dir: {error}");
-            return;
+            return false;
         }
         let path = self.opts.state_dir.join("threads.json");
         let tmp = self.opts.state_dir.join(format!("threads.json.tmp-{}", std::process::id()));
@@ -1976,19 +2648,21 @@ impl Core {
             Ok(bytes) => bytes,
             Err(error) => {
                 eprintln!("helmr-host: cannot encode threads: {error}");
-                return;
+                return false;
             }
         };
         if let Err(error) = secure_fs::write_private(&tmp, &bytes) {
             eprintln!("helmr-host: cannot write {}: {error}", tmp.display());
-            return;
+            return false;
         }
         if std::fs::rename(&tmp, &path).is_err() {
             let _ = std::fs::remove_file(&path);
             if let Err(error) = std::fs::rename(&tmp, &path) {
                 eprintln!("helmr-host: cannot replace {}: {error}", path.display());
+                return false;
             }
         }
+        true
     }
 
     fn thread_summaries(&self) -> Vec<Value> {
@@ -2038,16 +2712,23 @@ impl Core {
     }
 
     fn broadcast(&mut self, value: &Value) {
-        let line = match serde_json::to_string(value) {
-            Ok(line) => line,
-            Err(_) => return,
-        };
-        eprintln!("{}", event_log_line(value, line.len()));
+        let outbound = Outbound::from_broadcast(value);
+        if self.log_events && logger::enabled() {
+            let bytes = match &outbound {
+                Outbound::Line(line) => line.len(),
+                _ => serde_json::to_string(value).map(|line| line.len()).unwrap_or(0),
+            };
+            logger::info(&event_log_line(value, bytes));
+        }
         self.clients.retain(|client| {
             if !client.human.load(Ordering::SeqCst) {
                 return true;
             }
-            client.tx.send(line.clone()).is_ok()
+            if client.tx.is_closed() {
+                return false;
+            }
+            let _ = client.tx.push(outbound.clone());
+            true
         });
     }
 
@@ -2074,6 +2755,7 @@ impl Core {
             at,
             id: String::new(),
             parent_id: None,
+            reply_id: None,
         });
         if thread.title == "New thread" || thread.title.trim().is_empty() {
             let words = collapse_ws(text);
@@ -2098,6 +2780,7 @@ impl Core {
                 at,
                 id: String::new(),
                 parent_id: None,
+                reply_id: None,
             });
             self.current_assistant = true;
         }
@@ -2126,6 +2809,7 @@ impl Core {
                     at: now_ms(),
                     id: String::new(),
                     parent_id: None,
+                    reply_id: None,
                 });
             }
             thread.updated_at = now_ms();
@@ -2570,7 +3254,7 @@ impl Core {
         let stderr = child.stderr.take().ok_or("OmO stderr was not piped")?;
         std::thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                eprintln!("[omo] stderr bytes={}", line.len());
+                logger::info(&format!("[omo] stderr bytes={}", line.len()));
             }
         });
         let auto_shared = feed.shared.clone();
@@ -2616,9 +3300,10 @@ impl Core {
                         }
                         start_next(&auto_shared);
                     }
-                    Err(error) => {
-                        eprintln!("[omo] non-json stdout ({error}): bytes={}", trimmed.len())
-                    }
+                    Err(error) => logger::info(&format!(
+                        "[omo] non-json stdout ({error}): bytes={}",
+                        trimmed.len()
+                    )),
                 }
             }
             let mut core = feed.core.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -3059,6 +3744,7 @@ impl Core {
                 at: now_ms(),
                 id: String::new(),
                 parent_id: None,
+                reply_id: None,
             });
             thread.updated_at = now_ms();
         }
@@ -3195,6 +3881,7 @@ impl Core {
 struct Shared {
     core: Arc<Mutex<Core>>,
     terminals: Arc<Mutex<terminal::TerminalManager>>,
+    dori_send_slots: Arc<DoriSendSlots>,
 }
 
 /// Reference passed to the OmO stdout reader thread.
@@ -3207,6 +3894,8 @@ struct EngineFeed {
 impl Shared {
     fn new(opts: Options) -> Self {
         let core = Arc::new(Mutex::new(Core::new(opts)));
+        let dori_send_slots = DoriSendSlots::new();
+        let watcher_slots = Arc::clone(&dori_send_slots);
         let broadcast_core = Arc::clone(&core);
         let broadcast: terminal::Broadcast = Arc::new(move |value: Value| {
             let mut core = broadcast_core.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -3223,14 +3912,76 @@ impl Shared {
         let watcher_core = Arc::clone(&core);
         let _ =
             std::thread::Builder::new().name("helmr-dori-reply-watcher".into()).spawn(move || {
+                let mut retry_worker: Option<std::thread::JoinHandle<()>> = None;
                 loop {
                     std::thread::sleep(Duration::from_millis(250));
-                    let mut core = watcher_core.lock().unwrap_or_else(|p| p.into_inner());
-                    core.poll_dori_replies();
-                    core.retry_failed_dori_pushes(now_ms());
+                    if retry_worker.as_ref().is_some_and(|handle| handle.is_finished())
+                        && let Some(handle) = retry_worker.take()
+                    {
+                        let _ = handle.join();
+                    }
+                    let compaction = {
+                        let mut core = watcher_core.lock().unwrap_or_else(|p| p.into_inner());
+                        let (_, compaction) = core.poll_dori_replies_state();
+                        compaction
+                    };
+                    if let Some(compaction) = compaction
+                        && compaction.run()
+                    {
+                        let mut core = watcher_core.lock().unwrap_or_else(|p| p.into_inner());
+                        core.inbound.finish_outbox_compaction();
+                    }
+                    if retry_worker.is_some() {
+                        continue;
+                    }
+                    let Some(retry_permit) = watcher_slots.try_acquire() else { continue };
+                    let batch = {
+                        let mut core = watcher_core.lock().unwrap_or_else(|p| p.into_inner());
+                        core.prepare_dori_retry_batch(now_ms())
+                    };
+                    let Some(batch) = batch else { continue };
+                    let core_for_worker = Arc::clone(&watcher_core);
+                    let worker_batch = batch.clone();
+                    let spawned = std::thread::Builder::new()
+                        .name("helmr-dori-retry".into())
+                        .spawn(move || {
+                            let _permit = retry_permit;
+                            let results = worker_batch
+                                .jobs
+                                .iter()
+                                .map(|job| DoriPushResult {
+                                    id: job.id.clone(),
+                                    route: job
+                                        .plan
+                                        .as_ref()
+                                        .map(|plan| plan.execute())
+                                        .map_err(|e| e.clone()),
+                                })
+                                .collect();
+                            let mut core =
+                                core_for_worker.lock().unwrap_or_else(|p| p.into_inner());
+                            core.finish_dori_retry_batch(worker_batch, results);
+                        });
+                    match spawned {
+                        Ok(handle) => retry_worker = Some(handle),
+                        Err(error) => {
+                            let results = batch
+                                .jobs
+                                .iter()
+                                .map(|job| DoriPushResult {
+                                    id: job.id.clone(),
+                                    route: Err(format!(
+                                        "could not start dori retry worker: {error}"
+                                    )),
+                                })
+                                .collect();
+                            let mut core = watcher_core.lock().unwrap_or_else(|p| p.into_inner());
+                            core.finish_dori_retry_batch(batch, results);
+                        }
+                    }
                 }
             });
-        Self { core, terminals }
+        Self { core, terminals, dori_send_slots }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Core> {
@@ -3456,8 +4207,11 @@ impl Shared {
             core.broadcast_event(thread_id, json!({ "type": "run_started" }));
             core.broadcast_threads();
             drop(core);
-            let feed =
-                Shared { core: Arc::clone(&self.core), terminals: Arc::clone(&self.terminals) };
+            let feed = Shared {
+                core: Arc::clone(&self.core),
+                terminals: Arc::clone(&self.terminals),
+                dori_send_slots: Arc::clone(&self.dori_send_slots),
+            };
             let thread_id = thread_id.to_string();
             std::thread::spawn(move || fixture_worker(feed, thread_id, seq, stop));
             return Ok(());
@@ -4043,11 +4797,11 @@ impl Drop for ForgePermit<'_> {
 
 static FORGE_READ_GATE: ForgeGate = ForgeGate::new();
 
-type ClientOut = Arc<Mutex<Option<mpsc::Sender<String>>>>;
+type ClientOut = Arc<Mutex<Option<ClientSender>>>;
 
 fn send_client(out: &ClientOut, line: String) {
     if let Some(tx) = out.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
-        let _ = tx.send(line);
+        let _ = tx.send_response(line);
     }
 }
 
@@ -4077,7 +4831,9 @@ fn is_forge_read(kind: &str) -> bool {
 fn handle_client(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> {
     let _ = stream.set_nodelay(true);
     let mut writer = stream.try_clone()?;
-    let (tx, rx) = mpsc::channel::<String>();
+    let shutdown_stream = stream.try_clone()?;
+    let (tx, rx) = ClientSender::channel();
+    tx.set_shutdown_stream(shutdown_stream);
     let out: ClientOut = Arc::new(Mutex::new(Some(tx.clone())));
     let human = Arc::new(AtomicBool::new(false));
     let client_id = {
@@ -4087,30 +4843,107 @@ fn handle_client(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> 
         core.clients.push(ClientSink { id: client_id, tx: tx.clone(), human: Arc::clone(&human) });
         client_id
     };
-    let _ = tx.send(minimal_hello().to_string());
+    let _ = tx.send_response(minimal_hello().to_string());
     drop(tx);
     let write_thread = std::thread::spawn(move || {
-        while let Ok(line) = rx.recv() {
-            let value: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
-            if let Err(error) = write_json_line(&mut writer, &value) {
+        let _ = writer.set_write_timeout(Some(Duration::from_secs(1)));
+        while let Some(lines) = rx.recv_batch() {
+            let mut failed = None;
+            for line in &lines {
+                if let Err(error) =
+                    writer.write_all(line.as_bytes()).and_then(|_| writer.write_all(b"\n"))
+                {
+                    failed = Some(error);
+                    break;
+                }
+            }
+            if failed.is_none()
+                && let Err(error) = writer.flush()
+            {
+                failed = Some(error);
+            }
+            if let Some(error) = failed {
                 eprintln!("helmr-host: client write failed: {error}");
+                rx.shutdown_socket();
                 break;
             }
         }
     });
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(250)));
     let mut shutdown = false;
     let mut principal = git_permissions::Principal::Anonymous;
     let mut auth_rate = AuthRate::new();
-    let reader = BufReader::new(stream);
-    for line in reader.lines() {
-        let line = match line {
-            Ok(line) => line,
-            Err(_) => break,
-        };
+    let mut stream = stream;
+    let mut pending: Vec<u8> = Vec::new();
+    let mut frames: VecDeque<String> = VecDeque::new();
+    let mut eof = false;
+    let mut chunk = [0u8; 4096];
+    loop {
+        if frames.is_empty() {
+            if eof {
+                break;
+            }
+            match stream.read(&mut chunk) {
+                Ok(0) => {
+                    eof = true;
+                    if pending.is_empty() {
+                        break;
+                    }
+                    pending.push(b'\n');
+                }
+                Ok(read) => pending.extend_from_slice(&chunk[..read]),
+                Err(error)
+                    if matches!(
+                        error.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    let closed = out
+                        .lock()
+                        .unwrap_or_else(std::sync::PoisonError::into_inner)
+                        .as_ref()
+                        .is_none_or(ClientSender::is_closed);
+                    if closed {
+                        break;
+                    }
+                    continue;
+                }
+                Err(_) => break,
+            }
+            let mut start = 0usize;
+            let mut complete = Vec::new();
+            let mut invalid = false;
+            while let Some(offset) = pending[start..].iter().position(|byte| *byte == b'\n') {
+                let end = start + offset;
+                match String::from_utf8(pending[start..end].to_vec()) {
+                    Ok(text) => complete.push(text),
+                    Err(_) => {
+                        invalid = true;
+                        break;
+                    }
+                }
+                start = end + 1;
+            }
+            if invalid {
+                break;
+            }
+            if start > 0 {
+                pending.drain(..start);
+            }
+            if eof && complete.is_empty() {
+                break;
+            }
+            frames.extend(complete);
+            if frames.is_empty() {
+                continue;
+            }
+        }
+        let line = frames.pop_front().unwrap_or_default();
+        let line = line.trim_end_matches('\r');
         if line.trim().is_empty() {
             continue;
         }
-        let request: Value = match serde_json::from_str(&line) {
+        let request: Value = match serde_json::from_str(line) {
             Ok(value) => value,
             Err(error) => {
                 let error_line =
@@ -4204,6 +5037,7 @@ fn handle_client(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> 
     if shutdown {
         // Let the ack leave the writer thread before the process goes away.
         std::thread::sleep(Duration::from_millis(80));
+        logger::shutdown();
         std::process::exit(0);
     }
     Ok(())
@@ -4571,6 +5405,73 @@ fn project_summary(project: &projects::Project) -> Value {
     summary["repositoryIdentity"] =
         forge::repository_identity_for(&project.root_path()).unwrap_or(Value::Null);
     summary
+}
+
+fn spawn_dori_answer_worker(
+    shared: &Arc<Shared>,
+    prepared: PreparedDoriAnswer,
+    permit: DoriSendPermit,
+) -> Value {
+    let response = prepared.response.clone();
+    let slot = Arc::new(Mutex::new(Some(prepared)));
+    let worker_slot = Arc::clone(&slot);
+    let worker_shared = Arc::clone(shared);
+    let spawned = std::thread::Builder::new().name("helmr-dori-answer".into()).spawn(move || {
+        let _permit = permit;
+        let Some(prepared) = worker_slot.lock().unwrap_or_else(|p| p.into_inner()).take() else {
+            return;
+        };
+        let route = prepared.plan.execute();
+        let mut core = worker_shared.lock();
+        core.finish_answer_inbound_route(&prepared.id, &prepared.clean, &prepared.action, route);
+    });
+    if let Err(error) = spawned
+        && let Some(prepared) = slot.lock().unwrap_or_else(|p| p.into_inner()).take()
+    {
+        let mut core = shared.lock();
+        return core.finish_answer_inbound_route(
+            &prepared.id,
+            &prepared.clean,
+            &prepared.action,
+            inbound::DoriRoute::Failed(format!("could not start dori answer worker: {error}")),
+        );
+    }
+    response
+}
+
+fn start_dori_chat_worker(
+    shared: &Arc<Shared>,
+    prepared: PreparedDoriChatSend,
+    permit: DoriSendPermit,
+) -> Value {
+    let response = prepared.pending_response();
+    let slot = Arc::new(Mutex::new(Some(prepared)));
+    let worker_slot = Arc::clone(&slot);
+    let worker_shared = Arc::clone(shared);
+    let spawned = std::thread::Builder::new().name("helmr-dori-send".into()).spawn(move || {
+        let _permit = permit;
+        let Some(prepared) = worker_slot.lock().unwrap_or_else(|p| p.into_inner()).take() else {
+            return;
+        };
+        let route = prepared.plan.as_ref().map(|plan| plan.execute()).map_err(|e| e.clone());
+        let mut core = worker_shared.lock();
+        let _ = core.finish_dori_chat_send(prepared, route);
+    });
+    if let Err(error) = spawned
+        && let Some(prepared) = slot.lock().unwrap_or_else(|p| p.into_inner()).take()
+    {
+        let mut core = shared.lock();
+        return core.finish_dori_chat_send(
+            prepared,
+            Err(format!("could not start dori send worker: {error}")),
+        );
+    }
+    response
+}
+
+#[cfg(test)]
+fn dispatch(shared: &Arc<Shared>, request: &Value) -> Option<Value> {
+    dispatch_until_as(shared, request, &git_permissions::Principal::Human, None)
 }
 
 #[cfg(test)]
@@ -5177,24 +6078,60 @@ fn dispatch_until_as(
         "dori_chat_send" => {
             let text = request.get("text").and_then(Value::as_str).unwrap_or("");
             let message_id = request.get("messageId").and_then(Value::as_str);
-            let mut core = shared.lock();
-            match core.dori_chat_send(text, message_id) {
-                Ok(value) => value,
-                Err(error) => json!({ "type": "dori_chat_send", "ok": false, "error": error }),
+            match shared.dori_send_slots.try_acquire() {
+                None => json!({
+                    "type": "dori_chat_send",
+                    "ok": false,
+                    "error": format!(
+                        "too many concurrent Dori sends (limit {DORI_SEND_MAX_WORKERS}); try again"
+                    ),
+                }),
+                Some(permit) => {
+                    let start = {
+                        let mut core = shared.lock();
+                        core.start_dori_chat_send_in_thread(text, message_id, None)
+                    };
+                    match start {
+                        Ok(DoriChatStart::Immediate(value)) => value,
+                        Ok(DoriChatStart::Ready(prepared)) => {
+                            start_dori_chat_worker(shared, prepared, permit)
+                        }
+                        Err(error) => {
+                            json!({ "type": "dori_chat_send", "ok": false, "error": error })
+                        }
+                    }
+                }
             }
         }
         "dori_thread_send" => {
             let parent_id = request.get("parentId").and_then(Value::as_str).unwrap_or("");
             let text = request.get("text").and_then(Value::as_str).unwrap_or("");
             let message_id = request.get("messageId").and_then(Value::as_str);
-            let mut core = shared.lock();
             if parent_id.trim().is_empty() {
                 json!({ "type": "dori_thread_send", "ok": false, "error": "parentId is required" })
             } else {
-                match core.dori_thread_send(parent_id, text, message_id) {
-                    Ok(value) => value,
-                    Err(error) => {
-                        json!({ "type": "dori_thread_send", "ok": false, "error": error })
+                match shared.dori_send_slots.try_acquire() {
+                    None => json!({
+                        "type": "dori_thread_send",
+                        "ok": false,
+                        "error": format!(
+                            "too many concurrent Dori sends (limit {DORI_SEND_MAX_WORKERS}); try again"
+                        ),
+                    }),
+                    Some(permit) => {
+                        let start = {
+                            let mut core = shared.lock();
+                            core.start_dori_chat_send_in_thread(text, message_id, Some(parent_id))
+                        };
+                        match start {
+                            Ok(DoriChatStart::Immediate(value)) => value,
+                            Ok(DoriChatStart::Ready(prepared)) => {
+                                start_dori_chat_worker(shared, prepared, permit)
+                            }
+                            Err(error) => {
+                                json!({ "type": "dori_thread_send", "ok": false, "error": error })
+                            }
+                        }
                     }
                 }
             }
@@ -5321,7 +6258,22 @@ fn dispatch_until_as(
                 .unwrap_or("");
             let text = request.get("text").and_then(Value::as_str).unwrap_or("");
             let action = request.get("action").and_then(Value::as_str).unwrap_or("reply");
-            shared.lock().answer_inbound(id, text, action)
+            let start = shared.lock().start_answer_inbound(id, text, action);
+            match start {
+                AnswerInboundStart::Done(value) => value,
+                AnswerInboundStart::SendDori(prepared) => {
+                    match shared.dori_send_slots.try_acquire() {
+                        Some(permit) => spawn_dori_answer_worker(shared, *prepared, permit),
+                        None => json!({
+                            "type": "inbound_reply",
+                            "ok": false,
+                            "error": format!(
+                                "too many concurrent Dori sends (limit {DORI_SEND_MAX_WORKERS}); try again"
+                            ),
+                        }),
+                    }
+                }
+            }
         }
         "inbound_outbox" | "device_outbound" => {
             let core = shared.lock();
@@ -5924,11 +6876,31 @@ fn dispatch_until_as(
             let model = nonempty("model");
             let runtime_mode = nonempty("runtimeMode");
             if thread_id == inbound::DORI_BOT_THREAD {
-                let mut core = shared.lock();
-                match core.dori_chat_send(text, message_id.as_deref()) {
-                    Ok(_) => json!({ "type": "send_result", "ok": true }),
-                    Err(message) => {
-                        json!({ "type": "send_result", "ok": false, "error": message })
+                match shared.dori_send_slots.try_acquire() {
+                    None => json!({
+                        "type": "send_result",
+                        "ok": false,
+                        "error": format!(
+                            "too many concurrent Dori sends (limit {DORI_SEND_MAX_WORKERS}); try again"
+                        ),
+                    }),
+                    Some(permit) => {
+                        let start = {
+                            let mut core = shared.lock();
+                            core.start_dori_chat_send_in_thread(text, message_id.as_deref(), None)
+                        };
+                        match start {
+                            Ok(DoriChatStart::Immediate(_)) => {
+                                json!({ "type": "send_result", "ok": true })
+                            }
+                            Ok(DoriChatStart::Ready(prepared)) => {
+                                let _ = start_dori_chat_worker(shared, prepared, permit);
+                                json!({ "type": "send_result", "ok": true })
+                            }
+                            Err(message) => {
+                                json!({ "type": "send_result", "ok": false, "error": message })
+                            }
+                        }
                     }
                 }
             } else {
@@ -6248,6 +7220,7 @@ fn main() {
         eprintln!("helmr-host: cannot create state dir {}: {error}", opts.state_dir.display());
         std::process::exit(1);
     }
+    logger::init(&opts.state_dir.join("helmr-host.log"), logger::DEFAULT_MAX_BYTES);
     let listener = match TcpListener::bind(&opts.addr) {
         Ok(listener) => listener,
         Err(error) => {
@@ -6313,10 +7286,12 @@ fn main() {
                     let _ = proc.child.wait();
                 }
             }
+            logger::shutdown();
             std::process::exit(0);
         });
     }
     serve(shared, listener);
+    logger::shutdown();
 }
 
 #[cfg(test)]
@@ -6341,6 +7316,7 @@ mod tests {
                 .join(format!("helmr-host-test-dori-{name}-{}", std::process::id())),
             dori_bin: "dori".into(),
             dori_bridge_target: None,
+            dori_send_timeout: inbound::DORI_SEND_TIMEOUT,
             human_token: None,
             bot_tokens: Vec::new(),
         }
@@ -7127,6 +8103,87 @@ mod tests {
     }
 
     #[test]
+    fn watcher_retry_worker_runs_off_core_and_only_once() {
+        let base = std::env::temp_dir().join(format!(
+            "helmr-host-retry-worker-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let state_dir = base.join("state").join("host");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let dori_home = base.join("dori-home");
+        std::fs::create_dir_all(dori_home.join("state/inbound")).unwrap();
+        std::fs::write(dori_home.join("roles.json"), r#"{"lead":"hc:t1"}"#).unwrap();
+        let script = dori_fake_exe_path(&dori_home);
+        let marker = base.join("retry-marker.txt");
+        let mut opts = test_options("retry-worker-watch");
+        opts.state_dir = state_dir.clone();
+        opts.dori_home = dori_home.clone();
+        opts.dori_bin = script.to_string_lossy().into_owned();
+        opts.dori_bridge_target = Some("lead".into());
+        opts.dori_send_timeout = Duration::from_secs(3);
+        let shared = Arc::new(Shared::new(opts));
+        let sent = dispatch(
+            &shared,
+            &json!({"type": "dori_chat_send", "text": "Retry path", "messageId": "msg-retry-watch"}),
+        )
+        .unwrap();
+        let inbound_id = sent["inboundId"].as_str().expect("inbound id").to_string();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let row = shared.lock().inbound.get(&inbound_id).unwrap_or(Value::Null);
+            if row.get("doriPushStatus").and_then(Value::as_str) == Some("failed") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "initial dori push failure recorded: {row}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let source = format!(
+            r#"fn main() {{
+  if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open({:?}) {{
+    use std::io::Write;
+    let _ = writeln!(file, "run");
+  }}
+  std::thread::sleep(std::time::Duration::from_millis(800));
+  println!("DELIVERED");
+}}
+"#,
+            marker.to_string_lossy()
+        );
+        build_fake_dori_from_source(&script, &source);
+        {
+            let mut core = shared.lock();
+            core.inbound.schedule_push_retry(&inbound_id, 0);
+        }
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !marker.exists() {
+            assert!(Instant::now() < deadline, "watcher did not spawn the retry worker");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let ping_started = Instant::now();
+        let pong = dispatch(&shared, &json!({"type": "ping"})).unwrap();
+        let ping_elapsed = ping_started.elapsed();
+        assert_eq!(pong["type"], "pong");
+        assert!(
+            ping_elapsed < Duration::from_millis(400),
+            "retry worker held Core while dori slept: {ping_elapsed:?}"
+        );
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            let row = shared.lock().inbound.get(&inbound_id).unwrap_or(Value::Null);
+            if row.get("doriPushStatus").and_then(Value::as_str) == Some("delivered") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "retry worker did not deliver: {row}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(300));
+        let runs = std::fs::read_to_string(&marker).unwrap_or_default().lines().count();
+        assert_eq!(runs, 1, "single retry worker ran once");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
     fn dori_thread_persists_message_times_in_order_across_restart() {
         let base = std::env::temp_dir().join(format!(
             "helmr-host-dori-history-{}-{}",
@@ -7354,7 +8411,7 @@ mod tests {
 
         // A live thread event broadcasts only the changed parent group, never every root, and
         // carries no reply text: per-event payload does not grow with total Dori history.
-        let (tx, rx) = mpsc::channel();
+        let (tx, rx) = ClientSender::channel();
         core.clients.push(ClientSink { id: 999, tx, human: Arc::new(AtomicBool::new(true)) });
         core.broadcast_dori_threads(&["msg-root".to_string()]);
         let line = rx.recv_timeout(Duration::from_secs(1)).expect("thread delta broadcast");
@@ -8148,7 +9205,7 @@ mod tests {
 
     #[test]
     fn connection_output_closes_without_waiting_for_forge_worker() {
-        let (tx, rx) = mpsc::channel::<String>();
+        let (tx, rx) = ClientSender::channel();
         let out: ClientOut = Arc::new(Mutex::new(Some(tx)));
         let worker_out = Arc::clone(&out);
         let (release, wait) = mpsc::channel::<()>();
@@ -8157,9 +9214,9 @@ mod tests {
             send_client(&worker_out, "late".to_string());
         });
         out.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
-        let writer = std::thread::spawn(move || rx.recv());
+        let writer = std::thread::spawn(move || rx.recv_batch());
         let result = writer.join().unwrap();
-        assert!(result.is_err(), "channel closes while an in-flight worker still runs");
+        assert!(result.is_none(), "channel closes while an in-flight worker still runs");
         release.send(()).unwrap();
         worker.join().unwrap();
     }
@@ -8362,6 +9419,1485 @@ mod tests {
         assert!(parse_bot_tokens("").unwrap().is_empty());
         assert!(parse_bot_tokens("dori-bot=a,local-owner=b").is_err());
         assert!(parse_bot_tokens("dori-bot=a,anonymous=b").is_err());
+    }
+
+    fn build_fake_dori_from_source(path: &std::path::Path, source: &str) {
+        std::fs::write(path.with_extension("rs"), source).unwrap();
+        let rustc = option_env!("RUSTC").unwrap_or("rustc");
+        let output = std::process::Command::new(rustc)
+            .arg(path.with_extension("rs"))
+            .arg("-o")
+            .arg(path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "compile fake dori: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[test]
+    fn dori_send_does_not_stall_rpc_or_hold_core_lock() {
+        let base = std::env::temp_dir().join(format!(
+            "helmr-host-dori-latency-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let state_dir = base.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let dori_home = base.join("dori-home");
+        std::fs::create_dir_all(dori_home.join("state/inbound")).unwrap();
+        std::fs::write(dori_home.join("roles.json"), r#"{"lead":"hc:t1"}"#).unwrap();
+        let marker = base.join("marker.txt");
+        let script = dori_fake_exe_path(&dori_home);
+        let source = format!(
+            r#"use std::io::Write;
+fn main() {{
+  let marker = {:?};
+  for i in 0..200u64 {{
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&marker) {{
+      let _ = writeln!(f, "{{}}", i);
+    }}
+    std::thread::sleep(std::time::Duration::from_millis(10));
+  }}
+  println!("DELIVERED");
+}}
+"#,
+            marker.to_string_lossy()
+        );
+        build_fake_dori_from_source(&script, &source);
+        let mut opts = test_options("dori-latency");
+        opts.state_dir = state_dir.clone();
+        opts.dori_home = dori_home.clone();
+        opts.dori_bin = script.to_string_lossy().into_owned();
+        opts.dori_bridge_target = Some("lead".into());
+        let shared = Arc::new(Shared::new(opts));
+
+        let send_shared = Arc::clone(&shared);
+        let send_started = Instant::now();
+        let send_thread = std::thread::spawn(move || {
+            let reply = dispatch(
+                &send_shared,
+                &json!({"type":"dori_chat_send","text":"Slow hello","messageId":"msg-slow"}),
+            )
+            .expect("dori send reply");
+            (reply, send_started.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(30));
+        let mut ping_latencies = Vec::new();
+        let mut list_latencies = Vec::new();
+        while ping_latencies.len() < 100 || list_latencies.len() < 12 {
+            let started = Instant::now();
+            let pong = dispatch(&shared, &json!({"type":"ping"})).unwrap();
+            assert_eq!(pong["type"], "pong");
+            ping_latencies.push(started.elapsed());
+            if ping_latencies.len() % 8 == 0 && list_latencies.len() < 12 {
+                let started = Instant::now();
+                let listed = dispatch(&shared, &json!({"type":"list_threads"})).unwrap();
+                assert_eq!(listed["type"], "threads");
+                list_latencies.push(started.elapsed());
+            }
+        }
+        ping_latencies.sort();
+        list_latencies.sort();
+        let p99_of = |values: &[Duration]| {
+            values[(values.len() * 99 / 100).min(values.len().saturating_sub(1))]
+        };
+        let ping_p99 = p99_of(&ping_latencies);
+        let list_p99 = p99_of(&list_latencies);
+        let (reply, send_elapsed) = send_thread.join().unwrap();
+        println!(
+            "bench dori send lock latency: ping_samples={} ping_p50={:?} ping_p99={:?} list_samples={} list_p50={:?} list_p99={:?} send_reply={:?}",
+            ping_latencies.len(),
+            ping_latencies[ping_latencies.len() / 2],
+            ping_p99,
+            list_latencies.len(),
+            list_latencies[list_latencies.len() / 2],
+            list_p99,
+            send_elapsed
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert!(
+            send_elapsed < Duration::from_millis(500),
+            "dori send reply waited on the sleeping subprocess: {send_elapsed:?}"
+        );
+        assert!(
+            ping_p99 < Duration::from_millis(100),
+            "ping p99 stalled behind sleeping dori: ping_p99={ping_p99:?} reply={reply}"
+        );
+        assert!(
+            list_p99 < Duration::from_millis(1000),
+            "list_threads p99 stalled toward the dori timeout: list_p99={list_p99:?} reply={reply}"
+        );
+        // The worker keeps the real send alive and records the delivered status after re-locking.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let row = shared.lock().inbound.list().into_iter().next().unwrap_or(Value::Null);
+            if row.get("doriPushStatus").and_then(Value::as_str) == Some("delivered") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "delivered push was not recorded: {row}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reply_outbox_seeded_5k_compacts_and_idles_bounded() {
+        let base = std::env::temp_dir().join(format!(
+            "helmr-host-outbox-5k-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let state_dir = base.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let make_options = || {
+            let mut opts = test_options("outbox-5k");
+            opts.state_dir = state_dir.clone();
+            opts.dori_home = base.join("missing-dori-home");
+            opts.dori_bridge_target = None;
+            opts
+        };
+        let mut core = Core::new(make_options());
+        let first = core.dori_chat_send("One", Some("msg-5k-1")).unwrap();
+        let first_id = first["inboundId"].as_str().unwrap().to_string();
+        let second = core.dori_chat_send("Two", Some("msg-5k-2")).unwrap();
+        let second_id = second["inboundId"].as_str().unwrap().to_string();
+        let third = core.dori_chat_send("Three", Some("msg-5k-3")).unwrap();
+        let third_id = third["inboundId"].as_str().unwrap().to_string();
+        let at = now_ms().max(1);
+        let mut body = String::new();
+        body.push_str(
+            &serde_json::to_string(
+                &json!({"replyId":"r-1","inboundId":first_id,"text":"Answer one","at":at}),
+            )
+            .unwrap(),
+        );
+        body.push('\n');
+        body.push_str(
+            &serde_json::to_string(
+                &json!({"replyId":"r-2","inboundId":second_id,"text":"Answer two","at":at}),
+            )
+            .unwrap(),
+        );
+        body.push('\n');
+        for index in 0..4998u64 {
+            let entry = json!({
+                "replyId": format!("stale-{index}"),
+                "inboundId": first_id,
+                "text": format!("stale line {index}"),
+                "at": at,
+            });
+            body.push_str(&serde_json::to_string(&entry).unwrap());
+            body.push('\n');
+        }
+        let path = core.inbound.reply_outbox_path();
+        std::fs::write(&path, body).unwrap();
+        assert!(std::fs::metadata(&path).unwrap().len() > 400_000);
+        let writes_before = core.inbound.save_writes();
+        assert_eq!(core.poll_dori_replies(), 2, "only the two unanswered replies apply");
+        assert!(
+            core.inbound.save_writes() - writes_before <= 1,
+            "a 5k-line batch is coalesced into at most one inbound store save"
+        );
+        let compacted = std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0);
+        assert_eq!(compacted, 0, "applied 5k-line outbox is compacted, not kept stale");
+        assert_eq!(core.poll_dori_replies(), 0, "idle poll finds nothing new");
+        let reads_before_idle = core.inbound.outbox_reads();
+        let idle_started = Instant::now();
+        for _ in 0..100 {
+            assert_eq!(core.poll_dori_replies(), 0);
+        }
+        let idle = idle_started.elapsed();
+        println!("bench reply outbox idle: 100 polls in {idle:?}");
+        assert_eq!(
+            core.inbound.outbox_reads(),
+            reads_before_idle,
+            "idle polls do not read the outbox file"
+        );
+        assert!(idle < Duration::from_millis(500), "idle polling is not bounded: {idle:?}");
+        let next = json!({"replyId":"r-3","inboundId":third_id,"text":"Answer three","at":at});
+        std::fs::write(&path, format!("{}\n", serde_json::to_string(&next).unwrap())).unwrap();
+        assert_eq!(core.poll_dori_replies(), 1, "a new tail line is applied incrementally");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn dori_send_hard_timeout_kills_sleeping_child() {
+        let base = std::env::temp_dir().join(format!(
+            "helmr-host-dori-timeout-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let state_dir = base.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let dori_home = base.join("dori-home");
+        std::fs::create_dir_all(dori_home.join("state/inbound")).unwrap();
+        std::fs::write(dori_home.join("roles.json"), r#"{"lead":"hc:t1"}"#).unwrap();
+        let marker = base.join("ticks.txt");
+        let script = dori_fake_exe_path(&dori_home);
+        let source = format!(
+            r#"use std::io::Write;
+fn main() {{
+  let marker = {:?};
+  for i in 0..80u64 {{
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&marker) {{
+      let _ = writeln!(f, "{{}}", i);
+    }}
+    std::thread::sleep(std::time::Duration::from_millis(20));
+  }}
+  println!("DELIVERED");
+}}
+"#,
+            marker.to_string_lossy()
+        );
+        build_fake_dori_from_source(&script, &source);
+        let mut opts = test_options("dori-timeout");
+        opts.state_dir = state_dir.clone();
+        opts.dori_home = dori_home.clone();
+        opts.dori_bin = script.to_string_lossy().into_owned();
+        opts.dori_bridge_target = Some("lead".into());
+        opts.dori_send_timeout = Duration::from_millis(250);
+        let shared = Arc::new(Shared::new(opts));
+        let started = Instant::now();
+        let reply = dispatch(
+            &shared,
+            &json!({"type":"dori_chat_send","text":"Hang","messageId":"msg-hang"}),
+        )
+        .unwrap();
+        assert_eq!(reply["ok"], true, "{reply}");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let row = loop {
+            let row = shared.lock().inbound.list().into_iter().next().unwrap_or(Value::Null);
+            if row.get("doriPushStatus").and_then(Value::as_str) == Some("failed") {
+                break row;
+            }
+            assert!(Instant::now() < deadline, "timeout was not recorded: {row}");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let elapsed = started.elapsed();
+        assert!(
+            row.get("doriPushError")
+                .and_then(Value::as_str)
+                .is_some_and(|error| error.contains("timed out")),
+            "timeout reason is recorded: {row}"
+        );
+        assert!(elapsed < Duration::from_secs(2), "hard timeout bounded the send: {elapsed:?}");
+        let ticks_after_kill = std::fs::read_to_string(&marker).unwrap_or_default().lines().count();
+        std::thread::sleep(Duration::from_millis(200));
+        let ticks_later = std::fs::read_to_string(&marker).unwrap_or_default().lines().count();
+        assert_eq!(ticks_later, ticks_after_kill, "the killed dori child stopped running");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn client_queue_coalesces_text_and_preserves_terminal_sequences() {
+        let (tx, rx) = ClientSender::channel();
+        for index in 0..5000usize {
+            assert!(tx.push(Outbound::from_broadcast(&json!({
+                "type": "event",
+                "threadId": "t1",
+                "event": { "type": "text_delta", "delta": format!("{index},") },
+            }))));
+        }
+        let (items, bytes) = tx.pending();
+        assert!(items <= CLIENT_QUEUE_MAX_ITEMS, "bounded queue items: {items}");
+        assert!(bytes <= CLIENT_QUEUE_MAX_BYTES, "bounded queue bytes: {bytes}");
+        let line = rx.recv_timeout(Duration::from_secs(1)).expect("coalesced text delta");
+        let event: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(event["type"], "event");
+        assert_eq!(event["threadId"], "t1");
+        assert_eq!(event["event"]["type"], "text_delta");
+        let expected: String = (0..5000usize).map(|index| format!("{index},")).collect();
+        assert_eq!(event["event"]["delta"], expected, "every delta byte survives coalescing");
+
+        for seq in 1..=200u64 {
+            assert!(tx.push(Outbound::from_broadcast(&json!({
+                "type": "terminal_event",
+                "threadId": "t1",
+                "terminalId": "term1",
+                "event": { "type": "output", "data": format!("chunk{seq};"), "sequence": seq },
+            }))));
+        }
+        for seq in 1..=200u64 {
+            let line = rx.recv_timeout(Duration::from_secs(1)).expect("terminal output event");
+            let event: Value = serde_json::from_str(&line).unwrap();
+            assert_eq!(event["type"], "terminal_event");
+            assert_eq!(event["threadId"], "t1");
+            assert_eq!(event["terminalId"], "term1");
+            assert_eq!(event["event"]["type"], "output");
+            assert_eq!(event["event"]["sequence"], seq, "terminal sequence stays one per frame");
+            assert_eq!(event["event"]["data"], format!("chunk{seq};"));
+        }
+        assert!(rx.try_recv().is_err(), "terminal chunks were not coalesced");
+
+        let (bounded_tx, _bounded_rx) = ClientSender::channel();
+        let chunk = "y".repeat(1024 * 1024);
+        let mut accepted = 0usize;
+        for _ in 0..4 {
+            if bounded_tx.push(Outbound::from_broadcast(&json!({
+                "type": "event",
+                "threadId": "t2",
+                "event": { "type": "text_delta", "delta": chunk },
+            }))) {
+                accepted += 1;
+            } else {
+                break;
+            }
+        }
+        let (_, queued_bytes) = bounded_tx.pending();
+        assert_eq!(accepted, 1, "oversized coalescing stops at the byte bound");
+        assert!(
+            queued_bytes <= CLIENT_QUEUE_MAX_BYTES,
+            "coalescing stays within the byte bound: {queued_bytes}"
+        );
+    }
+
+    #[test]
+    fn client_queue_bounds_plain_events_and_drops_overflow_without_closing() {
+        let (tx, rx) = ClientSender::channel();
+        let mut accepted = 0usize;
+        for index in 0..(CLIENT_QUEUE_MAX_ITEMS + 10) {
+            if tx.send_line(json!({"type": "threads_changed", "index": index}).to_string()) {
+                accepted += 1;
+            } else {
+                break;
+            }
+        }
+        assert_eq!(accepted, CLIENT_QUEUE_MAX_ITEMS, "queue item bound drops overflow");
+        let (items, bytes) = tx.pending();
+        assert!(items <= CLIENT_QUEUE_MAX_ITEMS, "queue items bounded: {items}");
+        assert!(bytes <= CLIENT_QUEUE_MAX_BYTES, "queue bytes bounded: {bytes}");
+        let mut received = 0usize;
+        while rx.recv_timeout(Duration::from_millis(200)).is_some() {
+            received += 1;
+        }
+        assert_eq!(received, accepted, "admitted events are drained");
+        assert!(!tx.is_closed(), "overflow drops broadcasts without closing the connection");
+        assert!(tx.send_line("{\"type\":\"late\"}".to_string()));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), "{\"type\":\"late\"}");
+    }
+
+    #[test]
+    fn outbox_lock_wait_and_compaction_run_outside_core_and_clear_stale_lock() {
+        let base = std::env::temp_dir().join(format!(
+            "helmr-host-outbox-offlock-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let state_dir = base.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let dori_home = base.join("dori-home");
+        std::fs::create_dir_all(dori_home.join("state/inbound")).unwrap();
+        std::fs::write(dori_home.join("roles.json"), r#"{"lead":"hc:t1"}"#).unwrap();
+        let mut opts = test_options("outbox-offlock");
+        opts.state_dir = state_dir.clone();
+        opts.dori_home = dori_home.clone();
+        opts.dori_bridge_target = Some("lead".into());
+        let mut core = Core::new(opts);
+        let (row, _) = core.inbound.add_helmr_chat("Lock wait", Some("msg-lock-wait")).unwrap();
+        let id = row["id"].as_str().unwrap().to_string();
+        let outbox = core.inbound.reply_outbox_path();
+        let line = serde_json::to_string(&json!({
+            "replyId": "lock-wait-1",
+            "inboundId": id,
+            "text": "wait reply",
+            "at": 10,
+        }))
+        .unwrap();
+        std::fs::write(&outbox, format!("{line}\n")).unwrap();
+        let lock_path = state_dir.join("dori-replies.lock");
+        let lock_file =
+            std::fs::OpenOptions::new().write(true).create_new(true).open(&lock_path).unwrap();
+        drop(lock_file);
+        let started = Instant::now();
+        let (applied, compaction) = core.poll_dori_replies_locked();
+        assert_eq!(applied, 1);
+        assert!(
+            started.elapsed() < Duration::from_millis(100),
+            "lock wait and compaction must run outside Core: {:?}",
+            started.elapsed()
+        );
+        let compaction = compaction.expect("compaction requested");
+        assert!(std::fs::metadata(&outbox).unwrap().len() > 0, "not compacted yet");
+        let worker = std::thread::spawn(move || {
+            let started = Instant::now();
+            (compaction.run(), started.elapsed())
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        let ping_started = Instant::now();
+        let (again, _) = core.poll_dori_replies_locked();
+        assert_eq!(again, 0);
+        assert!(
+            ping_started.elapsed() < Duration::from_millis(100),
+            "Core stays available while compaction waits on the appender lock: {:?}",
+            ping_started.elapsed()
+        );
+        let (compacted, waited) = worker.join().unwrap();
+        assert!(!compacted, "fresh appender lock defers compaction");
+        assert!(waited >= Duration::from_millis(400), "compaction waited for lock: {waited:?}");
+        assert!(std::fs::metadata(&outbox).unwrap().len() > 0);
+        let lock_file = std::fs::OpenOptions::new().write(true).open(&lock_path).unwrap();
+        lock_file.set_modified(SystemTime::now() - Duration::from_secs(31)).unwrap();
+        drop(lock_file);
+        let compaction = core.inbound.pending_outbox_compaction().expect("pending compaction");
+        assert!(compaction.run(), "stale lock is removed and compaction succeeds");
+        core.inbound.finish_outbox_compaction();
+        assert_eq!(std::fs::metadata(&outbox).unwrap().len(), 0);
+        assert!(!lock_path.exists(), "compaction cleaned up its lock");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reply_message_id_dedupe_uses_exact_reply_id_not_prefix() {
+        let base = std::env::temp_dir().join(format!(
+            "helmr-host-reply-prefix-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let state_dir = base.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let dori_home = base.join("dori-home");
+        std::fs::create_dir_all(dori_home.join("state/inbound")).unwrap();
+        std::fs::write(dori_home.join("roles.json"), r#"{"lead":"hc:t1"}"#).unwrap();
+        let mut opts = test_options("reply-prefix");
+        opts.state_dir = state_dir;
+        opts.dori_home = dori_home;
+        opts.dori_bridge_target = Some("lead".into());
+        let mut core = Core::new(opts);
+        let (row, _) = core.inbound.add_helmr_chat("Prefix", Some("msg-prefix")).unwrap();
+        let id = row["id"].as_str().unwrap().to_string();
+        core.ensure_dori_bot_thread();
+        if let Some(index) = core.thread_index(inbound::DORI_BOT_THREAD) {
+            core.threads[index].messages.push(Message {
+                role: "assistant".into(),
+                text: "other".into(),
+                input_intent: None,
+                at: 1,
+                id: "reply-abc-def".into(),
+                parent_id: None,
+                reply_id: None,
+            });
+        }
+        let outbox = core.inbound.reply_outbox_path();
+        let line = serde_json::to_string(&json!({
+            "replyId": "abc",
+            "inboundId": id,
+            "text": "exact reply",
+            "at": 20,
+        }))
+        .unwrap();
+        std::fs::write(&outbox, format!("{line}\n")).unwrap();
+        assert_eq!(core.poll_dori_replies(), 1);
+        let thread = core.dori_thread().unwrap();
+        let exact: Vec<&Message> =
+            thread.messages.iter().filter(|m| m.text == "exact reply").collect();
+        assert_eq!(exact.len(), 1, "reply abc is not deduped against reply-abc-def");
+        assert_eq!(exact[0].reply_id.as_deref(), Some("abc"));
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn client_queue_delivers_one_oversized_frame_and_bounds_followup_backlog() {
+        let (tx, rx) = ClientSender::channel();
+        let huge = "z".repeat(CLIENT_QUEUE_MAX_BYTES + 1);
+        let huge_line = json!({"type": "huge", "data": huge}).to_string();
+        assert!(tx.send_line(huge_line.clone()));
+        assert!(tx.pending().1 > CLIENT_QUEUE_MAX_BYTES, "one-off large frame is queued");
+        assert!(tx.send_line("{\"type\":\"after\"}".to_string()));
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), huge_line);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), "{\"type\":\"after\"}");
+        assert!(!tx.is_closed(), "delivering a single oversized frame keeps the connection open");
+        let huge2 = "q".repeat(CLIENT_QUEUE_MAX_BYTES + 1);
+        assert!(tx.send_line(huge2));
+        let chunk = "a".repeat(900 * 1024);
+        assert!(tx.send_line(format!("1{chunk}")));
+        assert!(tx.send_line(format!("2{chunk}")));
+        assert!(!tx.send_line(format!("3{chunk}")), "follow-up backlog stays byte-bounded");
+        assert!(!tx.is_closed(), "dropped broadcast keeps the connection open");
+        for _ in 0..3 {
+            assert!(rx.recv_timeout(Duration::from_secs(1)).is_some());
+        }
+        assert!(tx.send_line("{\"type\":\"after-overflow\"}".to_string()));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(1)).unwrap(),
+            "{\"type\":\"after-overflow\"}"
+        );
+    }
+
+    #[test]
+    fn terminal_attach_boundary_does_not_merge_pre_snapshot_output() {
+        let (tx, rx) = ClientSender::channel();
+        let output = |sequence: u64, data: &str| {
+            Outbound::from_broadcast(&json!({
+                "type": "terminal_event",
+                "threadId": "t1",
+                "terminalId": "term1",
+                "event": { "type": "output", "data": data, "sequence": sequence },
+            }))
+        };
+        assert!(tx.push(output(1, "pre")));
+        assert!(tx.push(output(2, "post")));
+        let snapshot = json!({
+            "id": 9,
+            "type": "terminal_attach",
+            "event": { "type": "snapshot", "snapshot": { "history": "pre", "sequence": 1 } }
+        });
+        assert!(tx.send_response(snapshot.to_string()));
+        let mut events = Vec::new();
+        let mut snapshot_sequence = None;
+        let mut history = String::new();
+        for _ in 0..3 {
+            let line = rx.recv_timeout(Duration::from_secs(1)).expect("queued frame");
+            let value: Value = serde_json::from_str(&line).unwrap();
+            if value["type"] == "terminal_event" {
+                events.push(value["event"].clone());
+            } else if value["type"] == "terminal_attach" {
+                snapshot_sequence = value["event"]["snapshot"]["sequence"].as_u64();
+                history =
+                    value["event"]["snapshot"]["history"].as_str().unwrap_or_default().to_string();
+            }
+        }
+        assert_eq!(events.len(), 2, "attach boundary keeps terminal chunks separate");
+        assert_eq!(events[0]["sequence"], 1);
+        assert_eq!(events[0]["data"], "pre");
+        assert_eq!(events[1]["sequence"], 2);
+        assert_eq!(events[1]["data"], "post");
+        assert_eq!(snapshot_sequence, Some(1));
+        let snapshot_sequence = snapshot_sequence.unwrap_or(0);
+        let after_snapshot: String = events
+            .iter()
+            .filter(|event| event["sequence"].as_u64().unwrap_or(0) > snapshot_sequence)
+            .filter_map(|event| event["data"].as_str())
+            .collect();
+        assert_eq!(format!("{history}{after_snapshot}"), "prepost");
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn oversized_response_is_admitted_with_small_broadcast_queued() {
+        let (tx, rx) = ClientSender::channel();
+        let broadcast = json!({"type": "threads_changed", "threads": []}).to_string();
+        assert!(
+            tx.push(Outbound::from_broadcast(&json!({"type": "threads_changed", "threads": []})))
+        );
+        let huge = "q".repeat(CLIENT_QUEUE_MAX_BYTES + 1024);
+        let huge_line = format!("{{\"type\":\"inbound_list\",\"data\":\"{huge}\"}}");
+        assert!(
+            tx.send_response(huge_line.clone()),
+            "direct response admitted with broadcast queued"
+        );
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), broadcast);
+        assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), huge_line);
+        assert!(!tx.is_closed());
+    }
+
+    #[test]
+    fn oversized_inbound_list_response_is_delivered_and_connection_stays_open() {
+        let base = std::env::temp_dir().join(format!(
+            "helmr-host-large-inbound-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let state_dir = base.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let dori_home = base.join("dori-home");
+        std::fs::create_dir_all(dori_home.join("state/inbound")).unwrap();
+        let rows: Vec<Value> = (0..600usize)
+            .map(|index| {
+                json!({
+                    "id": format!("inb-{}", index + 1),
+                    "source": "dori",
+                    "channel": "direct",
+                    "sender": "Dori",
+                    "text": "x".repeat(4000),
+                    "status": "new",
+                    "receivedAt": 1000 + index as u64,
+                })
+            })
+            .collect();
+        let stored = json!({"inbound": rows, "outbound": [], "next_id": 600, "replies": []});
+        std::fs::write(state_dir.join("bot-inbound.json"), serde_json::to_vec(&stored).unwrap())
+            .unwrap();
+        let mut opts = test_options("large-inbound");
+        opts.state_dir = state_dir;
+        opts.dori_home = dori_home;
+        opts.dori_bridge_target = Some("lead".into());
+        opts.human_token = Some("human-secret".into());
+        let shared = Arc::new(Shared::new(opts));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_shared = Arc::clone(&shared);
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let _ = handle_client(server_shared, stream);
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        stream.set_nodelay(true).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = stream;
+        let hello = read_host_value(&mut reader);
+        assert_eq!(hello["type"], "hello");
+        authenticate_test_host(&mut reader, &mut writer, "human-secret");
+        writer
+            .write_all(format!("{}\n", json!({"id": 10, "type": "inbound_list"})).as_bytes())
+            .unwrap();
+        writer.flush().unwrap();
+        let mut raw = String::new();
+        let response = loop {
+            raw.clear();
+            let read = reader.read_line(&mut raw).expect("read large inbound_list line");
+            assert!(read > 0, "connection closed before the oversized response arrived");
+            let value: Value = serde_json::from_str(raw.trim()).expect("valid host JSON line");
+            if value.get("id").and_then(Value::as_u64) == Some(10) {
+                break value;
+            }
+        };
+        assert_eq!(response["type"], "inbound_list");
+        assert_eq!(response["inbound"].as_array().unwrap().len(), 600);
+        assert!(
+            raw.len() > CLIENT_QUEUE_MAX_BYTES,
+            "response exceeds the old 2MiB frame cap: {} bytes",
+            raw.len()
+        );
+        writer.write_all(format!("{}\n", json!({"id": 11, "type": "ping"})).as_bytes()).unwrap();
+        writer.flush().unwrap();
+        let pong = read_host_until_id(&mut reader, 11);
+        assert_eq!(pong["type"], "pong", "connection remains open after >2MiB response");
+        drop(reader);
+        drop(writer);
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn parallel_dori_requests_are_capped_and_rejected_over_limit() {
+        let base = std::env::temp_dir().join(format!(
+            "helmr-host-dori-cap-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let state_dir = base.join("state").join("host");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let dori_home = base.join("dori-home");
+        std::fs::create_dir_all(dori_home.join("state/inbound")).unwrap();
+        std::fs::write(dori_home.join("roles.json"), r#"{"lead":"hc:t1"}"#).unwrap();
+        let marker = base.join("runs.txt");
+        let script = dori_fake_exe_path(&dori_home);
+        let source = format!(
+            r#"use std::io::Write;
+fn main() {{
+  if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open({:?}) {{
+    let _ = writeln!(file, "run");
+  }}
+  std::thread::sleep(std::time::Duration::from_millis(1500));
+  println!("DELIVERED");
+}}
+"#,
+            marker.to_string_lossy()
+        );
+        build_fake_dori_from_source(&script, &source);
+        let mut opts = test_options("dori-cap");
+        opts.state_dir = state_dir;
+        opts.dori_home = dori_home;
+        opts.dori_bin = script.to_string_lossy().into_owned();
+        opts.dori_bridge_target = Some("lead".into());
+        opts.dori_send_timeout = Duration::from_secs(4);
+        let shared = Arc::new(Shared::new(opts));
+        let requests = DORI_SEND_MAX_WORKERS + 4;
+        let mut handles = Vec::new();
+        for index in 0..requests {
+            let shared = Arc::clone(&shared);
+            handles.push(std::thread::spawn(move || {
+                dispatch(
+                    &shared,
+                    &json!({
+                        "type": "dori_chat_send",
+                        "text": format!("parallel {index}"),
+                        "messageId": format!("msg-parallel-{index}"),
+                    }),
+                )
+                .unwrap()
+            }));
+        }
+        let mut accepted = Vec::new();
+        let mut rejected = 0usize;
+        for handle in handles {
+            let reply = handle.join().unwrap();
+            if reply.get("ok").and_then(Value::as_bool) == Some(true) {
+                accepted.push(reply["inboundId"].as_str().expect("inboundId").to_string());
+            } else {
+                assert!(
+                    reply
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .contains("too many concurrent Dori sends"),
+                    "unexpected rejection: {reply}"
+                );
+                rejected += 1;
+            }
+        }
+        assert!(accepted.len() <= DORI_SEND_MAX_WORKERS, "workers capped: {}", accepted.len());
+        assert!(
+            rejected >= requests - DORI_SEND_MAX_WORKERS,
+            "over-cap requests rejected: {rejected}"
+        );
+        assert!(!accepted.is_empty(), "at least one request runs");
+        let deadline = Instant::now() + Duration::from_secs(6);
+        loop {
+            let delivered = {
+                let core = shared.lock();
+                accepted.iter().all(|id| {
+                    core.inbound.get(id).is_some_and(|row| {
+                        row.get("doriPushStatus").and_then(Value::as_str) == Some("delivered")
+                    })
+                })
+            };
+            if delivered {
+                break;
+            }
+            assert!(Instant::now() < deadline, "accepted parallel sends did not deliver");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let runs = std::fs::read_to_string(&marker).unwrap_or_default().lines().count();
+        assert_eq!(runs, accepted.len(), "only accepted requests spawned Dori children");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn timed_out_dori_send_reports_queued_when_inbox_has_text() {
+        let base = std::env::temp_dir().join(format!(
+            "helmr-host-dori-timeout-queued-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let state_dir = base.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let dori_home = base.join("dori-home");
+        std::fs::create_dir_all(dori_home.join("state/inbound")).unwrap();
+        std::fs::write(dori_home.join("roles.json"), r#"{"lead":"hc:t1"}"#).unwrap();
+        let script = dori_fake_exe_path(&dori_home);
+        let source = r#"fn main() {
+  let payload = std::env::args().nth(4).unwrap_or_default();
+  let home = std::env::var("DORI_HOME").unwrap();
+  let dir = std::path::Path::new(&home).join("inbox");
+  let _ = std::fs::create_dir_all(&dir);
+  let line = format!("{{\"text\":{}}}", format!("{:?}", payload));
+  let _ = std::fs::write(dir.join("queued.jsonl"), format!("{}\n", line));
+  std::thread::sleep(std::time::Duration::from_millis(1500));
+}
+"#;
+        build_fake_dori_from_source(&script, source);
+        let mut opts = test_options("dori-timeout-queued");
+        opts.state_dir = state_dir;
+        opts.dori_home = dori_home;
+        opts.dori_bin = script.to_string_lossy().into_owned();
+        opts.dori_bridge_target = Some("lead".into());
+        opts.dori_send_timeout = Duration::from_millis(800);
+        let mut core = Core::new(opts);
+        let sent = core.dori_chat_send("Queued before hang", Some("msg-queued-hang")).unwrap();
+        assert_eq!(sent["status"], "queued", "hung-but-enqueued send is queued: {sent}");
+        let row = core.inbound.get(sent["inboundId"].as_str().unwrap()).unwrap();
+        assert_eq!(row["doriPushStatus"], "queued");
+        assert!(row["doriPushNextAt"].is_null(), "queued send is not retried: {row}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn event_hot_path_benchmark_measures_events_and_bytes() {
+        let mut opts = test_options("event-bench");
+        opts.no_seed_thread = true;
+        let mut core = Core::new(opts);
+        let (tx, rx) = ClientSender::channel();
+        core.clients.push(ClientSink { id: 1, tx, human: Arc::new(AtomicBool::new(true)) });
+        core.log_events = false;
+        let count = 20_000usize;
+        let delta = "x".repeat(64);
+        let started = Instant::now();
+        for _ in 0..count {
+            core.broadcast_event("thr-bench", json!({ "type": "text_delta", "delta": delta }));
+        }
+        let enqueue_elapsed = started.elapsed();
+        let (queued_items, queued_bytes) = core.clients[0].tx.pending();
+        assert!(queued_items <= CLIENT_QUEUE_MAX_ITEMS);
+        assert!(queued_bytes <= CLIENT_QUEUE_MAX_BYTES);
+        let recv_started = Instant::now();
+        let line = rx.recv_timeout(Duration::from_secs(2)).expect("coalesced line");
+        let drain_elapsed = recv_started.elapsed();
+        let event: Value = serde_json::from_str(&line).unwrap();
+        let events_per_sec = count as f64 / enqueue_elapsed.as_secs_f64();
+        let bytes_per_sec = line.len() as f64 / drain_elapsed.as_secs_f64();
+        println!(
+            "bench event hot path: {count} events enqueued in {enqueue_elapsed:?} ({events_per_sec:.0} events/s), {queued_items} queued item(s), encoded {} bytes in {drain_elapsed:?} ({bytes_per_sec:.0} bytes/s)",
+            line.len()
+        );
+        assert_eq!(event["event"]["delta"].as_str().unwrap().len(), count * delta.len());
+        assert!(events_per_sec > 2_000.0, "event hot path too slow: {events_per_sec:.0}/s");
+        assert!(line.len() >= count * delta.len(), "encoded payload keeps every byte");
+        let _ = std::fs::remove_dir_all(&core.opts.state_dir);
+    }
+
+    #[test]
+    fn dori_send_timeout_kills_grandchild_holding_pipes() {
+        let base = std::env::temp_dir().join(format!(
+            "helmr-host-dori-grandchild-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let state_dir = base.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let dori_home = base.join("dori-home");
+        std::fs::create_dir_all(dori_home.join("state/inbound")).unwrap();
+        std::fs::write(dori_home.join("roles.json"), r#"{"lead":"hc:t1"}"#).unwrap();
+        let marker = base.join("ticks.txt");
+        let script = dori_fake_exe_path(&dori_home);
+        let source = format!(
+            r#"use std::io::Write;
+fn main() {{
+  let args: Vec<String> = std::env::args().collect();
+  let marker = {:?};
+  if args.iter().any(|arg| arg == "--grandchild") {{
+    for i in 0..200u64 {{
+      if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&marker) {{
+        let _ = writeln!(f, "g{{}}", i);
+      }}
+      std::thread::sleep(std::time::Duration::from_millis(20));
+    }}
+    return;
+  }}
+  let exe = std::env::current_exe().unwrap();
+  let _child = std::process::Command::new(exe).arg("--grandchild").spawn().unwrap();
+  for i in 0..200u64 {{
+    if let Ok(mut f) = std::fs::OpenOptions::new().create(true).append(true).open(&marker) {{
+      let _ = writeln!(f, "p{{}}", i);
+    }}
+    std::thread::sleep(std::time::Duration::from_millis(20));
+  }}
+  println!("DELIVERED");
+}}
+"#,
+            marker.to_string_lossy()
+        );
+        build_fake_dori_from_source(&script, &source);
+        let mut opts = test_options("dori-grandchild");
+        opts.state_dir = state_dir.clone();
+        opts.dori_home = dori_home.clone();
+        opts.dori_bin = script.to_string_lossy().into_owned();
+        opts.dori_bridge_target = Some("lead".into());
+        opts.dori_send_timeout = Duration::from_millis(800);
+        let shared = Arc::new(Shared::new(opts));
+        let started = Instant::now();
+        let reply = dispatch(
+            &shared,
+            &json!({"type":"dori_chat_send","text":"Tree hang","messageId":"msg-tree"}),
+        )
+        .unwrap();
+        assert_eq!(reply["ok"], true, "{reply}");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let row = loop {
+            let row = shared.lock().inbound.list().into_iter().next().unwrap_or(Value::Null);
+            if row.get("doriPushStatus").and_then(Value::as_str) == Some("failed") {
+                break row;
+            }
+            assert!(Instant::now() < deadline, "tree timeout was not recorded: {row}");
+            std::thread::sleep(Duration::from_millis(20));
+        };
+        let elapsed = started.elapsed();
+        assert!(
+            row.get("doriPushError")
+                .and_then(Value::as_str)
+                .is_some_and(|error| error.contains("timed out")),
+            "timeout reason recorded: {row}"
+        );
+        assert!(elapsed < Duration::from_secs(2), "run returned within timeout bound: {elapsed:?}");
+        let ticks = std::fs::read_to_string(&marker).unwrap_or_default();
+        assert!(ticks.lines().any(|line| line.starts_with('g')), "grandchild ran: {ticks}");
+        let ticks_after = ticks.lines().count();
+        std::thread::sleep(Duration::from_millis(200));
+        let ticks_later = std::fs::read_to_string(&marker).unwrap_or_default().lines().count();
+        assert_eq!(ticks_later, ticks_after, "grandchild was killed with the process tree");
+        println!(
+            "bench tree kill: failure_recorded_in={elapsed:?} grandchild_ticks={ticks_after} after_wait={ticks_later}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    fn read_host_value(reader: &mut BufReader<TcpStream>) -> Value {
+        let mut line = String::new();
+        let read = reader.read_line(&mut line).expect("read helmr-host line");
+        assert!(read > 0, "helmr-host closed the connection unexpectedly");
+        serde_json::from_str(line.trim()).expect("valid host JSON line")
+    }
+
+    fn read_host_until_id(reader: &mut BufReader<TcpStream>, id: u64) -> Value {
+        loop {
+            let value = read_host_value(reader);
+            if value.get("id").and_then(Value::as_u64) == Some(id) {
+                return value;
+            }
+        }
+    }
+
+    fn authenticate_test_host(
+        reader: &mut BufReader<TcpStream>,
+        writer: &mut TcpStream,
+        token: &str,
+    ) {
+        writer
+            .write_all(
+                format!("{}\n", json!({"id": 900, "type": "authenticate", "token": token}))
+                    .as_bytes(),
+            )
+            .unwrap();
+        writer.flush().unwrap();
+        let auth = read_host_until_id(reader, 900);
+        assert_eq!(auth["ok"], true, "test host auth failed: {auth}");
+    }
+
+    #[test]
+    fn inbound_reply_dori_worker_keeps_real_connection_responsive() {
+        let base = std::env::temp_dir().join(format!(
+            "helmr-host-dori-reply-tcp-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let state_dir = base.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let dori_home = base.join("dori-home");
+        std::fs::create_dir_all(dori_home.join("state/inbound")).unwrap();
+        std::fs::write(dori_home.join("roles.json"), r#"{"lead":"hc:t1"}"#).unwrap();
+        let script = dori_fake_exe_path(&dori_home);
+        let source = r#"fn main() {
+  std::thread::sleep(std::time::Duration::from_millis(1200));
+  println!("DELIVERED");
+}
+"#;
+        build_fake_dori_from_source(&script, source);
+        let mut opts = test_options("dori-reply-tcp");
+        opts.state_dir = state_dir.clone();
+        opts.dori_home = dori_home.clone();
+        opts.dori_bin = script.to_string_lossy().into_owned();
+        opts.dori_bridge_target = Some("lead".into());
+        opts.human_token = Some("human-secret".into());
+        let shared = Arc::new(Shared::new(opts));
+        let added = dispatch(
+            &shared,
+            &json!({
+                "type": "inbound_add",
+                "source":"dori",
+                "channel":"direct",
+                "sender":"Dori",
+                "text":"Need an answer"
+            }),
+        )
+        .unwrap();
+        let inbound_id = added["item"]["id"].as_str().unwrap().to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_shared = Arc::clone(&shared);
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let _ = handle_client(server_shared, stream);
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        stream.set_nodelay(true).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = stream;
+        let hello = read_host_value(&mut reader);
+        assert_eq!(hello["type"], "hello");
+        authenticate_test_host(&mut reader, &mut writer, "human-secret");
+        let started = Instant::now();
+        writer
+            .write_all(
+                format!(
+                    "{}
+",
+                    json!({"id":1,"type":"inbound_reply","itemId": inbound_id,"text":"Reply via TCP","action":"reply"})
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        writer.flush().unwrap();
+        let reply = read_host_until_id(&mut reader, 1);
+        let reply_elapsed = started.elapsed();
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["pending"], true, "{reply}");
+        assert!(reply.get("item").is_none(), "pending reply carries no stale item: {reply}");
+        assert!(reply.get("inbound").is_none(), "pending reply carries no stale snapshot: {reply}");
+        assert!(
+            reply.get("unread").is_none(),
+            "pending reply carries no stale unread count: {reply}"
+        );
+        assert!(
+            reply_elapsed < Duration::from_millis(500),
+            "reply RPC stalled on dori: {reply_elapsed:?}"
+        );
+        let ping_started = Instant::now();
+        writer
+            .write_all(
+                format!(
+                    "{}
+",
+                    json!({"id":2,"type":"ping"})
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        writer.flush().unwrap();
+        let pong = read_host_until_id(&mut reader, 2);
+        let ping_elapsed = ping_started.elapsed();
+        assert_eq!(pong["type"], "pong");
+        assert!(
+            ping_elapsed < Duration::from_millis(500),
+            "ping stalled behind dori reply: {ping_elapsed:?}"
+        );
+        println!(
+            "bench inbound_reply tcp: reply_rpc={reply_elapsed:?} same_connection_ping={ping_elapsed:?}"
+        );
+        let deadline = Instant::now() + Duration::from_secs(3);
+        loop {
+            let row = shared.lock().inbound.get(&inbound_id).unwrap_or(Value::Null);
+            if row.get("replyStatus").and_then(Value::as_str) == Some("delivered") {
+                assert_eq!(row["reply"], "Reply via TCP");
+                break;
+            }
+            assert!(Instant::now() < deadline, "async dori reply was not recorded: {row}");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(reader);
+        drop(writer);
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn fast_dori_answer_does_not_get_overwritten_by_pending_reply_frame() {
+        let base = std::env::temp_dir().join(format!(
+            "helmr-host-pending-order-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let state_dir = base.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let dori_home = base.join("dori-home");
+        std::fs::create_dir_all(dori_home.join("state/inbound")).unwrap();
+        std::fs::write(dori_home.join("roles.json"), r#"{"lead":"hc:t1"}"#).unwrap();
+        let missing =
+            dori_home.join(if cfg!(windows) { "missing-dori.exe" } else { "missing-dori" });
+        let mut opts = test_options("pending-order");
+        opts.state_dir = state_dir.clone();
+        opts.dori_home = dori_home.clone();
+        opts.dori_bin = missing.to_string_lossy().into_owned();
+        opts.dori_bridge_target = Some("lead".into());
+        opts.human_token = Some("human-secret".into());
+        let shared = Arc::new(Shared::new(opts));
+        let added = dispatch(
+            &shared,
+            &json!({
+                "type": "inbound_add",
+                "source": "dori",
+                "channel": "direct",
+                "sender": "Dori",
+                "text": "Fast answer race"
+            }),
+        )
+        .unwrap();
+        let inbound_id = added["item"]["id"].as_str().unwrap().to_string();
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_shared = Arc::clone(&shared);
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let _ = handle_client(server_shared, stream);
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        stream.set_nodelay(true).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = stream;
+        let hello = read_host_value(&mut reader);
+        assert_eq!(hello["type"], "hello");
+        authenticate_test_host(&mut reader, &mut writer, "human-secret");
+        writer
+            .write_all(
+                format!(
+                    "{}
+",
+                    json!({"id": 1, "type": "inbound_reply", "itemId": inbound_id, "text": "Fast reply", "action": "reply"})
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        writer.flush().unwrap();
+        let deadline = Instant::now() + Duration::from_secs(3);
+        let mut pending_seen = false;
+        let mut fresh_seen = false;
+        let mut displayed = Vec::new();
+        while Instant::now() < deadline && !(pending_seen && fresh_seen) {
+            let value = read_host_value(&mut reader);
+            if let Some(list) = value.get("inbound").and_then(Value::as_array) {
+                displayed = list.clone();
+            }
+            let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+            if kind == "inbound_reply"
+                && value.get("id").and_then(Value::as_u64) == Some(1)
+                && value.get("pending").and_then(Value::as_bool) == Some(true)
+            {
+                assert!(
+                    value.get("inbound").is_none(),
+                    "pending reply has fresh-looking snapshot: {value}"
+                );
+                pending_seen = true;
+            }
+            if kind == "inbound_changed" {
+                let fresh = displayed.iter().any(|row| {
+                    row.get("id").and_then(Value::as_str) == Some(inbound_id.as_str())
+                        && row.get("replyStatus").and_then(Value::as_str) == Some("failed")
+                });
+                if fresh {
+                    fresh_seen = true;
+                }
+            }
+        }
+        assert!(pending_seen, "pending reply frame was delivered");
+        assert!(fresh_seen, "worker completion broadcast was delivered");
+        let row = displayed
+            .iter()
+            .find(|row| row.get("id").and_then(Value::as_str) == Some(inbound_id.as_str()))
+            .expect("displayed inbound row");
+        assert_eq!(
+            row["reply"], "Fast reply",
+            "pending reply frame must not regress fresh row: {row}"
+        );
+        assert_eq!(row["replyStatus"], "failed", "fresh worker state stays visible: {row}");
+        drop(reader);
+        drop(writer);
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn inbound_ignore_wins_over_pending_dori_reply() {
+        let base = std::env::temp_dir().join(format!(
+            "helmr-host-dori-first-wins-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let state_dir = base.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let dori_home = base.join("dori-home");
+        std::fs::create_dir_all(dori_home.join("state/inbound")).unwrap();
+        std::fs::write(dori_home.join("roles.json"), r#"{"lead":"hc:t1"}"#).unwrap();
+        let marker = base.join("done.txt");
+        let script = dori_fake_exe_path(&dori_home);
+        let source = format!(
+            r#"fn main() {{
+  std::thread::sleep(std::time::Duration::from_millis(600));
+  let _ = std::fs::write({:?}, "done");
+  println!("DELIVERED");
+}}
+"#,
+            marker.to_string_lossy()
+        );
+        build_fake_dori_from_source(&script, &source);
+        let mut opts = test_options("dori-first-wins");
+        opts.state_dir = state_dir.clone();
+        opts.dori_home = dori_home.clone();
+        opts.dori_bin = script.to_string_lossy().into_owned();
+        opts.dori_bridge_target = Some("lead".into());
+        let shared = Arc::new(Shared::new(opts));
+        let added = dispatch(
+            &shared,
+            &json!({
+                "type": "inbound_add",
+                "source":"dori",
+                "channel":"direct",
+                "sender":"Dori",
+                "text":"Ignore race"
+            }),
+        )
+        .unwrap();
+        let inbound_id = added["item"]["id"].as_str().unwrap().to_string();
+        let reply = dispatch(
+            &shared,
+            &json!({"type":"inbound_reply","itemId": inbound_id,"text":"Late reply","action":"reply"}),
+        )
+        .unwrap();
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["pending"], true, "{reply}");
+        let ignored =
+            dispatch(&shared, &json!({"type":"inbound_ignore","itemId": inbound_id})).unwrap();
+        assert_eq!(ignored["ok"], true, "{ignored}");
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !marker.exists() {
+            assert!(Instant::now() < deadline, "fake dori did not finish");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        let row = shared.lock().inbound.get(&inbound_id).unwrap();
+        assert_eq!(row["status"], "ignored", "ignored row keeps its state: {row}");
+        assert!(row["reply"].is_null(), "late Dori reply did not overwrite ignored row: {row}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn reply_outbox_retains_entry_when_inbound_save_fails_until_reopen() {
+        let base = std::env::temp_dir().join(format!(
+            "helmr-host-outbox-save-fail-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let state_dir = base.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let make_options = || {
+            let mut opts = test_options("outbox-save-fail");
+            opts.state_dir = state_dir.clone();
+            opts.dori_home = base.join("missing-dori-home");
+            opts.dori_bridge_target = None;
+            opts
+        };
+        let mut core = Core::new(make_options());
+        let sent = core.dori_chat_send("Need durable reply", Some("msg-save-fail")).unwrap();
+        let inbound_id = sent["inboundId"].as_str().unwrap().to_string();
+        let path = core.inbound.reply_outbox_path();
+        let entry = json!({
+            "replyId": "sf-1",
+            "inboundId": inbound_id,
+            "text": "Persist me",
+            "at": 50,
+        });
+        std::fs::write(&path, format!("{}\n", serde_json::to_string(&entry).unwrap())).unwrap();
+        core.inbound.set_fail_saves(true);
+        assert_eq!(core.poll_dori_replies(), 1);
+        assert!(
+            std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0) > 0,
+            "outbox is kept when the inbound save fails"
+        );
+        drop(core);
+        let mut reopened = Core::new(make_options());
+        assert_eq!(reopened.poll_dori_replies(), 1, "reopen replays the retained outbox line");
+        let row = reopened
+            .inbound
+            .list()
+            .into_iter()
+            .find(|row| row["id"] == inbound_id.as_str())
+            .unwrap();
+        assert_eq!(row["status"], "answered");
+        assert_eq!(row["reply"], "Persist me");
+        assert_eq!(row["replyStatus"], "delivered");
+        let thread = reopened.dori_thread().unwrap();
+        let bubbles = thread.messages.iter().filter(|m| m.text == "Persist me").count();
+        assert_eq!(bubbles, 1, "replayed reply adds no duplicate chat bubble");
+        assert_eq!(std::fs::metadata(&path).map(|meta| meta.len()).unwrap_or(0), 0);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn overlapping_dori_sends_keep_thread_running_until_all_finish() {
+        let base = std::env::temp_dir().join(format!(
+            "helmr-host-dori-overlap-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let state_dir = base.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let dori_home = base.join("dori-home");
+        std::fs::create_dir_all(dori_home.join("state/inbound")).unwrap();
+        std::fs::write(dori_home.join("roles.json"), r#"{"lead":"hc:t1"}"#).unwrap();
+        let script = dori_fake_exe_path(&dori_home);
+        let source = r#"fn main() {
+  let text = std::env::args().collect::<Vec<_>>().join(" ");
+  let delay = if text.contains("quick") { 150 } else { 1200 };
+  std::thread::sleep(std::time::Duration::from_millis(delay));
+  println!("DELIVERED");
+}
+"#;
+        build_fake_dori_from_source(&script, source);
+        let mut opts = test_options("dori-overlap");
+        opts.state_dir = state_dir.clone();
+        opts.dori_home = dori_home.clone();
+        opts.dori_bin = script.to_string_lossy().into_owned();
+        opts.dori_bridge_target = Some("lead".into());
+        let shared = Arc::new(Shared::new(opts));
+        let quick = dispatch(
+            &shared,
+            &json!({"type":"dori_chat_send","text":"quick message","messageId":"msg-quick"}),
+        )
+        .unwrap();
+        assert_eq!(quick["status"], "pending");
+        let quick_id = quick["inboundId"].as_str().unwrap().to_string();
+        let slow = dispatch(
+            &shared,
+            &json!({"type":"dori_chat_send","text":"slow message","messageId":"msg-slow"}),
+        )
+        .unwrap();
+        assert_eq!(slow["status"], "pending");
+        let slow_id = slow["inboundId"].as_str().unwrap().to_string();
+        let deadline = Instant::now() + Duration::from_secs(4);
+        loop {
+            let row = shared.lock().inbound.get(&quick_id).unwrap_or(Value::Null);
+            if row.get("doriPushStatus").and_then(Value::as_str) == Some("delivered") {
+                break;
+            }
+            assert!(Instant::now() < deadline, "quick dori send did not finish: {row}");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let slow_row = shared.lock().inbound.get(&slow_id).unwrap_or(Value::Null);
+        assert_ne!(
+            slow_row.get("doriPushStatus").and_then(Value::as_str),
+            Some("delivered"),
+            "slow send should still be pending: {slow_row}"
+        );
+        assert!(
+            shared.lock().dori_thread().unwrap().running,
+            "thread stays running while the slow dori send is still pending"
+        );
+        loop {
+            if !shared.lock().dori_thread().unwrap().running {
+                break;
+            }
+            assert!(Instant::now() < deadline, "thread never finished after all sends");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn server_overflow_drops_broadcasts_without_closing_connection() {
+        let base = std::env::temp_dir().join(format!(
+            "helmr-host-overflow-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let state_dir = base.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let mut opts = test_options("overflow");
+        opts.state_dir = state_dir.clone();
+        opts.no_seed_thread = true;
+        opts.dori_home = base.join("missing-dori-home");
+        let shared = Arc::new(Shared::new(opts));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_shared = Arc::clone(&shared);
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let _ = handle_client(server_shared, stream);
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        stream.set_nodelay(true).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut hello_reader = BufReader::new(stream.try_clone().unwrap());
+        let hello = read_host_value(&mut hello_reader);
+        assert_eq!(hello["type"], "hello");
+        let mut writer = stream.try_clone().unwrap();
+        let reader_stream = stream.try_clone().unwrap();
+        let (pong_tx, pong_rx) = mpsc::channel();
+        let reader = std::thread::spawn(move || {
+            let mut reader = BufReader::new(reader_stream);
+            let mut line = String::new();
+            loop {
+                line.clear();
+                match reader.read_line(&mut line) {
+                    Ok(0) | Err(_) => break,
+                    Ok(_) => {
+                        if let Ok(value) = serde_json::from_str::<Value>(line.trim())
+                            && value.get("id").and_then(Value::as_u64) == Some(77)
+                        {
+                            let _ = pong_tx.send(value);
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(1));
+                    }
+                }
+            }
+        });
+        let sender = {
+            let core = shared.lock();
+            assert_eq!(core.clients.len(), 1);
+            core.clients[0].tx.clone()
+        };
+        let chunk = "x".repeat(4 * 1024);
+        let broadcast = format!("{{\"type\":\"blob\",\"data\":\"{chunk}\"}}");
+        let mut overflowed = false;
+        for _ in 0..20_000 {
+            if !sender.send_line(broadcast.clone()) {
+                overflowed = true;
+                break;
+            }
+        }
+        assert!(overflowed, "broadcast backlog dropped overflow");
+        writer
+            .write_all(
+                format!(
+                    "{}
+",
+                    json!({"id": 77, "type": "ping"})
+                )
+                .as_bytes(),
+            )
+            .unwrap();
+        writer.flush().unwrap();
+        let pong = pong_rx.recv_timeout(Duration::from_secs(8)).expect("pong after overflow");
+        assert_eq!(pong["type"], "pong", "RPC response survives broadcast overflow: {pong}");
+        assert_eq!(
+            shared.lock().clients.len(),
+            1,
+            "overflow keeps the client in the broadcast list"
+        );
+        let _ = reader.join();
+        drop(sender);
+        drop(hello_reader);
+        drop(writer);
+        drop(stream);
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn client_partial_request_survives_read_timeout() {
+        let base = std::env::temp_dir().join(format!(
+            "helmr-host-partial-frame-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let state_dir = base.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let mut opts = test_options("partial-frame");
+        opts.state_dir = state_dir.clone();
+        opts.no_seed_thread = true;
+        opts.dori_home = base.join("missing-dori-home");
+        let shared = Arc::new(Shared::new(opts));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server_shared = Arc::clone(&shared);
+        let server = std::thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let _ = handle_client(server_shared, stream);
+        });
+        let stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = stream;
+        let hello = read_host_value(&mut reader);
+        assert_eq!(hello["type"], "hello");
+        let request = json!({"id": 11, "type": "ping"}).to_string();
+        let split = request.len() / 2;
+        writer.write_all(&request.as_bytes()[..split]).unwrap();
+        writer.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(400));
+        writer.write_all(&request.as_bytes()[split..]).unwrap();
+        writer.write_all(b"\n").unwrap();
+        writer.flush().unwrap();
+        let pong = read_host_until_id(&mut reader, 11);
+        assert_eq!(pong["type"], "pong");
+        drop(reader);
+        drop(writer);
+        let _ = server.join();
+        let _ = std::fs::remove_dir_all(&base);
     }
 
     #[cfg(windows)]

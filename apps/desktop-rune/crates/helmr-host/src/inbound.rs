@@ -5,10 +5,14 @@
 //! a bridge target is explicitly configured. Inbound text is capped and control characters are
 //! stripped before anything is stored or broadcast.
 
+use std::collections::HashSet;
 use std::fs;
+use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::{Value, json};
 
@@ -22,6 +26,12 @@ const MAX_SYNC_FILES: usize = 20;
 pub const DORI_PUSH_RETRY_DELAYS_MS: [u64; 3] = [10_000, 30_000, 90_000];
 const MAX_RECENT_LANES: usize = 12;
 const MAX_SKILL_FILES: usize = 100;
+const MAX_REPLY_IDS: usize = 2000;
+const OUTBOX_LOCK_STALE_MS: u64 = 30_000;
+static OUTBOX_LOCK_SEQUENCE: AtomicU64 = AtomicU64::new(1);
+const NO_DORI_TARGET: &str =
+    "Dori home was not found and no target is configured on this HelmR host.";
+pub const DORI_SEND_TIMEOUT: Duration = Duration::from_secs(8);
 
 /// Minimal helper written into the host state directory. Dori runs it with Bun after a HelmR
 /// inbound; it appends one JSONL reply entry next to itself and never knows any absolute path.
@@ -50,8 +60,51 @@ const entry = {
   at: Date.now(),
   source: 'helmr-reply-helper'
 };
-fs.appendFileSync(path.join(__dirname, 'dori-replies.jsonl'), JSON.stringify(entry) + '\n');
-console.log('HELMR_REPLY_QUEUED ' + entry.replyId);
+const outbox = path.join(__dirname, 'dori-replies.jsonl');
+const lock = path.join(__dirname, 'dori-replies.lock');
+const lockToken = 'helper:' + process.pid + ':' + Date.now() + '-' + Math.random().toString(36).slice(2, 8);
+async function appendLocked(text) {
+  const deadline = Date.now() + 15000;
+  let delay = 5;
+  for (;;) {
+    let fd = null;
+    try {
+      fd = fs.openSync(lock, 'wx');
+      try { fs.writeSync(fd, lockToken); } catch {}
+    } catch (error) {
+      if (error.code !== 'EEXIST') throw error;
+      try {
+        const age = Date.now() - fs.statSync(lock).mtimeMs;
+        if (age > 30000) {
+          try { fs.unlinkSync(lock); } catch {}
+          continue;
+        }
+      } catch (statError) {
+        if (statError && statError.code === 'ENOENT') continue;
+      }
+      if (Date.now() > deadline) throw new Error('reply outbox lock busy');
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      delay = Math.min(delay * 2, 100);
+      continue;
+    }
+    try {
+      fs.appendFileSync(outbox, text);
+    } finally {
+      try { fs.closeSync(fd); } catch {}
+      try {
+        if (fs.readFileSync(lock, 'utf8') === lockToken) fs.unlinkSync(lock);
+      } catch {}
+    }
+    return;
+  }
+}
+appendLocked(JSON.stringify(entry) + '\n').then(
+  () => console.log('HELMR_REPLY_QUEUED ' + entry.replyId),
+  (error) => {
+    console.error('helmr reply helper: ' + (error && error.message ? error.message : String(error)));
+    process.exit(1);
+  }
+);
 "#;
 
 #[derive(Clone, Debug)]
@@ -196,7 +249,117 @@ pub fn default_dori_home() -> PathBuf {
     home.join(".dori")
 }
 
+#[derive(Debug)]
+pub struct OutboxLock {
+    path: PathBuf,
+    token: String,
+}
+
+impl Drop for OutboxLock {
+    fn drop(&mut self) {
+        if fs::read_to_string(&self.path).ok().as_deref() == Some(self.token.as_str()) {
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+}
+
 #[derive(Clone, Debug)]
+pub struct OutboxCompaction {
+    pub state_dir: PathBuf,
+    pub path: PathBuf,
+    pub consumed: u64,
+}
+
+impl OutboxCompaction {
+    pub fn run(&self) -> bool {
+        compact_outbox_file(&self.state_dir, &self.path, self.consumed)
+    }
+}
+
+fn lock_outbox(state_dir: &Path) -> Option<OutboxLock> {
+    let path = state_dir.join("dori-replies.lock");
+    let deadline = Instant::now() + Duration::from_millis(500);
+    let stale = Duration::from_millis(OUTBOX_LOCK_STALE_MS);
+    loop {
+        match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(mut file) => {
+                let token = format!(
+                    "host:{}:{}",
+                    std::process::id(),
+                    OUTBOX_LOCK_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+                );
+                if file.write_all(token.as_bytes()).is_err() {
+                    drop(file);
+                    let _ = fs::remove_file(&path);
+                    return None;
+                }
+                drop(file);
+                return Some(OutboxLock { path, token });
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if let Ok(meta) = fs::metadata(&path)
+                    && let Ok(modified) = meta.modified()
+                    && modified.elapsed().is_ok_and(|age| age > stale)
+                {
+                    let _ = fs::remove_file(&path);
+                    continue;
+                }
+                if Instant::now() >= deadline {
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => return None,
+        }
+    }
+}
+
+fn compact_outbox_file(state_dir: &Path, path: &Path, consumed: u64) -> bool {
+    let Some(_lock) = lock_outbox(state_dir) else {
+        return false;
+    };
+    let Ok(bytes) = fs::read(path) else {
+        return false;
+    };
+    if (bytes.len() as u64) < consumed {
+        return false;
+    }
+    let tail = bytes[consumed as usize..].to_vec();
+    let tmp = state_dir.join(format!("dori-replies.tail-{}", std::process::id()));
+    if fs::write(&tmp, &tail).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return false;
+    }
+    if fs::rename(&tmp, path).is_err() {
+        let _ = fs::remove_file(&tmp);
+        return false;
+    }
+    true
+}
+
+fn clean_stale_outbox_temps(state_dir: &Path) {
+    let Ok(entries) = fs::read_dir(state_dir) else {
+        return;
+    };
+    let mut stale_temps: Vec<PathBuf> = Vec::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else { continue };
+        if name.starts_with("dori-replies.tail-") || name.starts_with("dori-replies.recover-") {
+            stale_temps.push(path);
+        }
+    }
+    if stale_temps.is_empty() {
+        return;
+    }
+    let Some(_lock) = lock_outbox(state_dir) else {
+        return;
+    };
+    for stale in stale_temps {
+        let _ = fs::remove_file(stale);
+    }
+}
+
 pub struct BotStore {
     path: PathBuf,
     state_dir: PathBuf,
@@ -204,6 +367,17 @@ pub struct BotStore {
     dori_bin: String,
     bridge_target: Option<String>,
     state: StoreState,
+    outbox_offset: u64,
+    outbox_remainder: Vec<u8>,
+    last_saved: Option<Vec<u8>>,
+    dirty: bool,
+    replies_seen: HashSet<String>,
+    #[cfg(test)]
+    save_writes: u64,
+    #[cfg(test)]
+    outbox_reads: u64,
+    #[cfg(test)]
+    fail_saves: bool,
 }
 
 #[derive(Clone, Debug, Default, serde::Serialize, serde::Deserialize)]
@@ -216,11 +390,33 @@ struct StoreState {
     replies: Vec<String>,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum DoriRoute {
     Delivered,
     Queued,
     Failed(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct DoriSendPlan {
+    dori_bin: String,
+    dori_home: PathBuf,
+    target: Option<String>,
+    text: String,
+    timeout: Duration,
+    precheck_failure: Option<String>,
+}
+
+impl DoriSendPlan {
+    pub fn execute(&self) -> DoriRoute {
+        if let Some(why) = &self.precheck_failure {
+            return DoriRoute::Failed(why.clone());
+        }
+        let Some(target) = self.target.as_deref() else {
+            return DoriRoute::Failed(NO_DORI_TARGET.into());
+        };
+        run_dori_send(&self.dori_bin, &self.dori_home, target, &self.text, self.timeout)
+    }
 }
 
 impl BotStore {
@@ -231,10 +427,16 @@ impl BotStore {
         bridge_target: Option<String>,
     ) -> Self {
         let path = state_dir.join("bot-inbound.json");
-        let state = fs::read(&path)
-            .ok()
-            .and_then(|bytes| serde_json::from_slice::<StoreState>(&bytes).ok())
-            .unwrap_or_default();
+        let bytes = fs::read(&path).ok();
+        let (state, last_saved) = match bytes.as_deref() {
+            Some(bytes) => match serde_json::from_slice::<StoreState>(bytes) {
+                Ok(state) => (state, Some(bytes.to_vec())),
+                Err(_) => (StoreState::default(), None),
+            },
+            None => (StoreState::default(), None),
+        };
+        clean_stale_outbox_temps(state_dir);
+        let replies_seen = state.replies.iter().cloned().collect();
         let store = Self {
             path,
             state_dir: state_dir.to_path_buf(),
@@ -242,6 +444,17 @@ impl BotStore {
             dori_bin,
             bridge_target: bridge_target.filter(|value| !value.trim().is_empty()),
             state,
+            outbox_offset: 0,
+            outbox_remainder: Vec::new(),
+            last_saved,
+            dirty: false,
+            replies_seen,
+            #[cfg(test)]
+            save_writes: 0,
+            #[cfg(test)]
+            outbox_reads: 0,
+            #[cfg(test)]
+            fail_saves: false,
         };
         let _ = store.ensure_reply_helper();
         store
@@ -263,24 +476,69 @@ impl BotStore {
         self.state_dir.join("dori-replies.jsonl")
     }
 
-    fn save(&self) {
+    fn save(&mut self) -> bool {
+        let Ok(bytes) = serde_json::to_vec_pretty(&self.state) else { return false };
+        if self.last_saved.as_deref() == Some(bytes.as_slice()) {
+            self.dirty = false;
+            return true;
+        }
+        #[cfg(test)]
+        if self.fail_saves {
+            return false;
+        }
         if let Some(parent) = self.path.parent()
             && let Err(error) = crate::secure_fs::secure_dir(parent)
         {
             eprintln!("helmr-host: could not create inbound state dir: {error}");
-            return;
+            return false;
         }
-        let Ok(bytes) = serde_json::to_vec_pretty(&self.state) else { return };
         let tmp = self.path.with_extension("json.tmp");
         if crate::secure_fs::write_private(&tmp, &bytes).is_ok()
             && fs::rename(&tmp, &self.path).is_ok()
         {
-            return;
+            self.last_saved = Some(bytes);
+            self.dirty = false;
+            #[cfg(test)]
+            {
+                self.save_writes += 1;
+            }
+            return true;
         }
         let _ = fs::remove_file(&tmp);
-        if let Err(error) = crate::secure_fs::write_private(&self.path, &bytes) {
-            eprintln!("helmr-host: could not save inbound store: {error}");
+        match crate::secure_fs::write_private(&self.path, &bytes) {
+            Ok(()) => {
+                self.last_saved = Some(bytes);
+                self.dirty = false;
+                #[cfg(test)]
+                {
+                    self.save_writes += 1;
+                }
+                true
+            }
+            Err(error) => {
+                eprintln!("helmr-host: could not save inbound store: {error}");
+                false
+            }
         }
+    }
+
+    pub fn flush_if_dirty(&mut self) -> bool {
+        if self.dirty { self.save() } else { true }
+    }
+
+    #[cfg(test)]
+    pub fn save_writes(&self) -> u64 {
+        self.save_writes
+    }
+
+    #[cfg(test)]
+    pub fn outbox_reads(&self) -> u64 {
+        self.outbox_reads
+    }
+
+    #[cfg(test)]
+    pub fn set_fail_saves(&mut self, fail: bool) {
+        self.fail_saves = fail;
     }
 
     pub fn list(&self) -> Vec<Value> {
@@ -651,22 +909,153 @@ impl BotStore {
         ))
     }
 
+    #[cfg(test)]
     pub fn push_helmr_inbound(&self, payload: &str) -> DoriRoute {
         let Some(target) = self.effective_target() else {
-            return DoriRoute::Failed(
-                "Dori home was not found and no target is configured on this HelmR host.".into(),
-            );
+            return DoriRoute::Failed(NO_DORI_TARGET.into());
         };
-        self.run_dori_send(&target, payload)
+        run_dori_send(&self.dori_bin, &self.dori_home, &target, payload, DORI_SEND_TIMEOUT)
     }
 
+    pub fn plan_dori_push(
+        &self,
+        record: &Value,
+        timeout: Duration,
+    ) -> Result<DoriSendPlan, String> {
+        let helper = self.ensure_reply_helper()?;
+        let path = self.write_dori_inbound(record)?;
+        let payload = self.dori_push_payload(record, &path, &helper)?;
+        Ok(DoriSendPlan {
+            dori_bin: self.dori_bin.clone(),
+            dori_home: self.dori_home.clone(),
+            target: self.effective_target(),
+            text: payload,
+            timeout,
+            precheck_failure: None,
+        })
+    }
+
+    pub fn plan_dori_text_send(&self, text: &str, timeout: Duration) -> DoriSendPlan {
+        let target = self.effective_target();
+        if target.is_none() {
+            return DoriSendPlan {
+                dori_bin: self.dori_bin.clone(),
+                dori_home: self.dori_home.clone(),
+                target: None,
+                text: String::new(),
+                timeout,
+                precheck_failure: None,
+            };
+        }
+        let clean = sanitize_text(text, MAX_TEXT_CHARS);
+        let precheck_failure = clean.is_empty().then(|| "message is empty".to_string());
+        DoriSendPlan {
+            dori_bin: self.dori_bin.clone(),
+            dori_home: self.dori_home.clone(),
+            target,
+            text: clean,
+            timeout,
+            precheck_failure,
+        }
+    }
+
+    #[cfg(test)]
     pub fn reply_outbox_entries(&self) -> Vec<Value> {
         let Ok(body) = fs::read_to_string(self.reply_outbox_path()) else { return Vec::new() };
         body.lines().filter_map(|line| serde_json::from_str::<Value>(line.trim()).ok()).collect()
     }
 
-    /// Applies one reply-helper outbox entry. Returns None for an already-processed reply.
+    pub fn drain_reply_outbox(&mut self) -> Vec<Value> {
+        let path = self.reply_outbox_path();
+        let Ok(meta) = fs::metadata(&path) else {
+            self.outbox_offset = 0;
+            self.outbox_remainder.clear();
+            return Vec::new();
+        };
+        let len = meta.len();
+        if len < self.outbox_offset {
+            self.outbox_offset = 0;
+            self.outbox_remainder.clear();
+        }
+        if len == self.outbox_offset {
+            return Vec::new();
+        }
+        let mut file = match fs::File::open(&path) {
+            Ok(file) => file,
+            Err(_) => return Vec::new(),
+        };
+        #[cfg(test)]
+        {
+            self.outbox_reads += 1;
+        }
+        if file.seek(SeekFrom::Start(self.outbox_offset)).is_err() {
+            self.outbox_offset = 0;
+            self.outbox_remainder.clear();
+            return Vec::new();
+        }
+        let mut chunk = Vec::new();
+        if file.read_to_end(&mut chunk).is_err() {
+            return Vec::new();
+        }
+        self.outbox_offset = self.outbox_offset.saturating_add(chunk.len() as u64);
+        let mut buffer = std::mem::take(&mut self.outbox_remainder);
+        buffer.extend_from_slice(&chunk);
+        let (entries, remainder) = parse_outbox_lines(&buffer);
+        self.outbox_remainder = remainder;
+        entries
+    }
+
+    pub fn outbox_position(&self) -> (u64, Vec<u8>) {
+        (self.outbox_offset, self.outbox_remainder.clone())
+    }
+
+    pub fn rewind_reply_outbox(&mut self, position: (u64, Vec<u8>)) {
+        self.outbox_offset = position.0;
+        self.outbox_remainder = position.1;
+    }
+
+    pub fn can_compact_outbox(&self) -> bool {
+        self.outbox_offset > 0 && self.outbox_remainder.is_empty()
+    }
+
+    pub fn pending_outbox_compaction(&self) -> Option<OutboxCompaction> {
+        self.can_compact_outbox().then(|| OutboxCompaction {
+            state_dir: self.state_dir.clone(),
+            path: self.reply_outbox_path(),
+            consumed: self.outbox_offset,
+        })
+    }
+
+    pub fn finish_outbox_compaction(&mut self) {
+        self.outbox_offset = 0;
+        self.outbox_remainder.clear();
+    }
+
+    #[cfg(test)]
+    pub fn compact_applied_outbox(&mut self) {
+        let Some(compaction) = self.pending_outbox_compaction() else {
+            return;
+        };
+        if compaction.run() {
+            self.finish_outbox_compaction();
+        }
+    }
+
+    #[cfg(test)]
     pub fn apply_reply_entry(&mut self, entry: &Value) -> Result<Option<AppliedReply>, String> {
+        let result = self.apply_reply_entry_inner(entry);
+        self.flush_if_dirty();
+        result
+    }
+
+    pub fn apply_reply_entry_deferred(
+        &mut self,
+        entry: &Value,
+    ) -> Result<Option<AppliedReply>, String> {
+        self.apply_reply_entry_inner(entry)
+    }
+
+    fn apply_reply_entry_inner(&mut self, entry: &Value) -> Result<Option<AppliedReply>, String> {
         let inbound_id = entry.get("inboundId").and_then(Value::as_str).unwrap_or("").trim();
         if inbound_id.is_empty() {
             return Err("reply entry has no inboundId".into());
@@ -686,7 +1075,7 @@ impl BotStore {
         } else {
             sanitize_field(supplied)
         };
-        if self.state.replies.iter().any(|id| id == &reply_id) {
+        if self.replies_seen.contains(&reply_id) {
             return Ok(None);
         }
         let index = self
@@ -703,12 +1092,15 @@ impl BotStore {
             )
         });
         self.state.replies.push(reply_id.clone());
-        if self.state.replies.len() > 2000 {
-            let overflow = self.state.replies.len() - 2000;
-            self.state.replies.drain(0..overflow);
+        self.replies_seen.insert(reply_id.clone());
+        if self.state.replies.len() > MAX_REPLY_IDS {
+            let overflow = self.state.replies.len() - MAX_REPLY_IDS;
+            for removed in self.state.replies.drain(0..overflow) {
+                self.replies_seen.remove(&removed);
+            }
         }
+        self.dirty = true;
         if already_settled {
-            self.save();
             return Ok(None);
         }
         let updated = match index {
@@ -724,7 +1116,6 @@ impl BotStore {
             }
             None => None,
         };
-        self.save();
         Ok(Some(AppliedReply {
             reply_id,
             inbound_id: inbound_id.to_string(),
@@ -899,84 +1290,6 @@ impl BotStore {
         if changed {
             self.save();
         }
-    }
-
-    /// Sends a plain text payload to the effective Dori target through the real dori CLI with
-    /// DORI_HOME set to this store's (read/isolated) Dori home. Used for Dori-sourced inbound replies.
-    pub fn send_to_dori(&self, text: &str) -> DoriRoute {
-        let Some(target) = self.effective_target() else {
-            return DoriRoute::Failed(
-                "Dori home was not found and no target is configured on this HelmR host.".into(),
-            );
-        };
-        let text = sanitize_text(text, MAX_TEXT_CHARS);
-        if text.is_empty() {
-            return DoriRoute::Failed("message is empty".into());
-        }
-        self.run_dori_send(&target, &text)
-    }
-
-    fn run_dori_send(&self, target: &str, text: &str) -> DoriRoute {
-        let mut command = Command::new(&self.dori_bin);
-        command
-            .args(["send", target, "--text", text])
-            .env("DORI_HOME", &self.dori_home)
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::piped())
-            .stderr(std::process::Stdio::piped());
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x0800_0000);
-        }
-        let output = match command.output() {
-            Ok(output) => output,
-            Err(error) => {
-                return DoriRoute::Failed(format!("could not run {}: {error}", self.dori_bin));
-            }
-        };
-        let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
-        let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-        if output.status.success() {
-            if stdout.contains("DELIVERED") {
-                return DoriRoute::Delivered;
-            }
-            if stdout.contains("QUEUED") || stdout.contains("HELD") {
-                return DoriRoute::Queued;
-            }
-            return DoriRoute::Delivered;
-        }
-        // Dori enqueues before probing the pane runtime; when the probe is unavailable the entry
-        // still sits in the isolated Dori inbox. Treat that as an honest queued result.
-        if self.dori_inbox_has_text(target, text) {
-            return DoriRoute::Queued;
-        }
-        let message = stderr
-            .lines()
-            .find(|line| !line.trim().is_empty())
-            .map(|line| sanitize_text(line, 160))
-            .unwrap_or_else(|| format!("dori send exited with {}", output.status));
-        DoriRoute::Failed(message)
-    }
-
-    fn dori_inbox_has_text(&self, target: &str, text: &str) -> bool {
-        let dir = self.dori_home.join("inbox");
-        let Ok(entries) = fs::read_dir(&dir) else { return false };
-        for entry in entries.flatten() {
-            let path = entry.path();
-            if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
-                continue;
-            }
-            let Ok(body) = fs::read_to_string(&path) else { continue };
-            for line in body.lines().rev().take(20) {
-                let Ok(value) = serde_json::from_str::<Value>(line) else { continue };
-                if value.get("text").and_then(Value::as_str) == Some(text) {
-                    return true;
-                }
-            }
-        }
-        let _ = target;
-        false
     }
 
     /// Reads real Dori state files in `dori_home` (never writes) into a compact status snapshot.
@@ -1373,6 +1686,359 @@ impl BotStore {
     }
 }
 
+fn spawn_pipe_reader<R: Read + Send + 'static>(
+    pipe: Option<R>,
+) -> (Arc<Mutex<Vec<u8>>>, Option<std::thread::JoinHandle<()>>) {
+    let buffer = Arc::new(Mutex::new(Vec::new()));
+    let handle = pipe.map(|mut pipe| {
+        let buffer = Arc::clone(&buffer);
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            loop {
+                match pipe.read(&mut chunk) {
+                    Ok(0) | Err(_) => break,
+                    Ok(read) => {
+                        if let Ok(mut bytes) = buffer.lock() {
+                            bytes.extend_from_slice(&chunk[..read]);
+                        }
+                    }
+                }
+            }
+        })
+    });
+    (buffer, handle)
+}
+
+fn drain_pipe_readers(handles: &mut [Option<std::thread::JoinHandle<()>>], grace: Duration) {
+    let deadline = Instant::now() + grace;
+    while handles.iter().any(|handle| handle.as_ref().is_some_and(|handle| !handle.is_finished())) {
+        if Instant::now() >= deadline {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    for handle in handles {
+        if let Some(handle) = handle.take() {
+            if handle.is_finished() {
+                let _ = handle.join();
+            } else {
+                drop(handle);
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+mod process_job {
+    use std::ffi::c_void;
+    use std::os::windows::io::AsRawHandle;
+    use std::process::Child;
+    use std::ptr::{null, null_mut};
+
+    type Handle = *mut c_void;
+    type Bool = i32;
+    type Dword = u32;
+
+    const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: Dword = 0x0000_2000;
+    const JOB_OBJECT_EXTENDED_LIMIT_INFO: u32 = 9;
+
+    #[repr(C)]
+    struct BasicLimitInformation {
+        per_process_user_time_limit: i64,
+        per_job_user_time_limit: i64,
+        limit_flags: Dword,
+        minimum_working_set_size: usize,
+        maximum_working_set_size: usize,
+        active_process_limit: Dword,
+        affinity: usize,
+        priority_class: Dword,
+        scheduling_class: Dword,
+    }
+
+    #[repr(C)]
+    struct IoCounters {
+        read_operation_count: u64,
+        write_operation_count: u64,
+        other_operation_count: u64,
+        read_transfer_count: u64,
+        write_transfer_count: u64,
+        other_transfer_count: u64,
+    }
+
+    #[repr(C)]
+    struct ExtendedLimitInformation {
+        basic: BasicLimitInformation,
+        io: IoCounters,
+        process_memory_limit: usize,
+        job_memory_limit: usize,
+        peak_process_memory_used: usize,
+        peak_job_memory_used: usize,
+    }
+
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn CreateJobObjectW(attrs: *mut c_void, name: *const u16) -> Handle;
+        fn SetInformationJobObject(
+            job: Handle,
+            class: u32,
+            info: *const c_void,
+            length: Dword,
+        ) -> Bool;
+        fn AssignProcessToJobObject(job: Handle, process: Handle) -> Bool;
+        fn TerminateJobObject(job: Handle, code: u32) -> Bool;
+        fn CloseHandle(handle: Handle) -> Bool;
+    }
+
+    #[link(name = "ntdll")]
+    unsafe extern "system" {
+        fn NtResumeProcess(process: Handle) -> u32;
+    }
+
+    pub struct ProcessJob {
+        handle: Handle,
+    }
+
+    unsafe impl Send for ProcessJob {}
+
+    impl ProcessJob {
+        pub fn attach(child: &Child) -> Option<Self> {
+            unsafe {
+                let handle = CreateJobObjectW(null_mut(), null());
+                if handle.is_null() {
+                    return None;
+                }
+                let mut limits: ExtendedLimitInformation = std::mem::zeroed();
+                limits.basic.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+                let _ = SetInformationJobObject(
+                    handle,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFO,
+                    &limits as *const _ as *const c_void,
+                    std::mem::size_of::<ExtendedLimitInformation>() as Dword,
+                );
+                if AssignProcessToJobObject(handle, child.as_raw_handle() as Handle) == 0 {
+                    let _ = CloseHandle(handle);
+                    return None;
+                }
+                Some(Self { handle })
+            }
+        }
+
+        pub fn terminate(&self) {
+            unsafe {
+                let _ = TerminateJobObject(self.handle, 1);
+            }
+        }
+
+        pub fn disarm(&self) {
+            unsafe {
+                let limits: ExtendedLimitInformation = std::mem::zeroed();
+                let _ = SetInformationJobObject(
+                    self.handle,
+                    JOB_OBJECT_EXTENDED_LIMIT_INFO,
+                    &limits as *const _ as *const c_void,
+                    std::mem::size_of::<ExtendedLimitInformation>() as Dword,
+                );
+            }
+        }
+    }
+
+    pub fn resume_after_suspend(child: &Child) {
+        unsafe {
+            let _ = NtResumeProcess(child.as_raw_handle() as Handle);
+        }
+    }
+
+    impl Drop for ProcessJob {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseHandle(self.handle);
+            }
+        }
+    }
+}
+
+struct ProcessTree {
+    #[cfg(windows)]
+    job: Option<process_job::ProcessJob>,
+    #[cfg(unix)]
+    pgid: i32,
+}
+
+impl ProcessTree {
+    #[cfg(windows)]
+    fn attach(child: &Child) -> Self {
+        let job = process_job::ProcessJob::attach(child);
+        process_job::resume_after_suspend(child);
+        Self { job }
+    }
+
+    #[cfg(unix)]
+    fn attach(child: &Child) -> Self {
+        Self { pgid: child.id() as i32 }
+    }
+
+    #[cfg(not(any(windows, unix)))]
+    fn attach(_child: &Child) -> Self {
+        Self {}
+    }
+
+    fn kill(&self) {
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.terminate();
+        }
+        #[cfg(unix)]
+        unsafe {
+            unsafe extern "C" {
+                fn kill(pid: i32, sig: i32) -> i32;
+            }
+            const SIGKILL: i32 = 9;
+            let _ = kill(-self.pgid, SIGKILL);
+        }
+    }
+
+    fn disarm(&self) {
+        #[cfg(windows)]
+        if let Some(job) = &self.job {
+            job.disarm();
+        }
+    }
+}
+
+fn dori_inbox_has_text(dori_home: &Path, target: &str, text: &str) -> bool {
+    let dir = dori_home.join("inbox");
+    let Ok(entries) = fs::read_dir(&dir) else { return false };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("jsonl") {
+            continue;
+        }
+        let Ok(body) = fs::read_to_string(&path) else { continue };
+        for line in body.lines().rev().take(20) {
+            let Ok(value) = serde_json::from_str::<Value>(line) else { continue };
+            if value.get("text").and_then(Value::as_str) == Some(text) {
+                return true;
+            }
+        }
+    }
+    let _ = target;
+    false
+}
+
+fn run_dori_send(
+    dori_bin: &str,
+    dori_home: &Path,
+    target: &str,
+    text: &str,
+    timeout: Duration,
+) -> DoriRoute {
+    let mut command = Command::new(dori_bin);
+    command
+        .args(["send", target, "--text", text])
+        .env("DORI_HOME", dori_home)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        command.creation_flags(0x0800_0000 | 0x0000_0004);
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut child = match command.spawn() {
+        Ok(child) => child,
+        Err(error) => return DoriRoute::Failed(format!("could not run {dori_bin}: {error}")),
+    };
+    let tree = ProcessTree::attach(&child);
+    let stdout_pipe = child.stdout.take();
+    let stderr_pipe = child.stderr.take();
+    let (stdout_buffer, stdout_handle) = spawn_pipe_reader(stdout_pipe);
+    let (stderr_buffer, stderr_handle) = spawn_pipe_reader(stderr_pipe);
+    let mut reader_handles = [stdout_handle, stderr_handle];
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break Some(status),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    tree.kill();
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            Err(error) => {
+                tree.kill();
+                let _ = child.kill();
+                let _ = child.wait();
+                drain_pipe_readers(&mut reader_handles, Duration::from_millis(50));
+                drop(tree);
+                return DoriRoute::Failed(format!("could not wait for {dori_bin}: {error}"));
+            }
+        }
+    };
+    if status.is_none() {
+        drain_pipe_readers(&mut reader_handles, Duration::from_millis(50));
+        drop(tree);
+        if dori_inbox_has_text(dori_home, target, text) {
+            return DoriRoute::Queued;
+        }
+        return DoriRoute::Failed(format!("dori send timed out after {} ms", timeout.as_millis()));
+    }
+    drain_pipe_readers(&mut reader_handles, Duration::from_millis(100));
+    let stdout_bytes = stdout_buffer.lock().map(|bytes| bytes.clone()).unwrap_or_default();
+    let stderr_bytes = stderr_buffer.lock().map(|bytes| bytes.clone()).unwrap_or_default();
+    let status = status.expect("checked above");
+    tree.disarm();
+    drop(tree);
+    let stdout = String::from_utf8_lossy(&stdout_bytes).trim().to_string();
+    let stderr = String::from_utf8_lossy(&stderr_bytes).trim().to_string();
+    if status.success() {
+        if stdout.contains("DELIVERED") {
+            return DoriRoute::Delivered;
+        }
+        if stdout.contains("QUEUED") || stdout.contains("HELD") {
+            return DoriRoute::Queued;
+        }
+        return DoriRoute::Delivered;
+    }
+    // Dori enqueues before probing the pane runtime; when the probe is unavailable the entry
+    // still sits in the isolated Dori inbox. Treat that as an honest queued result.
+    if dori_inbox_has_text(dori_home, target, text) {
+        return DoriRoute::Queued;
+    }
+    let message = stderr
+        .lines()
+        .find(|line| !line.trim().is_empty())
+        .map(|line| sanitize_text(line, 160))
+        .unwrap_or_else(|| format!("dori send exited with {status}"));
+    DoriRoute::Failed(message)
+}
+
+fn parse_outbox_lines(buffer: &[u8]) -> (Vec<Value>, Vec<u8>) {
+    let mut entries = Vec::new();
+    let mut start = 0usize;
+    for (index, byte) in buffer.iter().enumerate() {
+        if *byte == b'\n' {
+            if let Ok(line) = std::str::from_utf8(&buffer[start..index]) {
+                let trimmed = line.trim();
+                if !trimmed.is_empty()
+                    && let Ok(value) = serde_json::from_str::<Value>(trimmed)
+                {
+                    entries.push(value);
+                }
+            }
+            start = index + 1;
+        }
+    }
+    (entries, buffer[start..].to_vec())
+}
+
 /// How a Dori role reads in the status summary and bot record: a role is only called active
 /// while the supervisor heartbeat is fresh; otherwise it is merely configured or not set.
 pub fn role_state(assigned: bool, supervisor_up: bool) -> &'static str {
@@ -1540,6 +2206,7 @@ fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Write;
 
     fn temp(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!(
@@ -1775,6 +2442,8 @@ mod tests {
         let helper = store.ensure_reply_helper().unwrap();
         let helper_text = fs::read_to_string(&helper).unwrap();
         assert!(helper_text.contains("dori-replies.jsonl"));
+        assert!(helper_text.contains("reply outbox lock busy"));
+        assert!(!helper_text.contains("if (fd !== null)"));
         assert!(!helper_text.contains("C:") && !helper_text.contains(&*dir.to_string_lossy()));
         let payload = store.dori_push_payload(&row, &path, &helper).unwrap();
         assert!(
@@ -1982,6 +2651,320 @@ mod tests {
         let stored_ignored = store.get(&ignored_id).unwrap();
         assert_eq!(stored_ignored["status"], "ignored");
         assert!(stored_ignored["reply"].is_null());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn outbox_tails_by_offset_keeps_partial_lines_and_skips_unchanged_saves() {
+        let dir = temp("outbox-tail");
+        let dori = dir.join("dori-home");
+        fs::create_dir_all(dori.join("state/inbound")).unwrap();
+        fs::write(dori.join("roles.json"), r#"{"lead":"hc:t1"}"#).unwrap();
+        let mut store = BotStore::new(&dir, dori.clone(), "dori".into(), Some("lead".into()));
+        let (row, _) = store.add_helmr_chat("Tail", Some("m-tail")).unwrap();
+        let id = row["id"].as_str().unwrap().to_string();
+        let outbox = store.reply_outbox_path();
+        let line1 = serde_json::to_string(&json!({
+            "replyId": "t-1",
+            "inboundId": id,
+            "text": "first",
+            "at": 10,
+        }))
+        .unwrap();
+        let line2 = serde_json::to_string(&json!({
+            "replyId": "t-2",
+            "inboundId": id,
+            "text": "second",
+            "at": 20,
+        }))
+        .unwrap();
+        fs::write(&outbox, format!("{line1}\n{}", &line2[..10])).unwrap();
+        let entries = store.drain_reply_outbox();
+        assert_eq!(entries.len(), 1, "only the complete line is read");
+        assert_eq!(entries[0]["replyId"], "t-1");
+        assert_eq!(store.outbox_reads(), 1);
+        store.apply_reply_entry(&entries[0]).unwrap();
+        assert!(store.drain_reply_outbox().is_empty(), "no new bytes means no entries");
+        assert_eq!(store.outbox_reads(), 1, "idle tail does not reopen the outbox");
+
+        let mut file = fs::OpenOptions::new().append(true).open(&outbox).unwrap();
+        file.write_all(format!("{}\n", &line2[10..]).as_bytes()).unwrap();
+        drop(file);
+        let entries = store.drain_reply_outbox();
+        assert_eq!(entries.len(), 1, "the completed partial line is applied exactly once");
+        assert_eq!(entries[0]["replyId"], "t-2");
+        assert_eq!(store.outbox_reads(), 2);
+        assert!(
+            fs::metadata(&outbox).is_ok(),
+            "draining does not compact before the caller persists the entry"
+        );
+        store.apply_reply_entry(&entries[0]).unwrap();
+        assert!(fs::metadata(&outbox).is_ok(), "applying alone still defers compaction");
+        assert!(store.flush_if_dirty());
+        store.compact_applied_outbox();
+        assert_eq!(
+            fs::metadata(&outbox).map(|meta| meta.len()).unwrap_or(0),
+            0,
+            "the applied outbox is compacted after the deferred save succeeds"
+        );
+
+        let writes = store.save_writes();
+        assert!(writes > 0, "applying a new reply persists the store once");
+        store.save();
+        assert_eq!(store.save_writes(), writes, "unchanged state skips the write");
+        store.dirty = true;
+        store.flush_if_dirty();
+        assert_eq!(store.save_writes(), writes, "flushing unchanged state still skips the write");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn outbox_survives_crash_between_drain_and_flush() {
+        let dir = temp("outbox-crash");
+        let dori = dir.join("dori-home");
+        fs::create_dir_all(dori.join("state/inbound")).unwrap();
+        fs::write(dori.join("roles.json"), r#"{"lead":"hc:t1"}"#).unwrap();
+        let mut store = BotStore::new(&dir, dori.clone(), "dori".into(), Some("lead".into()));
+        let (row, _) = store.add_helmr_chat("Crash reply", Some("m-crash")).unwrap();
+        let id = row["id"].as_str().unwrap().to_string();
+        let outbox = store.reply_outbox_path();
+        let line = serde_json::to_string(&json!({
+            "replyId": "crash-1",
+            "inboundId": id,
+            "text": "crash reply",
+            "at": 30,
+        }))
+        .unwrap();
+        fs::write(&outbox, format!("{line}\n")).unwrap();
+        let entries = store.drain_reply_outbox();
+        assert_eq!(entries.len(), 1);
+        assert!(store.can_compact_outbox());
+        drop(store);
+        assert!(
+            fs::metadata(&outbox).map(|meta| meta.len()).unwrap_or(0) > 0,
+            "the outbox line survives a crash after drain before flush"
+        );
+        let mut reopened = BotStore::new(&dir, dori.clone(), "dori".into(), Some("lead".into()));
+        let entries = reopened.drain_reply_outbox();
+        assert_eq!(entries.len(), 1, "reopen replays the uncommitted outbox line");
+        assert_eq!(entries[0]["replyId"], "crash-1");
+        let applied = reopened.apply_reply_entry(&entries[0]).unwrap().expect("reply applies");
+        assert_eq!(applied.row.unwrap()["reply"], "crash reply");
+        reopened.compact_applied_outbox();
+        assert_eq!(fs::metadata(&outbox).map(|meta| meta.len()).unwrap_or(0), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn outbox_compaction_defers_on_appender_lock_and_preserves_tail() {
+        let dir = temp("outbox-lock");
+        let dori = dir.join("dori-home");
+        fs::create_dir_all(dori.join("state/inbound")).unwrap();
+        fs::write(dori.join("roles.json"), r#"{"lead":"hc:t1"}"#).unwrap();
+        let mut store = BotStore::new(&dir, dori.clone(), "dori".into(), Some("lead".into()));
+        let (row, _) = store.add_helmr_chat("Lock", Some("m-lock")).unwrap();
+        let id = row["id"].as_str().unwrap().to_string();
+        let outbox = store.reply_outbox_path();
+        let lock_path = dir.join("dori-replies.lock");
+        let make_line = |reply_id: &str| {
+            serde_json::to_string(&json!({
+                "replyId": reply_id,
+                "inboundId": id,
+                "text": reply_id,
+                "at": 10,
+            }))
+            .unwrap()
+        };
+        let line0 = make_line("lock-0");
+        fs::write(&outbox, format!("{line0}\n")).unwrap();
+        let entries = store.drain_reply_outbox();
+        assert_eq!(entries.len(), 1);
+        store.apply_reply_entry(&entries[0]).unwrap();
+        let lock_file =
+            fs::OpenOptions::new().write(true).create_new(true).open(&lock_path).unwrap();
+        drop(lock_file);
+        store.compact_applied_outbox();
+        assert!(outbox.exists(), "compaction defers while the appender holds its lock");
+        fs::remove_file(&lock_path).unwrap();
+        store.compact_applied_outbox();
+        assert_eq!(
+            fs::metadata(&outbox).map(|meta| meta.len()).unwrap_or(0),
+            0,
+            "compaction runs once the appender releases the lock and keeps an empty active outbox"
+        );
+
+        let line1 = make_line("lock-1");
+        let line2 = make_line("lock-2");
+        fs::write(&outbox, format!("{line1}\n")).unwrap();
+        let entries = store.drain_reply_outbox();
+        assert_eq!(entries.len(), 1);
+        store.apply_reply_entry(&entries[0]).unwrap();
+        let mut file = fs::OpenOptions::new().append(true).open(&outbox).unwrap();
+        file.write_all(format!("{line2}\n").as_bytes()).unwrap();
+        drop(file);
+        store.compact_applied_outbox();
+        assert_eq!(
+            fs::read_to_string(&outbox).unwrap(),
+            format!("{line2}\n"),
+            "bytes appended after drain before compaction survive in the active outbox"
+        );
+        let entries = store.drain_reply_outbox();
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0]["replyId"], "lock-2");
+        store.apply_reply_entry(&entries[0]).unwrap();
+        store.compact_applied_outbox();
+        assert_eq!(fs::metadata(&outbox).map(|meta| meta.len()).unwrap_or(0), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn stale_outbox_temp_files_are_cleaned_on_startup() {
+        let dir = temp("outbox-temp-clean");
+        fs::create_dir_all(&dir).unwrap();
+        let tail = dir.join("dori-replies.tail-123");
+        let recover = dir.join("dori-replies.recover-123-0");
+        fs::write(&tail, b"stale tail").unwrap();
+        fs::write(&recover, b"stale recover").unwrap();
+        let dori = dir.join("dori-home");
+        fs::create_dir_all(dori.join("state/inbound")).unwrap();
+        let _store = BotStore::new(&dir, dori, "dori".into(), Some("lead".into()));
+        assert!(!tail.exists(), "stale tail temp is cleaned on startup");
+        assert!(!recover.exists(), "stale recover temp is cleaned on startup");
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn outbox_lock_drop_only_removes_its_own_token() {
+        let dir = temp("outbox-lock-owner");
+        fs::create_dir_all(&dir).unwrap();
+        let lock = lock_outbox(&dir).expect("outbox lock");
+        let path = dir.join("dori-replies.lock");
+        assert!(fs::read_to_string(&path).unwrap().starts_with("host:"));
+        fs::write(&path, "helper:replacement").unwrap();
+        drop(lock);
+        assert_eq!(
+            fs::read_to_string(&path).unwrap(),
+            "helper:replacement",
+            "an old owner must not remove a replacement lock"
+        );
+        let _ = fs::remove_file(&path);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn outbox_compaction_failure_leaves_active_outbox_intact() {
+        let dir = temp("outbox-fail");
+        let dori = dir.join("dori-home");
+        fs::create_dir_all(dori.join("state/inbound")).unwrap();
+        fs::write(dori.join("roles.json"), r#"{"lead":"hc:t1"}"#).unwrap();
+        let mut store = BotStore::new(&dir, dori.clone(), "dori".into(), Some("lead".into()));
+        let (row, _) = store.add_helmr_chat("Failure", Some("m-failure")).unwrap();
+        let id = row["id"].as_str().unwrap().to_string();
+        let outbox = store.reply_outbox_path();
+        let line = serde_json::to_string(&json!({
+            "replyId": "failure-1",
+            "inboundId": id,
+            "text": "kept",
+            "at": 10,
+        }))
+        .unwrap();
+        fs::write(&outbox, format!("{line}\n")).unwrap();
+        let entries = store.drain_reply_outbox();
+        assert_eq!(entries.len(), 1);
+        store.apply_reply_entry(&entries[0]).unwrap();
+        let tmp = dir.join(format!("dori-replies.tail-{}", std::process::id()));
+        fs::create_dir_all(&tmp).unwrap();
+        store.compact_applied_outbox();
+        assert_eq!(
+            fs::read_to_string(&outbox).unwrap(),
+            format!("{line}\n"),
+            "a failed compaction write leaves the active outbox intact for replay"
+        );
+        fs::remove_dir(&tmp).unwrap();
+        store.compact_applied_outbox();
+        assert_eq!(fs::metadata(&outbox).map(|meta| meta.len()).unwrap_or(0), 0);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn outbox_compaction_preserves_concurrent_locked_appends() {
+        let dir = temp("outbox-race");
+        let dori = dir.join("dori-home");
+        fs::create_dir_all(dori.join("state/inbound")).unwrap();
+        fs::write(dori.join("roles.json"), r#"{"lead":"hc:t1"}"#).unwrap();
+        let mut store = BotStore::new(&dir, dori.clone(), "dori".into(), Some("lead".into()));
+        let (row, _) = store.add_helmr_chat("Race", Some("m-race")).unwrap();
+        let id = row["id"].as_str().unwrap().to_string();
+        let outbox = store.reply_outbox_path();
+        let lock_path = dir.join("dori-replies.lock");
+        let writer_id = id.clone();
+        let line_for = move |index: usize| {
+            serde_json::to_string(&json!({
+                "replyId": format!("race-{index}"),
+                "inboundId": writer_id,
+                "text": format!("reply {index}"),
+                "at": 100 + index as u64,
+            }))
+            .unwrap()
+        };
+        fs::write(&outbox, format!("{}\n", line_for(0))).unwrap();
+        let entries = store.drain_reply_outbox();
+        store.apply_reply_entry(&entries[0]).unwrap();
+        let writer_outbox = outbox.clone();
+        let writer_lock = lock_path.clone();
+        let appender = std::thread::spawn(move || {
+            for index in 1..=40usize {
+                let line = line_for(index);
+                let deadline = Instant::now() + Duration::from_secs(5);
+                loop {
+                    match fs::OpenOptions::new().write(true).create_new(true).open(&writer_lock) {
+                        Ok(file) => {
+                            drop(file);
+                            let mut handle = fs::OpenOptions::new()
+                                .create(true)
+                                .append(true)
+                                .open(&writer_outbox)
+                                .unwrap();
+                            handle.write_all(format!("{line}\n").as_bytes()).unwrap();
+                            drop(handle);
+                            fs::remove_file(&writer_lock).unwrap();
+                            break;
+                        }
+                        Err(_) => {
+                            assert!(Instant::now() < deadline, "appender lock timed out");
+                            std::thread::sleep(Duration::from_millis(1));
+                        }
+                    }
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            }
+        });
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            for entry in store.drain_reply_outbox() {
+                let _ = store.apply_reply_entry_deferred(&entry);
+            }
+            let _ = store.flush_if_dirty();
+            store.compact_applied_outbox();
+            if (0..=40usize).all(|index| store.replies_seen.contains(&format!("race-{index}"))) {
+                break;
+            }
+            assert!(Instant::now() < deadline, "concurrent appends were lost");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        appender.join().unwrap();
+        for entry in store.drain_reply_outbox() {
+            let _ = store.apply_reply_entry_deferred(&entry);
+        }
+        let _ = store.flush_if_dirty();
+        store.compact_applied_outbox();
+        for index in 0..=40usize {
+            assert!(
+                store.replies_seen.contains(&format!("race-{index}")),
+                "reply race-{index} survived compaction"
+            );
+        }
+        assert_eq!(fs::metadata(&outbox).map(|meta| meta.len()).unwrap_or(0), 0);
         let _ = fs::remove_dir_all(&dir);
     }
 }

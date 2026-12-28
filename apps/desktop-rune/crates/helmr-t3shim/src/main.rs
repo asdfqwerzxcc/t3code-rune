@@ -1806,6 +1806,9 @@ fn wire_inbound_list(value: Option<&Value>) -> Vec<Value> {
 fn inbound_result_frames(id: &str, reply: Result<Value, String>) -> Vec<Value> {
     match reply {
         Ok(value) if value.get("ok").and_then(Value::as_bool) == Some(true) => {
+            if value.get("pending").and_then(Value::as_bool) == Some(true) {
+                return vec![exit_success(id, json!({ "pending": true }))];
+            }
             vec![exit_success(
                 id,
                 json!({
@@ -11294,6 +11297,111 @@ mod tests {
             .cloned()
             .unwrap();
         assert_eq!(sent["grantee"], "dori-bot");
+    }
+
+    #[test]
+    fn inbound_pending_reply_does_not_replace_inbound_snapshot() {
+        let frames = inbound_result_frames(
+            "req-pending",
+            Ok(json!({
+                "ok": true,
+                "pending": true,
+                "item": {"id": "in-1", "status": "new"},
+                "inbound": [{"id": "in-1", "status": "new"}],
+                "unread": 1
+            })),
+        );
+        assert_eq!(frames.len(), 1);
+        let value = &frames[0]["exit"]["value"];
+        assert_eq!(value["pending"], true);
+        assert!(value.get("inbound").is_none(), "{frames:?}");
+        assert!(value.get("item").is_none(), "{frames:?}");
+    }
+
+    #[test]
+    fn host_client_keeps_large_response_and_connection_open() {
+        let (host, client) = fake_host(|request| {
+            if request.get("type").and_then(Value::as_str) == Some("inbound_list_large") {
+                json!({
+                    "type": "inbound_list",
+                    "inbound": [{"id": "in-1", "text": "x".repeat(2 * 1024 * 1024 + 1024)}]
+                })
+            } else {
+                json!({"type": "pong"})
+            }
+        });
+        let hello = json!({
+            "project": { "name": "workspace", "root": "." },
+            "model": "test-model", "engine": "omo", "threads": []
+        });
+        let state = Arc::new(Mutex::new(ShimState::new(&hello, "token")));
+        let reader_state = Arc::clone(&state);
+        let reader_host = Arc::clone(&host);
+        std::thread::spawn(move || {
+            host_reader(
+                BufReader::new(client.try_clone().expect("clone")),
+                reader_host,
+                reader_state,
+            )
+        });
+        let large = host.call(json!({"type": "inbound_list_large"})).unwrap();
+        assert!(
+            large["inbound"][0]["text"].as_str().unwrap().len() > 2 * 1024 * 1024,
+            "shim reads the oversized response intact"
+        );
+        let pong = host.call(json!({"type": "ping"})).unwrap();
+        assert_eq!(pong["type"], "pong", "same shim connection stays open: {pong}");
+    }
+
+    #[test]
+    fn host_reader_survives_broadcast_burst_before_response_on_same_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("fake host port");
+        let addr = listener.local_addr().expect("address");
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("shim connects");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let request: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+                for _ in 0..1200 {
+                    if stream.write_all(b"{\"type\":\"ignored_burst\"}\n").is_err() {
+                        return;
+                    }
+                }
+                let reply = json!({"type": "pong", "id": request["id"].clone()});
+                if stream.write_all(format!("{reply}\n").as_bytes()).is_err()
+                    || stream.flush().is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let client = TcpStream::connect(addr).expect("connect fake host");
+        let host = Arc::new(Host::new(&client).expect("host client"));
+        let hello = json!({
+            "project": { "name": "workspace", "root": "." },
+            "model": "test-model", "engine": "omo", "threads": []
+        });
+        let state = Arc::new(Mutex::new(ShimState::new(&hello, "token")));
+        let reader_host = Arc::clone(&host);
+        let reader_state = Arc::clone(&state);
+        std::thread::spawn(move || {
+            host_reader(
+                BufReader::new(client.try_clone().expect("clone")),
+                reader_host,
+                reader_state,
+            )
+        });
+        for _ in 0..2 {
+            let pong = host.call(json!({"type": "ping"})).unwrap();
+            assert_eq!(
+                pong["type"], "pong",
+                "shim stays connected across broadcast bursts: {pong}"
+            );
+        }
     }
 
     #[test]
