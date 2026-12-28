@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use helmr_t3shim::diff_page::{build_pr_diff_page, diff_route_request};
 use serde_json::{Value, json};
 use tungstenite::Message;
 
@@ -2157,32 +2158,6 @@ fn build_issues_comments(reply: &Value) -> Value {
         .cloned()
         .unwrap_or(Value::Null);
     json!({ "comments": comments, "nextCursor": next_cursor })
-}
-
-fn diff_route_request(mut payload: Value) -> Value {
-    payload["type"] = json!("github_pr_diff");
-    payload
-}
-
-fn build_pr_diff_page(reply: &Value) -> Value {
-    let next_cursor = reply.get("nextCursor").cloned().unwrap_or(Value::Null);
-    // Only the host can confirm that a withheld file can be served accurately; commit pages
-    // and GitHub report false while GitLab merge-request pages report true.
-    let withheld_readable =
-        reply.get("withheldFilesReadable").and_then(Value::as_bool).unwrap_or(false);
-    let withheld_paths: Vec<&str> = reply
-        .get("withheldPaths")
-        .and_then(Value::as_array)
-        .map(|paths| paths.iter().filter_map(Value::as_str).collect())
-        .unwrap_or_default();
-    json!({
-        "patch": reply["patch"].as_str().unwrap_or(""),
-        "truncated": reply["truncated"].as_bool().unwrap_or(false),
-        "nextCursor": next_cursor,
-        "omittedFileStats": [],
-        "withheldFilesReadable": withheld_readable,
-        "withheldPaths": withheld_paths,
-    })
 }
 
 fn handle_request(

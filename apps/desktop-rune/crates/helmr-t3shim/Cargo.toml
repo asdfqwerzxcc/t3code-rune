@@ -5,6 +5,12 @@ edition = "2024"
 publish = false
 license = "MIT"
 
+[lib]
+name = "helmr_t3shim"
+path = "src/lib.rs"
+test = false
+doctest = false
+
 [[bin]]
 name = "helmr-t3shim"
 path = "src/main.rs"

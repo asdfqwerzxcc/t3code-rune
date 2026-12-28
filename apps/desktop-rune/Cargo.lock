@@ -4295,6 +4295,8 @@ dependencies = [
 name = "t3-pr-code"
 version = "0.1.0"
 dependencies = [
+ "helmr-host",
+ "helmr-t3shim",
  "regex",
  "rune",
  "rune-kit",

@@ -64,8 +64,15 @@ are read-only), per the brief's dropped write-mutation scope.
   `withheld_path_diff_preserves_rename_and_delete_semantics`), including a renamed
   `too_large` file
   (`withheld_renamed_too_large_page_marks_path_and_serves_renamed_section`); commit-level
-  and binary withheld reads return explicit `unsupported-change` errors
-  (`withheld_path_diff_rejects_unrepresentable_commit_and_binary_cases`). The diff page
+  and binary withheld reads return explicit `unsupported-change` errors. The raw-diff
+  header parser follows real git `diff --git` formatting (unquoted spaced paths, middle
+  split for equal paths, a unique ` b/` boundary for different paths, C-quoted escapes),
+  rejects header-only spaced binary and mode-only sections explicitly, ignores binary
+  marker words inside hunk text, and avoids whitespace-token collisions
+  (`withheld_raw_diff_serves_spaced_header_only_sections_and_ignores_hunk_binary_words`,
+  `withheld_path_diff_rejects_unrepresentable_commit_and_binary_cases`,
+  `withheld_raw_diff_matches_quoted_octal_unicode_paths`,
+  `withheld_raw_diff_ignores_hunk_lines_that_look_like_file_headers`). The diff page
   advertises `withheldFilesReadable` only for merge-request pages, not commit pages
   (`diff_page_advertises_withheld_readability_only_for_merge_request_pages`), and the shim
   carries `withheldPaths` into the page while honoring that host field; `pr-code::Page::read`
@@ -73,8 +80,13 @@ are read-only), per the brief's dropped write-mutation scope.
   otherwise read as pure renames
   (`patch::tests::withheld_paths_mark_renamed_too_large_files_withheld_not_rename_pure`),
   while an expanded raw section reads as changed
-  (`patch::tests::expanded_renamed_withheld_section_reads_as_changed_not_withheld`). Forge
-  workers only hold a shared
+  (`patch::tests::expanded_renamed_withheld_section_reads_as_changed_not_withheld`). A
+  host-to-shim-to-`Page::read` test drives the host's own page and expansion replies
+  through the shim page builder for a renamed `too_large` entry and spaced paths
+  (`withheld_e2e::host_page_through_shim_to_page_read_marks_renamed_too_large_and_spaced_paths`,
+  `withheld_e2e::host_expanded_raw_sections_through_shim_load_renamed_and_spaced_files`).
+  Unavailable `raw_diffs` hosts return explicit `unsupported-change`
+  (`withheld_path_diff_documents_unavailable_raw_diffs`). Forge workers only hold a shared
   optional sender, so shutdown closes the writer channel without waiting on them
   (`connection_output_closes_without_waiting_for_forge_worker`). Inner list/detail
   resolution receives the outer operation deadline instead of a fresh budget
@@ -229,6 +241,19 @@ are read-only), per the brief's dropped write-mutation scope.
   no real GitLab read-only write or live-network call was run and no GitLab mutation
   occurred.
 
+## Known limitations
+
+- `withheldFilesReadable` is route-level for GitLab merge-request pages (true) and commit
+  pages (false); the host does not probe `raw_diffs` availability or classify individual
+  files as binary before advertising. If a host lacks `raw_diffs` (404) or the requested
+  file is binary, Load diff is offered and the expansion request fails explicitly with
+  `unsupported-change` (`gitlab::tests::withheld_path_diff_documents_unavailable_raw_diffs`,
+  `withheld_path_diff_rejects_unrepresentable_commit_and_binary_cases`).
+- Expanding one withheld file fetches the whole merge request's `raw_diffs` through the
+  `glab` stdout cap (`MAX_GLAB_STDOUT`, 8 MiB); a very large merge request can therefore
+  fail the expansion with `output-too-large` instead of returning one file. This route does
+  not stream or paginate `raw_diffs`.
+
 ## Verification commands (host and shim)
 
 Run from `apps/desktop-rune` with `cargo +1.99.1-x86_64-pc-windows-gnu`:
@@ -237,10 +262,10 @@ Run from `apps/desktop-rune` with `cargo +1.99.1-x86_64-pc-windows-gnu`:
 - `cargo test --locked --offline -p t3-pr-code`
 - `cargo test --locked --offline -p t3-composer-menus`
 - `cargo fmt --all -- --check`
-- `cargo clippy --locked -p helmr-host -p helmr-t3shim -p t3-composer-menus --all-targets --no-deps`
+- `cargo clippy --locked -p helmr-host -p helmr-t3shim -p t3-pr-code -p t3-composer-menus --all-targets --no-deps`
 
-Test counts after the helmr-glab-withheld-diff follow-up: helmr-host 179 passed,
-helmr-t3shim 49 passed, t3-pr-code 17 passed; t3-pr-list 31 passed, t3-pr-detail 9 passed,
+Test counts after the helmr-glab-withheld-diff follow-up: helmr-host 181 passed,
+helmr-t3shim 49 passed, t3-pr-code 19 passed; t3-pr-list 31 passed, t3-pr-detail 9 passed,
 t3-composer-menus 24 passed in prior runs and were unchanged this round.
 
 ## Unverified / not tested
