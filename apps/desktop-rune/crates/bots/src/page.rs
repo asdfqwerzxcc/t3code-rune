@@ -6,7 +6,7 @@ use t3_prefs::t;
 use t3_ui::{Button, Empty, busy, motion};
 
 use crate::data::{self, bot, bots, state};
-use crate::{chat, details, dialogs, header, pets, reactions};
+use crate::{chat, details, dialogs, header, pets, reactions, threads};
 
 /// Where the details fit beside the chat rather than over it.
 const ROOM_FOR_DETAILS: f32 = 784.0;
@@ -27,7 +27,9 @@ pub fn view(app: &App, cx: &mut Cx<App>) -> El {
                 .h_full()
                 .child(header::view(app, cx, &open.at, bot, shown))
                 .child(chat::view(app, cx, open).key(format!("chat-{}", open.thread.thread)));
-            let panel = shown.then(|| details::panel(app, &open.at, bot, inline));
+            let thread = threads::panel(app, cx, open);
+            let panel =
+                thread.or_else(|| shown.then(|| details::panel(app, &open.at, bot, inline)));
             let area = row().key("open").grow(1.0).min_w(0.0).h_full().child(chat);
             area.children(panel)
         }

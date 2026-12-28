@@ -9,7 +9,7 @@ use t3_prefs::tr;
 use t3_store::{Attachment, Id, Item, ItemBody, Status, Store};
 
 use crate::data::{Chat, bot, bots};
-use crate::model::{Bot, HiddenRuns, OkCard, RunFailure};
+use crate::model::{Bot, BotThread, HiddenRuns, OkCard, RunFailure};
 use crate::rules::{self, SessionStatus, Step, session_status};
 
 /// The HelmR bridge state of the latest message sent from the Dori chat.
@@ -60,6 +60,43 @@ pub struct Bubble {
     pub joins_above: bool,
     pub joins_below: bool,
     pub seen: bool,
+    /// The thread under this message, when it has replies.
+    pub thread: Option<ThreadInfo>,
+    /// Drawn inside a thread panel (no reply-in-thread action on its own bubbles).
+    pub in_thread: bool,
+}
+
+/// A parent message's thread summary, shown on its bubble in the main timeline.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ThreadInfo {
+    pub parent_id: Id,
+    pub reply_count: u64,
+    pub last_reply_at: i64,
+    pub unread: u64,
+}
+
+/// The thread under the item, matched by T3 item id (or its message id as a fallback).
+pub fn thread_info(threads: &[BotThread], item: &Id, message: &Id) -> Option<ThreadInfo> {
+    let group = threads.iter().find(|group| {
+        group.parent_item_id == *item
+            || (!group.parent_message_id.is_empty() && group.parent_message_id == *message)
+    })?;
+    Some(ThreadInfo {
+        parent_id: group.parent_id.clone(),
+        reply_count: group.reply_count,
+        last_reply_at: group.last_reply_at as i64,
+        unread: group.unread,
+    })
+}
+
+/// Every T3 item id that is a reply inside some message thread.
+pub fn thread_reply_items(threads: &[BotThread]) -> HashSet<Id> {
+    threads
+        .iter()
+        .flat_map(|group| group.replies.iter())
+        .filter(|reply| !reply.item_id.is_empty())
+        .map(|reply| reply.item_id.clone())
+        .collect()
 }
 
 /// A run of the bot's own that failed.
@@ -159,7 +196,10 @@ fn derive(app: &App, chat: &Chat, bot: &Bot) -> Vec<(String, Row)> {
         Some(hidden) => hidden,
         None => &from_runs,
     };
-    let said = shown_items(|| detail.items(), hidden);
+    let replies = thread_reply_items(&chat.threads);
+    let mut said = shown_items(|| detail.items(), hidden);
+    // Thread replies live in their thread panel, never in the main DM timeline.
+    said.retain(|(item, _)| !replies.contains(&item.id));
     let sending: Vec<Id> = store.sending(&chat.thread).map(|it| it.id.clone()).collect();
 
     let mut placed: Vec<(i64, Row)> = Vec::new();
@@ -178,7 +218,9 @@ fn derive(app: &App, chat: &Chat, bot: &Bot) -> Vec<(String, Row)> {
             }
         }
         let message = words(item).map(|it| it.message.clone()).unwrap_or_default();
-        let bubble = Bubble { item: item.id.clone(), message, mine: *mine, ..Bubble::default() };
+        let thread = thread_info(&chat.threads, &item.id, &message);
+        let bubble =
+            Bubble { item: item.id.clone(), message, mine: *mine, thread, ..Bubble::default() };
         placed.push((at, Row::Message(bubble)));
     }
     placed.extend(cards.map(|card| (card.created_at.0, Row::Card(card.clone()))));
@@ -273,7 +315,7 @@ fn shown_items<'a, I: Iterator<Item = &'a std::sync::Arc<Item>>>(
 fn dori_bridge(inbound: &[crate::model::InboundItem]) -> Option<BridgeState> {
     let latest = inbound
         .iter()
-        .filter(|item| &*item.source == "helmr")
+        .filter(|item| &*item.source == "helmr" && item.parent_id.is_none())
         .max_by_key(|item| item.received_at.0)?;
     if matches!(&*latest.status, "answered" | "ignored") {
         return None;
@@ -540,6 +582,10 @@ mod tests {
             Some(BridgeState::Failed(Some("dori send failed".into())))
         );
         assert_eq!(dori_bridge(&[item("helmr", "answered", Some("queued"), None)]), None);
+        // A thread reply's pending/failed push belongs to its thread panel, not the main timeline.
+        let mut threaded = item("helmr", "seen", Some("failed"), Some("dori send failed"));
+        threaded.parent_id = Some("parent-1".into());
+        assert_eq!(dori_bridge(&[threaded]), None);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 //! Messages as bubbles: the bot's on the left, the user's on the right.
 
-use rune::{Cx, El, Transition, Tx, Vec2, col, el, row, text};
+use rune::{Color, Cx, El, Transition, Tx, Vec2, col, el, row, text};
 use t3_core::{App, ThreadRef};
 use t3_prefs::{Arg, t, tr};
 use t3_store::{Attachment, Id, Item, ItemBody, SendingMessage, Store};
@@ -9,7 +9,7 @@ use t3_ui::{Button, ButtonKind, ButtonSize, Icon, copy_button, font, icon, motio
 
 use crate::data::Chat;
 use crate::reply::{self, Quote, Reply};
-use crate::rows::{self, Bubble};
+use crate::rows::{self, Bubble, ThreadInfo};
 use crate::{chat, composer, files, reactions, rules};
 
 const RADIUS: f32 = 16.0;
@@ -100,6 +100,9 @@ fn theirs(app: &App, cx: &mut Cx<App>, chat: &Chat, item: &Item, bubble: &Bubble
     if !words.text.trim().is_empty() {
         buttons.push(reply_button(app, chat, bubble, words.text));
     }
+    if !bubble.in_thread {
+        buttons.push(thread_button(app, bubble));
+    }
     let actions = actions(app, &key, said_at, buttons, words.text);
     let gap = if bubble.joins_below { 6.0 } else { 20.0 } + if hangs { 8.0 } else { 0.0 };
     let line = row()
@@ -111,7 +114,14 @@ fn theirs(app: &App, cx: &mut Cx<App>, chat: &Chat, item: &Item, bubble: &Bubble
         .gap(8.0)
         .child(body)
         .children((!words.streaming).then_some(actions));
-    row().w_full().hover_group().pb(gap).child(entrance(line, said_at, false))
+    let footer = thread_footer(app, bubble);
+    col()
+        .w_full()
+        .items_start()
+        .hover_group()
+        .pb(gap)
+        .child(entrance(line, said_at, false))
+        .children(footer)
 }
 
 fn mine(app: &App, chat: &Chat, item: &Item, bubble: &Bubble) -> El {
@@ -123,8 +133,14 @@ fn mine(app: &App, chat: &Chat, item: &Item, bubble: &Bubble) -> El {
     let tapback = reactions::tapback(app, chat, &message.message_id, true, &key);
     let gap =
         if bubble.joins_below { 4.0 } else { 12.0 } + if tapback.is_some() { 12.0 } else { 0.0 };
-    let buttons = (!said.trim().is_empty()).then(|| reply_button(app, chat, bubble, &said));
-    let actions = actions(app, &key, said_at, buttons.into_iter().collect(), &said);
+    let mut buttons: Vec<Button> = (!said.trim().is_empty())
+        .then(|| reply_button(app, chat, bubble, &said))
+        .into_iter()
+        .collect();
+    if !bubble.in_thread {
+        buttons.push(thread_button(app, bubble));
+    }
+    let actions = actions(app, &key, said_at, buttons, &said);
     let pictures = attachments(app, &chat.thread, &message.attachments);
     // Another thread's agent wrote this one, so it says which.
     let sender = message.sender_thread_id.as_ref().filter(|_| !rules::is_typed(message));
@@ -151,13 +167,83 @@ fn mine(app: &App, chat: &Chat, item: &Item, bubble: &Bubble) -> El {
             .pt(4.0)
             .transition(motion::rise())
     });
+    let footer = thread_footer(app, bubble);
     col()
         .w_full()
         .items_end()
         .hover_group()
         .pb(gap)
         .child(entrance(line, said_at, true))
+        .children(footer)
         .children(seen)
+}
+
+/// Opens the message's thread panel beside the chat.
+fn thread_button(app: &App, bubble: &Bubble) -> Button {
+    let item = bubble.item.clone();
+    Button::icon(Icon::MessageSquare, t(app, "Reply in thread", &[]))
+        .key(format!("reply-thread-{}", bubble.item))
+        .on_press(move |app: &mut App, tx: &mut Tx| {
+            crate::threads::open(app, tx, &item);
+        })
+}
+
+/// The parent card's folded thread summary: reply count, latest reply time and unread badge.
+fn thread_footer(app: &App, bubble: &Bubble) -> Option<El> {
+    if bubble.in_thread {
+        return None;
+    }
+    let info: &ThreadInfo = bubble.thread.as_ref()?;
+    if info.reply_count == 0 {
+        return None;
+    }
+    let c = &app.colors;
+    let tr = tr(app);
+    let count = if info.reply_count == 1 {
+        t(app, "1 reply", &[])
+    } else {
+        t(app, "{count} replies", &[("count", Arg::from(info.reply_count as i64))])
+    };
+    let at = tr.time(info.last_reply_at);
+    let unread = info.unread > 0;
+    let accent = if unread { c.accent } else { c.text_muted };
+    let label = t(
+        app,
+        "Open thread: {count}, last reply {at}",
+        &[("count", Arg::from(&*count)), ("at", Arg::from(&*at))],
+    );
+    let item = bubble.item.clone();
+    let badge = unread.then(|| {
+        let words = t(app, "{count} new", &[("count", Arg::from(info.unread as i64))]);
+        row()
+            .key("thread-unread")
+            .px(6.0)
+            .py(1.0)
+            .radius(9.0)
+            .fill(c.accent)
+            .child(text(words).font(font::TINY_MEDIUM).color(Color::WHITE))
+    });
+    Some(
+        row()
+            .key(format!("thread-{}", bubble.item))
+            .shrink()
+            .items_center()
+            .gap(6.0)
+            .radius(14.0)
+            .hover_fill(c.hover())
+            .px(8.0)
+            .py(4.0)
+            .role("button")
+            .label(label)
+            .focusable(true)
+            .press_on_return()
+            .focus_ring(1.5, 1.0, c.focus)
+            .on_press(move |app: &mut App, tx: &mut Tx| crate::threads::open(app, tx, &item))
+            .child(icon(Icon::MessageSquare, 13.0).color(accent))
+            .child(text(count).font(font::SMALL_MEDIUM).color(accent))
+            .child(text(at).font(font::SMALL).color(c.text_muted))
+            .children(badge),
+    )
 }
 
 /// A message on its way, drawn as it will stay.

@@ -73,6 +73,14 @@ pub struct Chat {
     pub read_until: Option<i64>,
     pub draft: TextEdit,
     pub reply: Option<Reply>,
+    /// Dori DM message threads: reply counts, last reply time and unread per parent message.
+    pub threads: Vec<BotThread>,
+    /// The parent item id of the thread panel open beside the chat.
+    pub open_thread: Option<Id>,
+    /// Draft text of the thread panel's reply composer.
+    pub thread_draft: TextEdit,
+    /// Monotonic counter for locally generated thread reply message ids.
+    pub thread_seq: u64,
     pub inbound: Vec<InboundItem>,
     pub inbound_selected: Option<Id>,
     pub inbound_reply: TextEdit,
@@ -422,6 +430,10 @@ pub fn sync_chat(app: &mut App, tx: &mut Tx) {
         read_until: read_until.map(|at| at.0),
         draft: TextEdit::new(draft),
         reply: None,
+        threads: Vec::new(),
+        open_thread: None,
+        thread_draft: TextEdit::default(),
+        thread_seq: 0,
         inbound: Vec::new(),
         inbound_selected: None,
         inbound_reply: TextEdit::default(),
@@ -446,12 +458,16 @@ pub fn sync_chat(app: &mut App, tx: &mut Tx) {
 }
 
 fn follow_chat(app: &mut App) {
-    for method in [
+    let mut methods = vec![
         "bots.subscribeHiddenRuns",
         "bots.subscribeMessageReactions",
         "bots.subscribeOkCards",
         "bots.subscribeInbound",
-    ] {
+    ];
+    if t3_prefs::server::is_helmr(app) {
+        methods.push("bots.subscribeThreads");
+    }
+    for method in methods {
         follow_in_chat(app, method);
     }
 }
@@ -465,6 +481,7 @@ fn follow_in_chat(app: &mut App, method: &'static str) {
         let Some(chat) = state(app).chat.as_mut().filter(|chat| chat.thread == thread) else {
             return;
         };
+        let mut visit_thread: Option<(BotRef, Id)> = None;
         match event {
             StreamEvent::Values(values) => {
                 let Some(mut value) = values.into_iter().next_back() else { return };
@@ -480,6 +497,16 @@ fn follow_in_chat(app: &mut App, method: &'static str) {
                         {
                             chat.inbound_selected = None;
                         }
+                    }
+                    "bots.subscribeThreads" => {
+                        chat.threads = read_list(&mut value, "threads");
+                        // A reply arriving in the thread panel on screen is read at once.
+                        visit_thread = chat.open_thread.as_ref().and_then(|item_id| {
+                            chat.threads
+                                .iter()
+                                .find(|group| group.parent_item_id == *item_id && group.unread > 0)
+                                .map(|group| (chat.at.clone(), group.parent_id.clone()))
+                        });
                     }
                     _ => {
                         chat.reactions.clear();
@@ -505,6 +532,9 @@ fn follow_in_chat(app: &mut App, method: &'static str) {
                     }
                 });
             }
+        }
+        if let Some((at, parent_id)) = visit_thread {
+            crate::threads::visit(app, tx, &at, &parent_id);
         }
     });
     if let Some(stream) = stream

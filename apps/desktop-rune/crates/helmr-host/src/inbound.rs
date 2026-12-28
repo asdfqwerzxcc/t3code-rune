@@ -308,6 +308,11 @@ impl BotStore {
             .and_then(Value::as_str)
             .map(sanitize_field)
             .filter(|value| !value.is_empty());
+        let parent_id = input
+            .get("parentId")
+            .and_then(Value::as_str)
+            .map(sanitize_field)
+            .filter(|value| !value.is_empty());
         let record = json!({
             "id": id,
             "botId": DORI_BOT_ID,
@@ -327,6 +332,7 @@ impl BotStore {
             "originDeviceId": origin_device_id,
             "originAddress": origin_address,
             "originMessageId": origin_message_id,
+            "parentId": parent_id,
             "doriPushStatus": Value::Null,
             "doriPushError": Value::Null,
             "doriPushedAt": Value::Null,
@@ -353,6 +359,19 @@ impl BotStore {
         text: &str,
         message_id: Option<&str>,
     ) -> Result<(Value, bool), String> {
+        self.add_helmr_chat_in_thread(text, message_id, None)
+    }
+
+    /// Same as [`Self::add_helmr_chat`], with an optional thread parent. A thread reply is only
+    /// deduped against other replies to the same parent, so the same text can be sent in the DM
+    /// and in a thread without one swallowing the other.
+    pub fn add_helmr_chat_in_thread(
+        &mut self,
+        text: &str,
+        message_id: Option<&str>,
+        parent_id: Option<&str>,
+    ) -> Result<(Value, bool), String> {
+        let parent_id = parent_id.map(str::trim).filter(|value| !value.is_empty());
         let raw = text.trim();
         if raw.is_empty() {
             return Err("the message is empty".into());
@@ -380,6 +399,7 @@ impl BotStore {
         if let Some(row) = self.state.inbound.iter().rev().find(|row| {
             row.get("source").and_then(Value::as_str) == Some("helmr")
                 && row.get("text").and_then(Value::as_str) == Some(clean.as_str())
+                && row.get("parentId").and_then(Value::as_str) == parent_id
                 && now.saturating_sub(row.get("receivedAt").and_then(Value::as_u64).unwrap_or(0))
                     <= 3000
         }) {
@@ -397,6 +417,7 @@ impl BotStore {
             "receivedAt": now,
             "dedupeKey": dedupe_key,
             "originMessageId": message_id,
+            "parentId": parent_id,
         });
         let (row, _) = self.add(&input)?;
         let id = row.get("id").and_then(Value::as_str).unwrap_or("").to_string();
