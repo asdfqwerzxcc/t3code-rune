@@ -65,6 +65,15 @@ are read-only), per the brief's dropped write-mutation scope.
   verdicts (`approval_requirements_and_reviewer_changes_match_list_verdicts`). Exact IID
   queries (`5`, `#5`, `!5`, `#12`) are narrowed locally instead of sent to GitLab search
   (`hash_and_bang_iid_queries_match_locally_without_server_search`).
+  MR list pipeline state comes from the batched GraphQL `headPipeline { status }` read
+  (not the single-MR REST `head_pipeline` field) and is applied to list items; a failed
+  list-state read is strict when `filters.checks` is requested
+  (`list_pipeline_checks_come_from_graphql_and_drive_checks_filter`,
+  `state_read_failure_is_an_error_for_review_filters_and_reviewing`). GitLab
+  `locked` MRs map to OPEN in list and detail
+  (`locked_merge_request_detail_stays_open`). Linked composer PRs on unlabelled hosts
+  resolve `provider` from the project's repository identity
+  (`composer-menus pulls::tests::linked_rows_resolve_provider_from_project_identity`).
   Checks are provider-aware: GitLab manual/skipped pipelines stay neutral/skipped and do
   not pass, while GitHub neutral/skipped rollups keep their pre-existing passing
   semantics (`gh_checks`, shim `github_neutral_and_skipped_checks_still_count_as_passing`,
@@ -123,8 +132,8 @@ Run from `apps/desktop-rune` with `cargo +1.99.1-x86_64-pc-windows-gnu`:
 - `cargo fmt --all -- --check`
 - `cargo clippy --locked -p helmr-host -p helmr-t3shim -p t3-composer-menus --all-targets --no-deps`
 
-Test counts after the eleventh gate-review fixes: helmr-host 149 passed, helmr-t3shim
-46 passed, t3-pr-code 15 passed; t3-composer-menus 23 passed in the prior run and was
+Test counts after the twelfth gate-review fixes: helmr-host 151 passed, helmr-t3shim
+46 passed, t3-composer-menus 24 passed; t3-pr-code 15 passed in the prior run and was
 unchanged this round.
 
 ## Unverified / not tested

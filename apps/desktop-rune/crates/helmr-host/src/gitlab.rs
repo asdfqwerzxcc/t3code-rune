@@ -1455,7 +1455,7 @@ fn normalize_pr_item(mr: &Value) -> Value {
         "baseRefName": mr.get("target_branch").and_then(Value::as_str).unwrap_or(""),
         "state": match state.as_str() {
             "MERGED" => "MERGED",
-            "CLOSED" | "LOCKED" => "CLOSED",
+            "CLOSED" => "CLOSED",
             _ => "OPEN",
         },
         "isDraft": draft,
@@ -1604,6 +1604,7 @@ const LIST_STATES_GRAPHQL_QUERY: &str = r#"query($fullPath: ID!, $iids: [String!
         approved
         approvedBy(first: 1) { nodes { username } }
         reviewers(first: 20) { nodes { username mergeRequestInteraction { reviewState } } }
+        headPipeline { status }
       }
     }
   }
@@ -1613,6 +1614,8 @@ struct ListState {
     review_decision: Option<&'static str>,
     /// Whether the decision was actually knowable (as opposed to a missing query field).
     review_known: bool,
+    /// GitLab's batched `headPipeline { status }`; the REST list omits `head_pipeline`.
+    pipeline_status: Option<String>,
     reviewed_logins: Vec<String>,
     /// Reviewers whose review is requested and not yet answered.
     pending_reviewers: Vec<String>,
@@ -1668,7 +1671,13 @@ fn list_state_from_node(node: &Value, enterprise: Option<bool>) -> ListState {
             (None, true)
         }
     };
-    ListState { review_decision, review_known, reviewed_logins, pending_reviewers }
+    let pipeline_status = node
+        .get("headPipeline")
+        .and_then(|pipeline| pipeline.get("status"))
+        .and_then(Value::as_str)
+        .filter(|status| !status.is_empty())
+        .map(str::to_string);
+    ListState { review_decision, review_known, pipeline_status, reviewed_logins, pending_reviewers }
 }
 
 /// One read-only GraphQL request per up-to-100 merge requests, mirroring T3's list-state query.
@@ -1767,6 +1776,14 @@ fn apply_list_states(
         if let Some(state) = states.get(&number) {
             item["reviewDecision"] =
                 state.review_decision.map(|value| json!(value)).unwrap_or(Value::Null);
+            if let Some(status) = &state.pipeline_status {
+                item["statusCheckRollup"] = json!([{
+                    "name": "Pipeline",
+                    "state": pipeline_conclusion(status),
+                    "description": status,
+                    "detailsUrl": Value::Null,
+                }]);
+            }
         }
         if let Some(viewer) = options.viewer {
             item["viewer"] = json!(viewer);
@@ -1820,7 +1837,8 @@ fn handle_pr_list(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Valu
     let has_client_filter = filters.as_object().is_some_and(|object| !object.is_empty())
         || involvement == "reviewing"
         || short_query.is_some();
-    let strict_states = review_filter.is_some() || involvement == "reviewing";
+    let checks_filter = filters.get("checks").and_then(Value::as_str).is_some();
+    let strict_states = review_filter.is_some() || involvement == "reviewing" || checks_filter;
     let mut results = Vec::new();
     for project in resolved {
         let host = project.remote.host.clone();
@@ -2536,7 +2554,7 @@ fn handle_pr_view(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Valu
         "author": normalized_author(&mr),
         "state": match as_str(&mr, "state").to_ascii_uppercase().as_str() {
             "MERGED" => "MERGED",
-            "CLOSED" | "LOCKED" => "CLOSED",
+            "CLOSED" => "CLOSED",
             _ => "OPEN",
         },
         "isDraft": draft,
@@ -3539,8 +3557,7 @@ mod tests {
            "author": {"username": "ada", "name": "Ada"}, "source_branch": "feat/button", "target_branch": "main",
            "state": "opened", "draft": true, "has_conflicts": false, "detailed_merge_status": "mergeable",
            "created_at": "2026-01-01T00:00:00Z", "updated_at": "2026-01-02T00:00:00Z",
-           "labels": [{"name": "ui", "color": "ff0000"}],
-           "head_pipeline": {"id": 42, "status": "success", "web_url": "https://gitlab.example.com/acme/platform/api/-/pipelines/42"}}
+           "labels": [{"name": "ui", "color": "ff0000"}]}
         ]"#;
         let run = move |_root: &Path,
                         host: &str,
@@ -3550,7 +3567,7 @@ mod tests {
             assert_eq!(host, "gitlab.example.com");
             if path == "graphql" {
                 return Ok(r#"{"data": {"metadata": {"enterprise": true}, "project": {"mergeRequests": {"nodes": [
-                    {"iid": "7", "approved": true, "approvedBy": {"nodes": [{"username": "carol"}]}, "reviewers": {"nodes": [{"username": "ada", "mergeRequestInteraction": {"reviewState": "UNREVIEWED"}}, {"username": "bob", "mergeRequestInteraction": {"reviewState": "APPROVED"}}]}}
+                    {"iid": "7", "approved": true, "approvedBy": {"nodes": [{"username": "carol"}]}, "reviewers": {"nodes": [{"username": "ada", "mergeRequestInteraction": {"reviewState": "UNREVIEWED"}}, {"username": "bob", "mergeRequestInteraction": {"reviewState": "APPROVED"}}]}, "headPipeline": {"status": "success"}}
                 ]}}}}"#.to_string());
             }
             if path == "user" {
@@ -4838,6 +4855,7 @@ mod tests {
         for request in [
             json!({"type": "github_pr_list", "state": "open", "filters": {"review": "approved"}}),
             json!({"type": "github_pr_list", "state": "open", "filters": {"review": "changes-requested"}}),
+            json!({"type": "github_pr_list", "state": "open", "filters": {"checks": "passing"}}),
             json!({"type": "github_pr_list", "state": "open", "involvement": "reviewing"}),
         ] {
             let reply = handle_with(std::slice::from_ref(&project), &request, &run);
@@ -5949,6 +5967,97 @@ mod tests {
         );
         let reviewers = reply["data"]["reviewers"].as_array().unwrap();
         assert_eq!(reviewers[0]["login"], "carol");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn list_pipeline_checks_come_from_graphql_and_drive_checks_filter() {
+        let (dir, project) =
+            gitlab_repo("graphql-pipeline", "https://gitlab.example.com/acme/api.git");
+        let mrs = r#"[
+          {"iid": 1, "title": "Passing", "author": {"username": "ada"}, "state": "opened", "web_url": "u1"},
+          {"iid": 2, "title": "Failing", "author": {"username": "ada"}, "state": "opened", "web_url": "u2"},
+          {"iid": 3, "title": "Manual", "author": {"username": "ada"}, "state": "opened", "web_url": "u3"},
+          {"iid": 4, "title": "Locked", "author": {"username": "ada"}, "state": "locked", "web_url": "u4"}
+        ]"#;
+        let graphql = r#"{"data": {"metadata": {"enterprise": true}, "project": {"mergeRequests": {"nodes": [
+            {"iid": "1", "approved": true, "approvedBy": {"nodes": [{"username": "ada"}]}, "reviewers": {"nodes": []}, "headPipeline": {"status": "success"}},
+            {"iid": "2", "approved": false, "approvedBy": {"nodes": []}, "reviewers": {"nodes": []}, "headPipeline": {"status": "failed"}},
+            {"iid": "3", "approved": false, "approvedBy": {"nodes": []}, "reviewers": {"nodes": []}, "headPipeline": {"status": "manual"}},
+            {"iid": "4", "approved": false, "approvedBy": {"nodes": []}, "reviewers": {"nodes": []}, "headPipeline": {"status": "skipped"}}
+        ]}}}}"#;
+        let run =
+            move |_root: &Path, _host: &str, req: &GlabRequest| -> Result<String, GlabFailure> {
+                match req.path {
+                    "graphql" => Ok(graphql.to_string()),
+                    path if path.starts_with("projects/acme%2Fapi/merge_requests?") => {
+                        Ok(mrs.to_string())
+                    }
+                    _ => Err(GlabFailure::new("not-found", "no fixture")),
+                }
+            };
+        let reply = handle_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_pr_list", "state": "open", "limit": 10}),
+            &run,
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        let items = reply["results"][0]["items"].as_array().unwrap();
+        assert_eq!(items.len(), 4);
+        let check_state = |number: u64| {
+            items
+                .iter()
+                .find(|item| item["number"] == number)
+                .and_then(|item| item["statusCheckRollup"].as_array())
+                .and_then(|checks| checks.first())
+                .and_then(|check| check["state"].as_str())
+                .unwrap_or("")
+                .to_string()
+        };
+        assert_eq!(check_state(1), "SUCCESS");
+        assert_eq!(check_state(2), "FAILURE");
+        assert_eq!(check_state(3), "NEUTRAL", "manual does not pass");
+        assert_eq!(check_state(4), "SKIPPED", "skipped does not pass");
+        let locked = items.iter().find(|item| item["number"] == 4).unwrap();
+        assert_eq!(locked["state"], "OPEN", "locked is transitional, not closed");
+
+        for (filter, expected) in
+            [("passing", vec![1u64]), ("failing", vec![2]), ("pending", vec![])]
+        {
+            let filtered = handle_with(
+                std::slice::from_ref(&project),
+                &json!({"type": "github_pr_list", "state": "open", "limit": 10, "filters": {"checks": filter}}),
+                &run,
+            );
+            assert_eq!(filtered["ok"], true, "{filter}: {filtered}");
+            assert!(
+                filtered.get("errors").and_then(Value::as_array).is_none_or(Vec::is_empty),
+                "{filter}: {filtered}"
+            );
+            let numbers: Vec<u64> = filtered["results"][0]["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|item| item["number"].as_u64())
+                .collect();
+            assert_eq!(numbers, expected, "checks={filter}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn locked_merge_request_detail_stays_open() {
+        let (dir, project) =
+            gitlab_repo("locked-detail", "https://gitlab.example.com/acme/api.git");
+        let mr = r#"{"iid": 3, "web_url": "https://gitlab.example.com/acme/api/-/merge_requests/3", "sha": "abc", "state": "locked"}"#;
+        let run = view_fixture_runner(mr, "[]", Ok(r#"{"approved": false, "approved_by": []}"#));
+        let reply = handle_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_pr_view", "projectId": "p1", "number": 3}),
+            &run,
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["data"]["state"], "OPEN");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
