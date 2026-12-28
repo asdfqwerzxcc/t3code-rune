@@ -72,6 +72,8 @@ records! {
         bridge: Id,
         bridge_error: Option<String>,
         backlog_items: Vec<DoriBacklogItem>,
+        /// Recent Dori lanes shown read-only in the HelmR details Sessions section.
+        sessions: Vec<DoriSession>,
         /// Dori replies the host has not seen read yet.
         unread: u64,
     }
@@ -79,6 +81,30 @@ records! {
         id: Id,
         title: String,
         decision: String,
+    }
+    /// One real Dori lane, read from the local Dori state without writing it.
+    DoriSession {
+        id: Id,
+        title: String,
+        /// `working`, `done`, `dropped` or `lost`.
+        status: Id,
+        started_at: Timestamp,
+        last_activity_at: Option<Timestamp>,
+    }
+    /// One real Dori loop pass from the local Dori state, read-only.
+    DoriActivity {
+        id: Id,
+        at: Timestamp,
+        started: Vec<String>,
+        held: Vec<String>,
+        asked: Vec<String>,
+        synced: Vec<String>,
+        findings: Vec<String>,
+        reclaimed: Vec<String>,
+        lanes_open: u64,
+        backlog_open: u64,
+        backlog_decide: u64,
+        running: u64,
     }
     /// One inbound message in the bot's persistent HelmR Inbound store.
     InboundItem {

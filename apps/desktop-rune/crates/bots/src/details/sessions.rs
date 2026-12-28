@@ -5,7 +5,7 @@ use serde_json::json;
 use t3_core::{App, ThreadRef};
 use t3_prefs::{Arg, server, t, t_in, tr};
 use t3_store::{ModelSelection, Status, Store, Subagent};
-use t3_ui::{Button, ButtonKind, ButtonSize, Icon, font, icon, motion, text_button};
+use t3_ui::{Button, ButtonKind, ButtonSize, Icon, Tone, font, icon, motion, text_button};
 
 use super::{
     details, details_mut, now, opens, row_actions, row_button, section, set_saving, small,
@@ -20,6 +20,9 @@ const SHOWN: usize = 3;
 const HELPERS: usize = 10;
 
 pub fn view(app: &App, at: &BotRef, bot: &Bot) -> El {
+    if server::is_helmr(app) {
+        return helmr_view(app, bot);
+    }
     let c = &app.colors;
     let mut sessions = sessions_of(app, at, bot);
     // Who waits for the user, then who works, then the newest.
@@ -77,6 +80,59 @@ pub fn view(app: &App, at: &BotRef, bot: &Bot) -> El {
         }))
     };
     section(app, "sessions", t(app, "Sessions", &[]), toggle).child(body)
+}
+
+/// The HelmR Dori adapter's real lanes, read from local Dori state; read-only, so no dead
+/// session actions are shown.
+fn helmr_view(app: &App, bot: &Bot) -> El {
+    let status = bot.dori_status.as_ref();
+    let sessions = status.map(|status| status.sessions.as_slice()).unwrap_or(&[]);
+    let total = status.map_or(0, |status| status.lanes_total);
+    let body = if sessions.is_empty() {
+        col().gap(4.0).child(el().px(8.0).child(small(app, t(app, "No sessions yet", &[]))))
+    } else {
+        let rows = sessions.iter().enumerate().map(|(index, session)| {
+            let (state, tone) = helmr_lane_status(app, &session.status);
+            let mark = t3_ui::status_dot(tone.color(app), 6.0);
+            let title = if session.title.trim().is_empty() {
+                session.id.to_string()
+            } else {
+                session.title.clone()
+            };
+            let activity = session.last_activity_at.unwrap_or(session.started_at);
+            let when = tr(app).ago_short(activity.0, t3_prefs::now_ms());
+            let detail = format!("{state} · {when}");
+            motion::list_item(
+                now::line(
+                    app,
+                    format!("session-{}", session.id),
+                    mark,
+                    title,
+                    Some((detail, app.colors.text_muted)),
+                    None,
+                ),
+                index,
+            )
+        });
+        let older = total.saturating_sub(sessions.len() as u64);
+        let older = (older > 0).then(|| {
+            let count = [("count", Arg::from(older as i64))];
+            el().px(8.0).pt(2.0).child(small(app, t(app, "{count} older lanes", &count)))
+        });
+        col().w_full().children(rows).children(older)
+    };
+    section(app, "sessions", t(app, "Sessions", &[]), None).child(body)
+}
+
+fn helmr_lane_status(app: &App, status: &str) -> (String, Tone) {
+    match status {
+        "working" => (t(app, "Working", &[]), Tone::Info),
+        "done" => (t(app, "Done", &[]), Tone::Success),
+        "dropped" => (t(app, "Dropped", &[]), Tone::Neutral),
+        "lost" => (t(app, "Lost", &[]), Tone::Error),
+        other if other.trim().is_empty() => (t(app, "Unknown", &[]), Tone::Neutral),
+        other => (other.to_string(), Tone::Neutral),
+    }
 }
 
 fn none(app: &App) -> El {

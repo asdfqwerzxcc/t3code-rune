@@ -18,6 +18,10 @@ pub const MAX_TEXT_CHARS: usize = 4000;
 pub const MAX_FIELD_CHARS: usize = 120;
 const MAX_RECORDS: usize = 1000;
 const MAX_SYNC_FILES: usize = 20;
+/// Delays before each retry of a failed HelmR→Dori push; after the last one the row stays failed.
+pub const DORI_PUSH_RETRY_DELAYS_MS: [u64; 3] = [10_000, 30_000, 90_000];
+const MAX_RECENT_LANES: usize = 12;
+const MAX_SKILL_FILES: usize = 100;
 
 /// Minimal helper written into the host state directory. Dori runs it with Bun after a HelmR
 /// inbound; it appends one JSONL reply entry next to itself and never knows any absolute path.
@@ -112,6 +116,70 @@ fn sanitize_field(raw: &str) -> String {
     let cleaned = sanitize_text(raw, MAX_FIELD_CHARS);
     let single = cleaned.split_whitespace().collect::<Vec<_>>().join(" ");
     single
+}
+
+/// Walks a skill folder for `SKILL.md` files, skipping dependency and git folders.
+fn collect_skill_files(dir: &Path, depth: usize, out: &mut Vec<PathBuf>) {
+    if depth > 3 || out.len() >= MAX_SKILL_FILES {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(dir) else { return };
+    for entry in entries.flatten() {
+        if out.len() >= MAX_SKILL_FILES {
+            break;
+        }
+        let path = entry.path();
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else { continue };
+        if matches!(name, "node_modules" | ".git") {
+            continue;
+        }
+        let Ok(kind) = entry.file_type() else { continue };
+        if kind.is_dir() {
+            collect_skill_files(&path, depth + 1, out);
+        } else if name == "SKILL.md" {
+            out.push(path);
+        }
+    }
+}
+
+/// Reads the `name` and folded or single-line `description` of a SKILL.md frontmatter block.
+fn skill_frontmatter(text: &str) -> (String, String) {
+    let mut name = String::new();
+    let mut description = String::new();
+    let mut lines = text.lines();
+    if lines.next().map(str::trim) != Some("---") {
+        return (name, description);
+    }
+    let mut in_description = false;
+    for line in lines {
+        let trimmed = line.trim();
+        if trimmed == "---" {
+            break;
+        }
+        if in_description {
+            if line.starts_with(' ') || line.starts_with('\t') {
+                if !trimmed.is_empty() {
+                    if !description.is_empty() {
+                        description.push(' ');
+                    }
+                    description.push_str(trimmed);
+                }
+                continue;
+            }
+            in_description = false;
+        }
+        if let Some(value) = line.strip_prefix("name:") {
+            name = value.trim().trim_matches(['"', '\'']).to_string();
+        } else if let Some(value) = line.strip_prefix("description:") {
+            let value = value.trim();
+            if matches!(value, "" | ">" | ">-" | "|" | "|-" | ">+" | "|+") {
+                in_description = true;
+            } else {
+                description = value.trim_matches(['"', '\'']).to_string();
+            }
+        }
+    }
+    (name, description)
 }
 
 pub fn default_dori_home() -> PathBuf {
@@ -443,6 +511,70 @@ impl BotStore {
         let updated = row.clone();
         self.save();
         Some(updated)
+    }
+
+    /// Records one failed push attempt and schedules the next retry with backoff. Persisted with
+    /// the row, so an offline queue continues its policy across a host restart.
+    pub fn schedule_push_retry(&mut self, id: &str, now: u64) -> Option<Value> {
+        let index = self
+            .state
+            .inbound
+            .iter()
+            .position(|row| row.get("id").and_then(Value::as_str) == Some(id))?;
+        let row = &mut self.state.inbound[index];
+        let attempts = row.get("doriPushAttempts").and_then(Value::as_u64).unwrap_or(0) + 1;
+        row["doriPushAttempts"] = json!(attempts);
+        let next = DORI_PUSH_RETRY_DELAYS_MS
+            .get(attempts.saturating_sub(1) as usize)
+            .map(|delay| now.saturating_add(*delay));
+        row["doriPushNextAt"] = next.map_or(Value::Null, |at| json!(at));
+        let updated = row.clone();
+        self.save();
+        Some(updated)
+    }
+
+    /// Clears the retry schedule for a row that was delivered, queued or can no longer retry.
+    pub fn clear_push_retry(&mut self, id: &str) -> Option<Value> {
+        let index = self
+            .state
+            .inbound
+            .iter()
+            .position(|row| row.get("id").and_then(Value::as_str) == Some(id))?;
+        let row = &mut self.state.inbound[index];
+        let attempts = row.get("doriPushAttempts").and_then(Value::as_u64).unwrap_or(0).max(1);
+        row["doriPushAttempts"] = json!(attempts);
+        row["doriPushNextAt"] = Value::Null;
+        let updated = row.clone();
+        self.save();
+        Some(updated)
+    }
+
+    /// Failed HelmR pushes whose retry time has come and whose inbound still waits for an answer.
+    pub fn due_push_retries(&self, now: u64) -> Vec<Value> {
+        self.state
+            .inbound
+            .iter()
+            .filter(|row| {
+                row.get("source").and_then(Value::as_str) == Some("helmr")
+                    && row.get("doriPushStatus").and_then(Value::as_str) == Some("failed")
+                    && !matches!(
+                        row.get("status").and_then(Value::as_str),
+                        Some("answered" | "ignored")
+                    )
+                    && {
+                        let attempts =
+                            row.get("doriPushAttempts").and_then(Value::as_u64).unwrap_or(0);
+                        match row.get("doriPushNextAt") {
+                            Some(at) => {
+                                at.as_u64().is_some_and(|at| at <= now)
+                                    && attempts <= DORI_PUSH_RETRY_DELAYS_MS.len() as u64
+                            }
+                            None => attempts == 0,
+                        }
+                    }
+            })
+            .cloned()
+            .collect()
     }
 
     /// Writes the same JSON record shape Dori's gateway catch-up writes under
@@ -905,6 +1037,7 @@ impl BotStore {
         let lanes_dir = home.join("lanes");
         let mut lane_total = 0usize;
         let mut lane_open: Vec<Value> = Vec::new();
+        let mut lane_recent: Vec<(bool, u64, String, Value)> = Vec::new();
         if let Ok(entries) = fs::read_dir(&lanes_dir) {
             for entry in entries.flatten() {
                 let path = entry.path();
@@ -916,19 +1049,46 @@ impl BotStore {
                 lane_total += 1;
                 let closed = lane.get("closedAt").is_some_and(|value| !value.is_null());
                 let status = lane.get("status").and_then(Value::as_str).unwrap_or("");
-                if !closed && !matches!(status, "done" | "dropped" | "lost") {
+                let open = !closed && !matches!(status, "done" | "dropped" | "lost");
+                let key = lane.get("key").and_then(Value::as_str).unwrap_or("");
+                if open {
                     lane_open.push(json!({
-                        "key": lane.get("key").and_then(Value::as_str).unwrap_or(""),
+                        "key": key,
                         "title": lane.get("title").and_then(Value::as_str).unwrap_or(""),
                         "status": status,
                     }));
                 }
+                let title = lane
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .filter(|title| !title.trim().is_empty())
+                    .unwrap_or(key);
+                let created_at = lane.get("createdAt").and_then(Value::as_u64).unwrap_or(0);
+                let last_activity =
+                    lane.get("lastActivityAt").and_then(Value::as_u64).unwrap_or(created_at);
+                lane_recent.push((
+                    open,
+                    last_activity,
+                    key.to_string(),
+                    json!({
+                        "key": key,
+                        "title": title,
+                        "status": status,
+                        "createdAt": created_at,
+                        "lastActivityAt": last_activity,
+                        "open": open,
+                    }),
+                ));
             }
         }
         lane_open.sort_by(|a, b| {
             let key = |v: &Value| v.get("key").and_then(Value::as_str).unwrap_or("").to_string();
             key(a).cmp(&key(b))
         });
+        lane_recent
+            .sort_by(|a, b| b.0.cmp(&a.0).then_with(|| b.1.cmp(&a.1)).then_with(|| a.2.cmp(&b.2)));
+        let lane_recent: Vec<Value> =
+            lane_recent.into_iter().take(MAX_RECENT_LANES).map(|(_, _, _, lane)| lane).collect();
 
         let backlog_dir = home.join("backlog");
         let mut backlog_total = 0usize;
@@ -1009,7 +1169,12 @@ impl BotStore {
                 "heartbeat": heartbeat,
                 "units": unit_names,
             },
-            "lanes": { "open": lane_open.len(), "total": lane_total, "items": lane_open },
+            "lanes": {
+                "open": lane_open.len(),
+                "total": lane_total,
+                "items": lane_open,
+                "recent": lane_recent,
+            },
             "backlog": {
                 "open": backlog_open.len(),
                 "decide": decide_count,
@@ -1034,6 +1199,70 @@ impl BotStore {
             "threadId": DORI_BOT_THREAD,
             "inbound": self.snapshot(),
         })
+    }
+
+    /// Recent Dori loop runs (the hourly autonomous pass) from `<dori-home>/loop/runs`, newest
+    /// first, read-only. Returned raw so the shim can shape human activity entries.
+    pub fn dori_activity(&self, limit: usize) -> Value {
+        let dir = self.dori_home.join("loop/runs");
+        let mut files: Vec<(String, PathBuf)> = Vec::new();
+        if let Ok(entries) = fs::read_dir(&dir) {
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
+                    continue;
+                }
+                let name =
+                    path.file_name().and_then(|name| name.to_str()).unwrap_or("").to_string();
+                files.push((name, path));
+            }
+        }
+        files.sort_by(|a, b| b.0.cmp(&a.0));
+        files.truncate(limit.clamp(1, 100));
+        let mut runs: Vec<Value> = files
+            .into_iter()
+            .filter_map(|(_, path)| fs::read(&path).ok())
+            .filter_map(|bytes| serde_json::from_slice::<Value>(&bytes).ok())
+            .filter(|run| run.get("at").and_then(Value::as_u64).is_some())
+            .collect();
+        if runs.is_empty()
+            && let Ok(bytes) = fs::read(self.dori_home.join("loop/last-run.json"))
+            && let Ok(run) = serde_json::from_slice::<Value>(&bytes)
+            && run.get("at").and_then(Value::as_u64).is_some()
+        {
+            runs.push(run);
+        }
+        json!({ "type": "dori_activity", "runs": runs })
+    }
+
+    /// Skill files installed in `<dori-home>/src/skills`, read-only: name and description from
+    /// each SKILL.md frontmatter. No skill source means an honest empty list.
+    pub fn dori_skills(&self) -> Value {
+        let mut files = Vec::new();
+        collect_skill_files(&self.dori_home.join("src/skills"), 0, &mut files);
+        files.sort();
+        let skills: Vec<Value> = files
+            .into_iter()
+            .filter_map(|path| {
+                let text = fs::read_to_string(&path).ok()?;
+                let (mut name, description) = skill_frontmatter(&text);
+                if name.trim().is_empty() {
+                    name = path
+                        .parent()
+                        .and_then(Path::file_name)
+                        .and_then(|name| name.to_str())
+                        .unwrap_or("skill")
+                        .to_string();
+                }
+                Some(json!({
+                    "name": name,
+                    "description": description,
+                    "path": path.display().to_string(),
+                    "uses": 0,
+                }))
+            })
+            .collect();
+        json!({ "type": "dori_skills", "skills": skills })
     }
 
     /// Imports newest JSON message files from `<dori-home>/state/inbound` into the persistent
@@ -1386,7 +1615,12 @@ mod tests {
         fs::write(home.join("state/supervisor-heartbeat"), "2026-12-27T00:00:00.000Z").unwrap();
         fs::write(
             home.join("lanes/a.json"),
-            r#"{"key":"a","title":"A","status":"working","closedAt":null}"#,
+            r#"{"key":"a","title":"A","status":"working","createdAt":1700000000000,"lastActivityAt":1700000500000,"closedAt":null}"#,
+        )
+        .unwrap();
+        fs::write(
+            home.join("lanes/b.json"),
+            r#"{"key":"b","title":"B done","status":"done","createdAt":1700000001000,"lastActivityAt":1700000100000,"closedAt":1700000200000}"#,
         )
         .unwrap();
         fs::write(
@@ -1408,6 +1642,17 @@ mod tests {
         let status = store.dori_status();
         assert_eq!(status["dori"]["lead"], "hc:t1");
         assert_eq!(status["dori"]["lanes"]["open"], 1);
+        assert_eq!(status["dori"]["lanes"]["total"], 2);
+        let recent = status["dori"]["lanes"]["recent"].as_array().expect("recent lanes");
+        assert_eq!(recent.len(), 2, "both real lanes are listed for details");
+        assert_eq!(recent[0]["key"], "a", "open lanes come first");
+        assert_eq!(recent[0]["title"], "A");
+        assert_eq!(recent[0]["status"], "working");
+        assert_eq!(recent[0]["createdAt"], 1_700_000_000_000u64);
+        assert_eq!(recent[0]["lastActivityAt"], 1_700_000_500_000u64);
+        assert_eq!(recent[0]["open"], true);
+        assert_eq!(recent[1]["key"], "b");
+        assert_eq!(recent[1]["open"], false);
         assert_eq!(status["dori"]["backlog"]["decide"], 1);
         assert_eq!(status["dori"]["approvals"]["pending"], 1);
         assert_eq!(status["dori"]["inboundFiles"], 1);
@@ -1430,6 +1675,58 @@ mod tests {
         assert_eq!(rows[0]["text"], "real inbound");
         assert_eq!(rows[0]["receivedAt"], 1798333323004u64);
         assert_eq!(store.sync_dori_inbound(None).unwrap()["duplicates"], 1);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn dori_activity_and_skills_read_real_dori_state_without_writing() {
+        let dir = temp("details");
+        let home = dir.join("dori-home");
+        fs::create_dir_all(home.join("loop/runs")).unwrap();
+        fs::create_dir_all(home.join("src/skills/dori-mode")).unwrap();
+        fs::create_dir_all(home.join("src/skills/pstack/make-bot-ui")).unwrap();
+        fs::write(
+            home.join("loop/runs/2026-12-28T10-32-31Z.json"),
+            r#"{"at":2000,"started":["lane-b"],"held":[]}"#,
+        )
+        .unwrap();
+        fs::write(
+            home.join("loop/runs/2026-12-28T11-32-31Z.json"),
+            r#"{"at":3000,"started":[],"held":[]}"#,
+        )
+        .unwrap();
+        fs::write(
+            home.join("src/skills/dori-mode/SKILL.md"),
+            "---\nname: dori-mode\ndescription: >-\n  Always-on\n  messenger agent.\n---\n# Dori\n",
+        )
+        .unwrap();
+        fs::write(
+            home.join("src/skills/pstack/make-bot-ui/SKILL.md"),
+            "---\nname: make-bot-ui\ndescription: Build a bot UI\n---\n",
+        )
+        .unwrap();
+        let store = BotStore::new(&dir, home.clone(), "dori".into(), None);
+
+        let activity = store.dori_activity(5);
+        let runs = activity["runs"].as_array().unwrap();
+        assert_eq!(runs.len(), 2);
+        assert_eq!(runs[0]["at"], 3000, "newest loop run first");
+        assert_eq!(runs[1]["started"][0], "lane-b");
+        assert_eq!(store.dori_activity(1)["runs"].as_array().unwrap().len(), 1);
+
+        let skills = store.dori_skills();
+        let list = skills["skills"].as_array().unwrap();
+        assert_eq!(list.len(), 2);
+        let dori = list.iter().find(|skill| skill["name"] == "dori-mode").unwrap();
+        assert_eq!(dori["description"], "Always-on messenger agent.");
+        assert!(dori["path"].as_str().unwrap().ends_with("SKILL.md"));
+        let ui = list.iter().find(|skill| skill["name"] == "make-bot-ui").unwrap();
+        assert_eq!(ui["description"], "Build a bot UI");
+
+        let empty =
+            BotStore::new(&dir.join("state-empty"), dir.join("missing-home"), "dori".into(), None);
+        assert!(empty.dori_activity(5)["runs"].as_array().unwrap().is_empty());
+        assert!(empty.dori_skills()["skills"].as_array().unwrap().is_empty());
         let _ = fs::remove_dir_all(&dir);
     }
 
