@@ -26,10 +26,14 @@ are read-only), per the brief's dropped write-mutation scope.
   cached hosts unless glab genuinely reports not-logged-in
   (`auth_status_exit_status_distinguishes_no_login_from_failure`). The auth probe runs
   plain `auth status` first, retries `--all` on glab 1.79+, keeps per-attempt errors
-  and continues past a rejected/timed-out attempt, and retries the default host by name
-  with its environment token kept when the host-agnostic probes miss
+  and continues past a rejected/timed-out attempt, merges every attempt's hosts, and
+  retries the default host by name with its environment token kept when the host-agnostic
+  probes miss
   (`auth_probe_uses_plain_status_first_and_continues_past_an_all_failure`,
-  `env_token_only_self_managed_host_is_retried_by_name_with_token_kept`). One forge deadline
+  `env_token_only_self_managed_host_is_retried_by_name_with_token_kept`). All probe
+  attempts are merged, so a current-host-only plain answer does not hide another
+  self-managed host that `--all` lists
+  (`probe_merges_hosts_when_plain_lists_only_the_current_host`). One forge deadline
   starts before provider resolution so auth-probe time is subtracted from the GitLab
   operation budget
   (`gitlab::tests::auth_probe_time_is_subtracted_from_the_forge_deadline`). An
@@ -89,10 +93,19 @@ are read-only), per the brief's dropped write-mutation scope.
   converts a top-level GitLab failure (for example an exhausted shared deadline) into
   per-project list errors carrying repository/provider/host so the GitHub half is kept
   and the failure is visible (`forge::tests::mixed_list_surfaces_gitlab_deadline_error_instead_of_dropping_half`).
-  Concurrent forge reads are bounded by a small gate (`FORGE_READ_CONCURRENCY = 4`),
-  tested by `forge_read_gate_caps_concurrency_and_releases_permits`. Renamed-with-hunks
+  Concurrent forge reads are bounded by a small gate (`FORGE_READ_CONCURRENCY = 4`) whose
+  wait shares the absolute 18s operation deadline; a queued request times out with a
+  classified response instead of waiting past the shim timeout
+  (`forge_read_gate_caps_concurrency_and_releases_permits`,
+  `forge_gate_waits_no_longer_than_the_operation_deadline`). Renamed-with-hunks
   patches omit GitLab's unknown similarity percentage instead of emitting 0%
   (`patch_headers_cover_deleted_renamed_quoted_and_withheld_entries`).
+  For `involvement=authored` the server author constraint stays the viewer while a
+  conflicting `filters.author` narrows client-side, so the intersection cannot leak the
+  other author (`authored_involvement_intersects_with_conflicting_author_filter`).
+  Exact #N/!N/number queries match only the exact IID and never fall through to
+  title/description substring matching
+  (`hash_and_bang_iid_queries_match_locally_without_server_search`).
   MR detail gets line stats from an optional GraphQL `diffStatsSummary` read, never the
   raw `/changes?access_raw_diffs=true` payload; stats failure leaves zero counts and
   detail still succeeds (`mr_detail_does_not_fetch_changes_and_tolerates_stats_failure`).
@@ -140,7 +153,7 @@ Run from `apps/desktop-rune` with `cargo +1.99.1-x86_64-pc-windows-gnu`:
 - `cargo fmt --all -- --check`
 - `cargo clippy --locked -p helmr-host -p helmr-t3shim -p t3-composer-menus --all-targets --no-deps`
 
-Test counts after the thirteenth gate-review fixes: helmr-host 154 passed, helmr-t3shim
+Test counts after the fourteenth gate-review fixes: helmr-host 157 passed, helmr-t3shim
 46 passed; t3-composer-menus 24 passed and t3-pr-code 15 passed in prior runs and were
 unchanged this round.
 

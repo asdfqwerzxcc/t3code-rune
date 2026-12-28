@@ -468,7 +468,11 @@ fn handle_single(projects: &[Project], request: &Value, deadline: Instant) -> Va
 /// project resolution, honest errors, and process bounds. One deadline starts before provider
 /// resolution so auth-probe time is subtracted from the GitLab forge operation budget.
 pub fn handle(projects: &[Project], request: &Value) -> Value {
-    let deadline = Instant::now() + gitlab::FORGE_DEADLINE;
+    handle_until(projects, request, Instant::now() + gitlab::FORGE_DEADLINE)
+}
+
+/// Host entry point with an already-started absolute deadline (including any queue time).
+pub(crate) fn handle_until(projects: &[Project], request: &Value, deadline: Instant) -> Value {
     let kind = request.get("type").and_then(Value::as_str).unwrap_or("");
     if matches!(kind, "github_pr_list" | "github_issue_list") {
         handle_list(projects, request, deadline)

@@ -15,7 +15,7 @@ use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, mpsc};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
@@ -3456,13 +3456,29 @@ impl ForgeGate {
         Self { active: Mutex::new(0), ready: Condvar::new() }
     }
 
+    #[cfg(test)]
     fn acquire(&self) -> ForgePermit<'_> {
+        self.acquire_until(Instant::now() + Duration::from_secs(30))
+            .expect("the test gate always releases permits")
+    }
+
+    fn acquire_until(&self, deadline: Instant) -> Option<ForgePermit<'_>> {
         let mut active = self.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
-        while *active >= FORGE_READ_CONCURRENCY {
-            active = self.ready.wait(active).unwrap_or_else(std::sync::PoisonError::into_inner);
+        loop {
+            if *active < FORGE_READ_CONCURRENCY {
+                *active += 1;
+                return Some(ForgePermit { gate: self });
+            }
+            let now = Instant::now();
+            if now >= deadline {
+                return None;
+            }
+            let (guard, _) = self
+                .ready
+                .wait_timeout(active, deadline - now)
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            active = guard;
         }
-        *active += 1;
-        ForgePermit { gate: self }
     }
 }
 
@@ -3488,8 +3504,13 @@ fn send_client(out: &ClientOut, line: String) {
     }
 }
 
+#[cfg(test)]
 fn forge_read_permit() -> ForgePermit<'static> {
     FORGE_READ_GATE.acquire()
+}
+
+fn forge_read_permit_until(deadline: Instant) -> Option<ForgePermit<'static>> {
+    FORGE_READ_GATE.acquire_until(deadline)
 }
 
 fn is_forge_read(kind: &str) -> bool {
@@ -3557,8 +3578,21 @@ fn handle_client(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> 
             let out = Arc::clone(&out);
             let request = request.clone();
             std::thread::spawn(move || {
-                let _permit = forge_read_permit();
-                if let Some(response) = dispatch(&shared, &request) {
+                let deadline = Instant::now() + gitlab::FORGE_DEADLINE;
+                let Some(_permit) = forge_read_permit_until(deadline) else {
+                    let mut response = json!({
+                        "type": "forge_result",
+                        "ok": false,
+                        "reason": "timeout",
+                        "message": "The forge read waited past its time budget.",
+                    });
+                    if let Some(id) = request.get("id") {
+                        response["id"] = id.clone();
+                    }
+                    send_client(&out, response.to_string());
+                    return;
+                };
+                if let Some(response) = dispatch_until(&shared, &request, Some(deadline)) {
                     send_client(&out, response.to_string());
                 }
             });
@@ -3795,6 +3829,14 @@ fn project_summary(project: &projects::Project) -> Value {
 }
 
 fn dispatch(shared: &Arc<Shared>, request: &Value) -> Option<Value> {
+    dispatch_until(shared, request, None)
+}
+
+fn dispatch_until(
+    shared: &Arc<Shared>,
+    request: &Value,
+    deadline: Option<Instant>,
+) -> Option<Value> {
     let id = request.get("id").cloned();
     let kind = request.get("type").and_then(Value::as_str).unwrap_or("");
     let mut response = match kind {
@@ -4499,7 +4541,10 @@ fn dispatch(shared: &Arc<Shared>, request: &Value) -> Option<Value> {
             if kind == "github_issue_comments" {
                 request["type"] = json!("github_issue_detail");
             }
-            forge::handle(&projects, &request)
+            match deadline {
+                Some(deadline) => forge::handle_until(&projects, &request, deadline),
+                None => forge::handle(&projects, &request),
+            }
         }
         "git_status" => {
             let root = match request_root_or_error(shared, request) {
@@ -6482,5 +6527,42 @@ mod tests {
         assert!(result.is_err(), "channel closes while an in-flight worker still runs");
         release.send(()).unwrap();
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn forge_gate_waits_no_longer_than_the_operation_deadline() {
+        let gate = Arc::new(ForgeGate::new());
+        let mut slow = Vec::new();
+        for _ in 0..FORGE_READ_CONCURRENCY {
+            let gate = Arc::clone(&gate);
+            slow.push(std::thread::spawn(move || {
+                let _permit = gate.acquire();
+                std::thread::sleep(Duration::from_millis(120));
+            }));
+        }
+        for _ in 0..200 {
+            if *gate.active.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+                == FORGE_READ_CONCURRENCY
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        let started = Instant::now();
+        let deadline = started + Duration::from_millis(30);
+        assert!(
+            gate.acquire_until(deadline).is_none(),
+            "a fifth read must time out instead of queueing past its deadline"
+        );
+        let waited = started.elapsed();
+        assert!(waited >= Duration::from_millis(20), "waited {waited:?}");
+        assert!(waited < Duration::from_millis(300), "bounded wait {waited:?}");
+        for thread in slow {
+            thread.join().unwrap();
+        }
+        assert!(
+            gate.acquire_until(Instant::now() + Duration::from_millis(50)).is_some(),
+            "permits are released after the slow reads finish"
+        );
     }
 }

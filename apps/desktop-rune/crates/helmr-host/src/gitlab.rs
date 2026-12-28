@@ -358,6 +358,7 @@ fn run_auth_probe_with(
 ) -> Result<Vec<String>, GlabFailure> {
     let mut last_error: Option<GlabFailure> = None;
     let mut saw_not_logged_in = false;
+    let mut found: Vec<String> = Vec::new();
     for (args, withhold) in attempts {
         let timeout = match deadline {
             Some(deadline) => {
@@ -376,7 +377,13 @@ fn run_auth_probe_with(
         match run(args, *withhold, timeout) {
             Ok((success, stdout, stderr)) => {
                 match auth_hosts_from_output(success, &stdout, &stderr) {
-                    Ok(Some(hosts)) => return Ok(hosts),
+                    Ok(Some(hosts)) => {
+                        for host in hosts {
+                            if !found.contains(&host) {
+                                found.push(host);
+                            }
+                        }
+                    }
                     Ok(None) => saw_not_logged_in = true,
                     Err(error) => last_error = Some(error),
                 }
@@ -384,7 +391,9 @@ fn run_auth_probe_with(
             Err(error) => last_error = Some(error),
         }
     }
-    if saw_not_logged_in {
+    if !found.is_empty() {
+        Ok(found)
+    } else if saw_not_logged_in {
         Ok(Vec::new())
     } else {
         Err(last_error.unwrap_or_else(|| {
@@ -1409,10 +1418,8 @@ fn needs_local_query(query: &str) -> bool {
 }
 
 fn matches_short_query(value: &Value, query: &str) -> bool {
-    if let Some(iid) = query_iid(query)
-        && value.get("iid").and_then(Value::as_u64) == Some(iid)
-    {
-        return true;
+    if let Some(iid) = query_iid(query) {
+        return value.get("iid").and_then(Value::as_u64) == Some(iid);
     }
     let needle = query.to_lowercase();
     let in_field = |field: &str| {
@@ -1872,7 +1879,11 @@ fn handle_pr_list(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Valu
             // For an ordinary list the viewer only decorates rows; missing it is not fatal.
             Err(_) => None,
         };
+        let authored = involvement == "authored";
         let effective_author = if author_is_me { viewer.clone() } else { author_filter.clone() };
+        // Authored involvement constrains the server to the viewer; a conflicting author
+        // filter stays as an additional client-side intersection instead of replacing it.
+        let server_author = if authored { viewer.clone() } else { effective_author.clone() };
         let mut match_filters = filters.clone();
         if let Some(author) = &effective_author {
             match_filters["author"] = json!(author);
@@ -1887,12 +1898,8 @@ fn handle_pr_list(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Valu
             ("sort".into(), "desc".into()),
             ("with_labels_details".into(), "true".into()),
         ];
-        if let Some(author) = &effective_author {
+        if let Some(author) = &server_author {
             base_params.push(("author_username".into(), author.clone()));
-        } else if involvement == "authored"
-            && let Some(name) = &viewer
-        {
-            base_params.push(("author_username".into(), name.clone()));
         }
         if involvement == "reviewing"
             && let Some(name) = &viewer
@@ -5868,11 +5875,12 @@ mod tests {
     fn hash_and_bang_iid_queries_match_locally_without_server_search() {
         let (dir, project) = gitlab_repo("iid-queries", "https://gitlab.example.com/acme/api.git");
         let calls = std::sync::Mutex::new(Vec::<String>::new());
-        let mrs = r#"[
+        let mrs = r##"[
             {"iid": 5, "title": "Five", "description": "", "author": {"username": "ada"}, "state": "opened", "web_url": "u5"},
             {"iid": 12, "title": "Twelve", "description": "", "author": {"username": "ada"}, "state": "opened", "web_url": "u12"},
-            {"iid": 15, "title": "Fifteen", "description": "", "author": {"username": "ada"}, "state": "opened", "web_url": "u15"}
-        ]"#;
+            {"iid": 15, "title": "Fifteen", "description": "", "author": {"username": "ada"}, "state": "opened", "web_url": "u15"},
+            {"iid": 99, "title": "#5 and #12 and !5 in the title", "description": "mentions #5 #12 !5", "author": {"username": "ada"}, "state": "opened", "web_url": "u99"}
+        ]"##;
         let run = |_root: &Path, _host: &str, req: &GlabRequest| -> Result<String, GlabFailure> {
             if req.path.starts_with("projects/acme%2Fapi/merge_requests?") {
                 calls
@@ -5954,8 +5962,8 @@ mod tests {
         assert_eq!(hosts, vec!["git.acme.dev".to_string()]);
         assert_eq!(
             calls.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_slice(),
-            ["auth status"],
-            "a host listed by the plain probe needs no --all retry"
+            ["auth status", "auth status --all"],
+            "plain runs first and --all is still consulted to cover every host"
         );
 
         // Old glab can reject --all outright; the next attempt must still run and list the host.
@@ -6200,6 +6208,73 @@ mod tests {
         assert_eq!(errors[0]["reason"], "timeout");
         assert!(errors[0]["message"].as_str().unwrap_or("").contains("time budget"));
         *AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn probe_merges_hosts_when_plain_lists_only_the_current_host() {
+        let attempts = auth_probe_attempts(false, "");
+        let hosts = run_auth_probe_with(&attempts, None, |args, _, _| {
+            let joined = args.join(" ");
+            if joined == "auth status" {
+                Ok((
+                    true,
+                    "gitlab.com\n  ✓ Logged in to gitlab.com as ada (token)".to_string(),
+                    String::new(),
+                ))
+            } else if joined == "auth status --all" {
+                Ok((
+                    true,
+                    "gitlab.com\n  ✓ Logged in to gitlab.com as ada (token)\ncode.acme.dev\n  ✓ Logged in to code.acme.dev as ada (token)".to_string(),
+                    String::new(),
+                ))
+            } else {
+                Err(GlabFailure::new("operation-failed", "unexpected probe"))
+            }
+        })
+        .unwrap();
+        assert_eq!(hosts, vec!["gitlab.com".to_string(), "code.acme.dev".to_string()]);
+        let candidate = parse_remote_candidate("https://code.acme.dev/acme/tool.git").unwrap();
+        let remote = refine_unknown_remote(&candidate, &hosts)
+            .expect("target host discovered by --all is not hidden by the current host");
+        assert_eq!(remote.host, "code.acme.dev");
+    }
+
+    #[test]
+    fn authored_involvement_intersects_with_conflicting_author_filter() {
+        let (dir, project) =
+            gitlab_repo("authored-conflict", "https://gitlab.example.com/acme/api.git");
+        let mrs = r#"[{"iid": 1, "title": "Ada MR", "author": {"username": "ada"}, "state": "opened", "web_url": "u1"}]"#;
+        let run = |_root: &Path, _host: &str, req: &GlabRequest| -> Result<String, GlabFailure> {
+            match req.path {
+                "user" => Ok(r#"{"username": "ada"}"#.to_string()),
+                "graphql" => Ok(r#"{"data": {"metadata": {"enterprise": true}, "project": {"mergeRequests": {"nodes": [{"iid": "1", "approved": true, "approvedBy": {"nodes": [{"username": "ada"}]}, "reviewers": {"nodes": []}}]}}}}"#.to_string()),
+                path if path.starts_with("projects/acme%2Fapi/merge_requests?") => {
+                    assert!(path.contains("author_username=ada"), "{path}");
+                    assert!(!path.contains("author_username=bob"), "{path}");
+                    Ok(mrs.to_string())
+                }
+                _ => Err(GlabFailure::new("not-found", "no fixture")),
+            }
+        };
+        let reply = handle_with(
+            std::slice::from_ref(&project),
+            &json!({
+                "type": "github_pr_list",
+                "state": "open",
+                "limit": 10,
+                "involvement": "authored",
+                "filters": {"author": "bob"}
+            }),
+            &run,
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert!(reply["errors"].as_array().is_none_or(Vec::is_empty), "{reply}");
+        let items = reply["results"][0]["items"].as_array().unwrap();
+        assert!(
+            items.is_empty(),
+            "the server constraint stays viewer-authored and the author filter only narrows it: {reply}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
