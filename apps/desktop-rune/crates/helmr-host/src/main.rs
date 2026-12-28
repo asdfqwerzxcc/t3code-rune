@@ -14,7 +14,7 @@ use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex, mpsc};
+use std::sync::{Arc, Condvar, Mutex, OnceLock, mpsc};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -3445,6 +3445,65 @@ fn serve(shared: Arc<Shared>, listener: TcpListener) {
 
 /// Bounds concurrent forge reads across clients (each may spawn several CLI processes).
 const FORGE_READ_CONCURRENCY: usize = 4;
+const FORGE_QUEUE_CAPACITY: usize = FORGE_READ_CONCURRENCY * 4;
+
+type ForgeJob = Box<dyn FnOnce() + Send + 'static>;
+
+/// Fixed worker pool with a bounded pending queue. Forge requests never spawn one thread each;
+/// a full queue rejects immediately with a classified timeout instead of growing without bound.
+struct ForgePool {
+    queue: Mutex<VecDeque<ForgeJob>>,
+    ready: Condvar,
+    capacity: usize,
+}
+
+impl ForgePool {
+    fn start(workers: usize, capacity: usize) -> Arc<Self> {
+        let pool =
+            Arc::new(Self { queue: Mutex::new(VecDeque::new()), ready: Condvar::new(), capacity });
+        for index in 0..workers {
+            let worker = Arc::clone(&pool);
+            std::thread::Builder::new()
+                .name(format!("helmr-forge-{index}"))
+                .spawn(move || worker.run())
+                .expect("forge worker thread");
+        }
+        pool
+    }
+
+    fn run(&self) {
+        loop {
+            let job = {
+                let mut queue =
+                    self.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                loop {
+                    if let Some(job) = queue.pop_front() {
+                        break job;
+                    }
+                    queue =
+                        self.ready.wait(queue).unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+            };
+            job();
+        }
+    }
+
+    fn try_submit(&self, job: ForgeJob) -> Result<(), ForgeJob> {
+        let mut queue = self.queue.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        if queue.len() >= self.capacity {
+            return Err(job);
+        }
+        queue.push_back(job);
+        self.ready.notify_all();
+        Ok(())
+    }
+}
+
+static FORGE_POOL: OnceLock<Arc<ForgePool>> = OnceLock::new();
+
+fn forge_pool() -> &'static Arc<ForgePool> {
+    FORGE_POOL.get_or_init(|| ForgePool::start(FORGE_READ_CONCURRENCY, FORGE_QUEUE_CAPACITY))
+}
 
 struct ForgeGate {
     active: Mutex<usize>,
@@ -3574,11 +3633,13 @@ fn handle_client(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> 
             // Forge reads wait on an external CLI; run them beside the connection loop so a slow
             // GitLab call never blocks unrelated RPCs (local git_status, terminals) on this client.
             // Workers hold only the shared output handle, so a shutdown never waits on them.
+            let deadline = Instant::now() + gitlab::FORGE_DEADLINE;
             let shared = Arc::clone(&shared);
             let out = Arc::clone(&out);
             let request = request.clone();
-            std::thread::spawn(move || {
-                let deadline = Instant::now() + gitlab::FORGE_DEADLINE;
+            let full_out = Arc::clone(&out);
+            let full_request = request.clone();
+            let job: ForgeJob = Box::new(move || {
                 let Some(_permit) = forge_read_permit_until(deadline) else {
                     let mut response = json!({
                         "type": "forge_result",
@@ -3596,6 +3657,18 @@ fn handle_client(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> 
                     send_client(&out, response.to_string());
                 }
             });
+            if forge_pool().try_submit(job).is_err() {
+                let mut response = json!({
+                    "type": "forge_result",
+                    "ok": false,
+                    "reason": "timeout",
+                    "message": "The forge worker queue is full; try again.",
+                });
+                if let Some(id) = full_request.get("id") {
+                    response["id"] = id.clone();
+                }
+                send_client(&full_out, response.to_string());
+            }
         } else if let Some(response) = dispatch(&shared, &request) {
             send_client(&out, response.to_string());
         }
@@ -6564,5 +6637,82 @@ mod tests {
             gate.acquire_until(Instant::now() + Duration::from_millis(50)).is_some(),
             "permits are released after the slow reads finish"
         );
+    }
+
+    #[test]
+    fn forge_pool_bounds_workers_and_rejects_when_the_queue_is_full() {
+        let pool = ForgePool::start(2, 1);
+        let active = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let started = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let blocking_job = |active: Arc<std::sync::atomic::AtomicUsize>,
+                            started: Arc<std::sync::atomic::AtomicUsize>,
+                            release: Arc<(Mutex<bool>, Condvar)>|
+         -> ForgeJob {
+            Box::new(move || {
+                active.fetch_add(1, Ordering::SeqCst);
+                started.fetch_add(1, Ordering::SeqCst);
+                let (lock, cv) = &*release;
+                let mut done = lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+                while !*done {
+                    done = cv.wait(done).unwrap_or_else(std::sync::PoisonError::into_inner);
+                }
+                active.fetch_sub(1, Ordering::SeqCst);
+            })
+        };
+        assert!(
+            pool.try_submit(blocking_job(
+                Arc::clone(&active),
+                Arc::clone(&started),
+                Arc::clone(&release)
+            ))
+            .is_ok()
+        );
+        for _ in 0..200 {
+            if started.load(Ordering::SeqCst) >= 1 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert!(
+            pool.try_submit(blocking_job(
+                Arc::clone(&active),
+                Arc::clone(&started),
+                Arc::clone(&release)
+            ))
+            .is_ok()
+        );
+        for _ in 0..200 {
+            if started.load(Ordering::SeqCst) >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(active.load(Ordering::SeqCst), 2, "both fixed workers are busy");
+        assert!(
+            pool.try_submit(blocking_job(
+                Arc::clone(&active),
+                Arc::clone(&started),
+                Arc::clone(&release)
+            ))
+            .is_ok(),
+            "one pending job fits in the bounded queue"
+        );
+        assert!(
+            pool.try_submit(Box::new(|| {})).is_err(),
+            "a burst beyond workers + queue is rejected instead of spawning more threads"
+        );
+        {
+            let (lock, cv) = &*release;
+            *lock.lock().unwrap_or_else(std::sync::PoisonError::into_inner) = true;
+            cv.notify_all();
+        }
+        for _ in 0..200 {
+            if started.load(Ordering::SeqCst) >= 3 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        assert_eq!(started.load(Ordering::SeqCst), 3, "the queued job runs after a worker frees");
     }
 }

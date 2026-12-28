@@ -4,6 +4,7 @@
 //! `gh issue list`, `gh issue view` and `gh api` GET calls. No mutation command is ever built,
 //! and no token is read or stored by this host: `gh` uses its own existing authentication.
 
+use std::cell::Cell;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -24,6 +25,18 @@ const MAX_PR_FILE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_REVIEW_COMMENTS: usize = 100;
 
 const PR_LIST_FIELDS: &str = "additions,author,baseRefName,createdAt,deletions,headRefName,isDraft,labels,mergeable,number,reviewDecision,state,statusCheckRollup,title,updatedAt,url";
+thread_local! {
+    static GH_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+}
+
+struct GhDeadlineGuard(Option<Instant>);
+
+impl Drop for GhDeadlineGuard {
+    fn drop(&mut self) {
+        GH_DEADLINE.with(|slot| slot.set(self.0));
+    }
+}
+
 const PR_VIEW_FIELDS: &str = "additions,author,baseRefName,body,changedFiles,closedAt,comments,commits,createdAt,deletions,headRefName,headRefOid,headRepository,headRepositoryOwner,isDraft,labels,latestReviews,maintainerCanModify,mergeStateStatus,mergeable,mergedAt,number,reviewDecision,reviewRequests,reviews,state,statusCheckRollup,title,updatedAt,url";
 const ISSUE_VIEW_FIELDS: &str = "assignees,author,body,closedAt,comments,createdAt,labels,number,state,stateReason,title,updatedAt,url";
 
@@ -190,7 +203,23 @@ fn classify_gh_failure(stderr: &str, stdout: &str) -> GhFailure {
     GhFailure { reason: reason.into(), message: trim_message(message) }
 }
 
+#[cfg(test)]
 fn run_gh_with(bin: &str, cwd: &Path, args: &[String]) -> Result<String, GhFailure> {
+    run_gh_with_deadline(bin, cwd, args, Instant::now() + GH_TIMEOUT)
+}
+
+fn run_gh_with_deadline(
+    bin: &str,
+    cwd: &Path,
+    args: &[String],
+    deadline: Instant,
+) -> Result<String, GhFailure> {
+    if Instant::now() >= deadline {
+        return Err(GhFailure {
+            reason: "timeout".into(),
+            message: "The GitHub CLI command exceeded its shared time budget.".into(),
+        });
+    }
     let mut child = Command::new(bin)
         .args(args)
         .current_dir(if cwd.is_dir() { cwd } else { Path::new(".") })
@@ -256,7 +285,6 @@ fn run_gh_with(bin: &str, cwd: &Path, args: &[String]) -> Result<String, GhFailu
         }
         buf
     });
-    let deadline = Instant::now() + GH_TIMEOUT;
     let status = loop {
         match child.try_wait() {
             Ok(Some(status)) => break status,
@@ -266,7 +294,9 @@ fn run_gh_with(bin: &str, cwd: &Path, args: &[String]) -> Result<String, GhFailu
                     let _ = child.wait();
                     return Err(GhFailure {
                         reason: "timeout".into(),
-                        message: "The GitHub CLI command timed out.".into(),
+                        message:
+                            "The GitHub CLI command timed out or exceeded its shared time budget."
+                                .into(),
                     });
                 }
                 std::thread::sleep(Duration::from_millis(25));
@@ -298,7 +328,9 @@ fn run_gh_with(bin: &str, cwd: &Path, args: &[String]) -> Result<String, GhFailu
 }
 
 fn run_gh(root: &Path, args: &[String]) -> Result<String, GhFailure> {
-    run_gh_with(&gh_bin(), root, args)
+    let deadline =
+        GH_DEADLINE.with(|slot| slot.get()).unwrap_or_else(|| Instant::now() + GH_TIMEOUT);
+    run_gh_with_deadline(&gh_bin(), root, args, deadline)
 }
 
 fn args(items: &[&str]) -> Vec<String> {
@@ -1088,7 +1120,18 @@ fn handle_issue_detail(projects: &[Project], request: &Value) -> Value {
 
 /// The host entry point for the read-only GitHub RPCs. `projects` is a snapshot; no network call
 /// holds the core mutex.
+#[cfg(test)]
 pub fn handle(projects: &[Project], request: &Value) -> Value {
+    handle_until(projects, request, Instant::now() + GH_TIMEOUT)
+}
+
+/// Host entry point with the caller's absolute forge deadline; every `gh` child shares it.
+pub(crate) fn handle_until(projects: &[Project], request: &Value, deadline: Instant) -> Value {
+    let _guard = GhDeadlineGuard(GH_DEADLINE.with(|slot| slot.replace(Some(deadline))));
+    handle_inner(projects, request)
+}
+
+fn handle_inner(projects: &[Project], request: &Value) -> Value {
     match request.get("type").and_then(Value::as_str).unwrap_or("") {
         "github_pr_list" => handle_pr_list(projects, request),
         "github_pr_view" => handle_pr_view(projects, request),
@@ -1287,5 +1330,38 @@ mod tests {
         assert!(none.is_empty());
         let _ = std::fs::remove_dir_all(&gh_dir);
         let _ = std::fs::remove_dir_all(&gl_dir);
+    }
+
+    #[test]
+    fn shared_deadline_expires_before_spawning_gh_for_a_ready_project() {
+        let dir = scratch("shared-deadline");
+        git(&dir, &["init"]);
+        git(&dir, &["remote", "add", "origin", "https://github.com/acme/atlas.git"]);
+        let project = Project {
+            id: "p-deadline".into(),
+            title: "Deadline".into(),
+            workspace_root: dir.display().to_string(),
+            created_at: 0,
+            updated_at: 0,
+            archived_at: None,
+            default_thread_env_mode: None,
+            default_provider: None,
+            default_model: None,
+            default_runtime_mode: None,
+        };
+        let started = Instant::now();
+        let reply = handle_until(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_pr_view", "projectId": "p-deadline", "number": 1}),
+            Instant::now() - Duration::from_millis(1),
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "an expired budget must not wait for a gh child"
+        );
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(reply["reason"], "timeout", "{reply}");
+        assert!(reply["message"].as_str().unwrap_or("").contains("budget"), "{reply}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

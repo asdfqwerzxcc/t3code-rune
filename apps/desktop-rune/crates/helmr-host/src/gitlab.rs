@@ -310,6 +310,40 @@ fn notify_auth_refresh() {
 const AUTH_TOKEN_ENV_VARS: [&str; 4] =
     ["GITLAB_TOKEN", "GITLAB_ACCESS_TOKEN", "OAUTH_TOKEN", "CI_JOB_TOKEN"];
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct AuthProbeAttempt {
+    args: Vec<String>,
+    withhold: bool,
+    pin_host: Option<String>,
+}
+
+/// Hosts found by a probe together with the classified failure, if any. A partial probe can
+/// carry both so callers keep new hosts without forgetting an earlier cached set.
+#[derive(Clone, Debug, Default)]
+struct AuthProbeOutcome {
+    hosts: Vec<String>,
+    failure: Option<GlabFailure>,
+}
+
+impl AuthProbeOutcome {
+    fn ok(hosts: Vec<String>) -> Self {
+        Self { hosts, failure: None }
+    }
+
+    fn failed(failure: GlabFailure) -> Self {
+        Self { hosts: Vec::new(), failure: Some(failure) }
+    }
+}
+
+impl From<Result<Vec<String>, GlabFailure>> for AuthProbeOutcome {
+    fn from(result: Result<Vec<String>, GlabFailure>) -> Self {
+        match result {
+            Ok(hosts) => Self::ok(hosts),
+            Err(failure) => Self::failed(failure),
+        }
+    }
+}
+
 fn has_environment_token() -> bool {
     AUTH_TOKEN_ENV_VARS
         .iter()
@@ -319,35 +353,64 @@ fn has_environment_token() -> bool {
 /// Probe attempts in the reference discovery order: the current-host plain status first, then
 /// `--all` for glab 1.79+ which only lists every host with that flag, then the default host by
 /// name with its environment token kept (host-agnostic probes withhold the token).
-fn auth_probe_attempts(has_env_token: bool, default_host: &str) -> Vec<(Vec<String>, bool)> {
+fn auth_probe_attempts(has_env_token: bool, default_host: &str) -> Vec<AuthProbeAttempt> {
     let mut attempts = vec![
-        (vec!["auth".to_string(), "status".to_string()], true),
-        (vec!["auth".to_string(), "status".to_string(), "--all".to_string()], true),
+        AuthProbeAttempt {
+            args: vec!["auth".to_string(), "status".to_string()],
+            withhold: true,
+            pin_host: None,
+        },
+        AuthProbeAttempt {
+            args: vec!["auth".to_string(), "status".to_string(), "--all".to_string()],
+            withhold: true,
+            pin_host: None,
+        },
     ];
-    if has_env_token && !default_host.trim().is_empty() {
-        attempts.push((
-            vec![
-                "auth".to_string(),
-                "status".to_string(),
-                "--hostname".to_string(),
-                default_host.trim().to_string(),
-            ],
-            false,
-        ));
+    let host = default_host.trim();
+    if has_env_token && !host.is_empty() {
+        if host.contains(':') {
+            // glab rejects ports in --hostname; pin the port-bearing target through GITLAB_HOST.
+            attempts.push(AuthProbeAttempt {
+                args: vec!["auth".to_string(), "status".to_string()],
+                withhold: false,
+                pin_host: Some(host.to_string()),
+            });
+        } else {
+            attempts.push(AuthProbeAttempt {
+                args: vec![
+                    "auth".to_string(),
+                    "status".to_string(),
+                    "--hostname".to_string(),
+                    host.to_string(),
+                ],
+                withhold: false,
+                pin_host: None,
+            });
+        }
     }
     attempts
 }
 
+fn auth_attempt_envs(withhold: bool, pin_host: Option<&str>) -> Vec<(String, String)> {
+    let mut envs: Vec<(String, String)> = if withhold {
+        AUTH_TOKEN_ENV_VARS.iter().map(|name| (name.to_string(), String::new())).collect()
+    } else {
+        Vec::new()
+    };
+    if let Some(host) = pin_host {
+        envs.push(("GITLAB_HOST".to_string(), host.to_string()));
+    }
+    envs
+}
+
 fn run_auth_probe(
     bin: &str,
-    attempts: &[(Vec<String>, bool)],
+    attempts: &[AuthProbeAttempt],
     deadline: Option<Instant>,
-) -> Result<Vec<String>, GlabFailure> {
-    let cleared: Vec<(String, String)> =
-        AUTH_TOKEN_ENV_VARS.iter().map(|name| (name.to_string(), String::new())).collect();
-    run_auth_probe_with(attempts, deadline, |args, withhold, timeout| {
-        let envs: &[(String, String)] = if withhold { &cleared } else { &[] };
-        run_glab_command(bin, Path::new("."), args, envs, None, true, timeout)
+) -> AuthProbeOutcome {
+    run_auth_probe_outcome(attempts, deadline, |args, withhold, pin_host, timeout| {
+        let envs = auth_attempt_envs(withhold, pin_host);
+        run_glab_command(bin, Path::new("."), args, &envs, None, true, timeout)
     })
 }
 
@@ -361,14 +424,20 @@ fn unsupported_all_attempt(args: &[String], error: &GlabFailure) -> bool {
         || message.contains("flag provided but not defined")
 }
 
-fn run_auth_probe_with(
-    attempts: &[(Vec<String>, bool)],
+fn run_auth_probe_outcome(
+    attempts: &[AuthProbeAttempt],
     deadline: Option<Instant>,
-    mut run: impl FnMut(&[String], bool, Duration) -> Result<(bool, String, String), GlabFailure>,
-) -> Result<Vec<String>, GlabFailure> {
+    mut run: impl FnMut(
+        &[String],
+        bool,
+        Option<&str>,
+        Duration,
+    ) -> Result<(bool, String, String), GlabFailure>,
+) -> AuthProbeOutcome {
     let mut last_error: Option<GlabFailure> = None;
     let mut found: Vec<String> = Vec::new();
-    for (args, withhold) in attempts {
+    for attempt in attempts {
+        let args = &attempt.args;
         let timeout = match deadline {
             Some(deadline) => {
                 let now = Instant::now();
@@ -383,7 +452,8 @@ fn run_auth_probe_with(
             }
             None => AUTH_STATUS_TIMEOUT,
         };
-        match run(args, *withhold, timeout) {
+        let result = run(args, attempt.withhold, attempt.pin_host.as_deref(), timeout);
+        match result {
             Ok((success, stdout, stderr)) => {
                 match auth_hosts_from_output(success, &stdout, &stderr) {
                     Ok(Some(hosts)) => {
@@ -408,16 +478,29 @@ fn run_auth_probe_with(
             }
         }
     }
-    if !found.is_empty() {
-        Ok(found)
-    } else if let Some(error) = last_error {
-        Err(error)
+    AuthProbeOutcome { hosts: found, failure: last_error }
+}
+
+#[cfg(test)]
+fn run_auth_probe_with(
+    attempts: &[AuthProbeAttempt],
+    deadline: Option<Instant>,
+    mut run: impl FnMut(&[String], bool, Duration) -> Result<(bool, String, String), GlabFailure>,
+) -> Result<Vec<String>, GlabFailure> {
+    let outcome = run_auth_probe_outcome(attempts, deadline, |args, withhold, _, timeout| {
+        run(args, withhold, timeout)
+    });
+    if !outcome.hosts.is_empty() {
+        Ok(outcome.hosts)
     } else {
-        Ok(Vec::new())
+        match outcome.failure {
+            Some(failure) => Err(failure),
+            None => Ok(Vec::new()),
+        }
     }
 }
 
-fn auth_status_hosts(bin: &str, deadline: Option<Instant>) -> Result<Vec<String>, GlabFailure> {
+fn auth_status_hosts(bin: &str, deadline: Option<Instant>) -> AuthProbeOutcome {
     let default_host = default_glab_host(&|key| std::env::var(key).ok());
     let attempts = auth_probe_attempts(has_environment_token(), &default_host);
     run_auth_probe(bin, &attempts, deadline)
@@ -457,16 +540,20 @@ fn lookup_from_cache(cache: &AuthCache) -> AuthLookup {
 /// a temporary timeout/offline/auth error never forgets a previously recognised self-managed host.
 fn merge_auth_probe(
     previous: Option<&AuthCache>,
-    result: Result<Vec<String>, GlabFailure>,
+    result: AuthProbeOutcome,
 ) -> (AuthCache, AuthLookup, bool) {
     let previous_hosts = previous.map(|cache| cache.hosts.clone()).unwrap_or_default();
-    let cache = match result {
-        Ok(hosts) => AuthCache { hosts: hosts.clone(), checked_at: Instant::now(), failure: None },
-        Err(failure) => AuthCache {
-            hosts: previous_hosts.clone(),
-            checked_at: Instant::now(),
-            failure: Some(failure),
-        },
+    let cache = match result.failure {
+        None => AuthCache { hosts: result.hosts, checked_at: Instant::now(), failure: None },
+        Some(failure) => {
+            let mut hosts = previous_hosts.clone();
+            for host in result.hosts {
+                if !hosts.contains(&host) {
+                    hosts.push(host);
+                }
+            }
+            AuthCache { hosts, checked_at: Instant::now(), failure: Some(failure) }
+        }
     };
     let changed = cache.hosts != previous_hosts;
     let lookup = lookup_from_cache(&cache);
@@ -476,19 +563,48 @@ fn merge_auth_probe(
 /// Authenticated GitLab hosts according to `glab auth status`, cached briefly. Only explicit
 /// forge requests (off the host connection loop and outside the core lock) may block on this.
 pub(crate) fn authenticated_hosts_until(deadline: Option<Instant>) -> AuthLookup {
-    authenticated_hosts_with(&|| auth_status_hosts(&glab_bin(), deadline))
+    let probe = || auth_status_hosts(&glab_bin(), deadline);
+    authenticated_hosts_impl_until(&probe, true, deadline)
 }
 
 /// Runs a probe without holding the cache lock, so hot-path readers never wait on it.
+#[cfg(test)]
 pub(crate) fn authenticated_hosts_with(
     probe: &dyn Fn() -> Result<Vec<String>, GlabFailure>,
 ) -> AuthLookup {
-    authenticated_hosts_impl(probe, true)
+    let outcome = || AuthProbeOutcome::from(probe());
+    authenticated_hosts_impl_until(&outcome, true, None)
 }
 
-fn authenticated_hosts_impl(
-    probe: &dyn Fn() -> Result<Vec<String>, GlabFailure>,
+#[cfg(test)]
+fn authenticated_hosts_impl(probe: &dyn Fn() -> AuthProbeOutcome, use_cache: bool) -> AuthLookup {
+    authenticated_hosts_impl_until(probe, use_cache, None)
+}
+
+fn lock_auth_probe_until(deadline: Option<Instant>) -> Option<std::sync::MutexGuard<'static, ()>> {
+    loop {
+        match AUTH_PROBE_LOCK.try_lock() {
+            Ok(guard) => return Some(guard),
+            Err(std::sync::TryLockError::Poisoned(poison)) => return Some(poison.into_inner()),
+            Err(std::sync::TryLockError::WouldBlock) => {
+                let Some(deadline) = deadline else {
+                    std::thread::sleep(Duration::from_millis(2));
+                    continue;
+                };
+                let now = Instant::now();
+                if now >= deadline {
+                    return None;
+                }
+                std::thread::sleep((deadline - now).min(Duration::from_millis(2)));
+            }
+        }
+    }
+}
+
+fn authenticated_hosts_impl_until(
+    probe: &dyn Fn() -> AuthProbeOutcome,
     use_cache: bool,
+    deadline: Option<Instant>,
 ) -> AuthLookup {
     if use_cache {
         let guard = AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
@@ -498,7 +614,17 @@ fn authenticated_hosts_impl(
             return lookup_from_cache(cache);
         }
     }
-    let _probe = AUTH_PROBE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let Some(_probe) = lock_auth_probe_until(deadline) else {
+        let guard = AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        let hosts = guard.as_ref().map(|cache| cache.hosts.clone()).unwrap_or_default();
+        return AuthLookup {
+            hosts,
+            failure: Some(GlabFailure::new(
+                "timeout",
+                "The GitLab auth probe exceeded its time budget.",
+            )),
+        };
+    };
     if use_cache {
         let guard = AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
         if let Some(cache) = guard.as_ref()
@@ -1809,7 +1935,8 @@ fn apply_list_states(
     let available = !states.is_empty();
     for item in items.iter_mut() {
         let Some(number) = item["number"].as_u64() else { continue };
-        if let Some(state) = states.get(&number) {
+        let state = states.get(&number);
+        if let Some(state) = state {
             item["reviewDecision"] =
                 state.review_decision.map(|value| json!(value)).unwrap_or(Value::Null);
             if let Some(status) = &state.pipeline_status {
@@ -1820,15 +1947,22 @@ fn apply_list_states(
                     "detailsUrl": Value::Null,
                 }]);
             }
+        } else {
+            item["reviewDecision"] = Value::Null;
         }
         if let Some(viewer) = options.viewer {
             item["viewer"] = json!(viewer);
-            let requested = states.get(&number).is_some_and(|state| {
-                state.pending_reviewers.iter().any(|login| login.eq_ignore_ascii_case(viewer))
-            });
-            item["viewerReviewRequested"] = json!(requested);
+            item["viewerReviewRequested"] = match state {
+                Some(state) => json!(
+                    state.pending_reviewers.iter().any(|login| login.eq_ignore_ascii_case(viewer))
+                ),
+                None => Value::Null,
+            };
         } else {
-            item["viewerReviewRequested"] = json!(false);
+            item["viewerReviewRequested"] = match state {
+                Some(_) => json!(false),
+                None => Value::Null,
+            };
         }
     }
     if options.reviewing
@@ -4558,6 +4692,11 @@ mod tests {
         assert_eq!(unknown["results"][0]["items"].as_array().map(Vec::len), Some(1));
         assert_eq!(unknown["results"][0]["items"][0]["reviewDecision"], Value::Null);
         assert_eq!(
+            unknown["results"][0]["items"][0]["viewerReviewRequested"],
+            Value::Null,
+            "unknown reviewer state is not presented as a definitive false"
+        );
+        assert_eq!(
             unknown["results"][0]["statesUnavailable"], true,
             "optional failure is surfaced"
         );
@@ -5516,11 +5655,19 @@ mod tests {
         let _auth_guard = AUTH_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         wait_for_background_auth_refresh();
         *AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = None;
-        let seeded = authenticated_hosts_impl(&|| Ok(vec!["code.acme.dev".to_string()]), false);
+        let seeded = authenticated_hosts_impl(
+            &|| AuthProbeOutcome::ok(vec!["code.acme.dev".to_string()]),
+            false,
+        );
         assert_eq!(seeded.hosts, vec!["code.acme.dev".to_string()]);
 
         let timed_out = authenticated_hosts_impl(
-            &|| Err(GlabFailure::new("timeout", "The GitLab CLI command timed out.")),
+            &|| {
+                AuthProbeOutcome::failed(GlabFailure::new(
+                    "timeout",
+                    "The GitLab CLI command timed out.",
+                ))
+            },
             false,
         );
         assert_eq!(timed_out.hosts, vec!["code.acme.dev".to_string()], "timeout retains hosts");
@@ -5638,7 +5785,7 @@ mod tests {
         let lookup = authenticated_hosts_impl(
             &|| {
                 std::thread::sleep(Duration::from_millis(80));
-                Ok(vec!["code.deadline.test".to_string()])
+                AuthProbeOutcome::ok(vec!["code.deadline.test".to_string()])
             },
             false,
         );
@@ -5856,17 +6003,23 @@ mod tests {
         let _auth_guard = AUTH_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         wait_for_background_auth_refresh();
         *AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = None;
-        let seeded = authenticated_hosts_impl(&|| Ok(vec!["code.acme.dev".to_string()]), false);
+        let seeded = authenticated_hosts_impl(
+            &|| AuthProbeOutcome::ok(vec!["code.acme.dev".to_string()]),
+            false,
+        );
         assert_eq!(seeded.hosts, vec!["code.acme.dev".to_string()]);
         let nonzero = authenticated_hosts_impl(
-            &|| match auth_hosts_from_output(
-                false,
-                "",
-                "error connecting to code.acme.dev: connection refused",
-            ) {
-                Ok(Some(hosts)) => Ok(hosts),
-                Ok(None) => Ok(Vec::new()),
-                Err(error) => Err(error),
+            &|| {
+                match auth_hosts_from_output(
+                    false,
+                    "",
+                    "error connecting to code.acme.dev: connection refused",
+                ) {
+                    Ok(Some(hosts)) => Ok(hosts),
+                    Ok(None) => Ok(Vec::new()),
+                    Err(error) => Err(error),
+                }
+                .into()
             },
             false,
         );
@@ -5949,8 +6102,8 @@ mod tests {
     fn auth_probe_uses_plain_status_first_and_continues_past_an_all_failure() {
         let attempts = auth_probe_attempts(false, "");
         assert_eq!(attempts.len(), 2);
-        assert_eq!(attempts[0].0, vec!["auth", "status"]);
-        assert_eq!(attempts[1].0, vec!["auth", "status", "--all"]);
+        assert_eq!(attempts[0].args, vec!["auth", "status"]);
+        assert_eq!(attempts[1].args, vec!["auth", "status", "--all"]);
         let calls = std::sync::Mutex::new(Vec::<String>::new());
         let hosts = run_auth_probe_with(&attempts, None, |args, withhold, _| {
             assert!(withhold, "host-agnostic probes withhold the environment token");
@@ -5975,8 +6128,16 @@ mod tests {
 
         // Old glab can reject --all outright; the next attempt must still run and list the host.
         let legacy_order = vec![
-            (vec!["auth".to_string(), "status".to_string(), "--all".to_string()], true),
-            (vec!["auth".to_string(), "status".to_string()], true),
+            AuthProbeAttempt {
+                args: vec!["auth".to_string(), "status".to_string(), "--all".to_string()],
+                withhold: true,
+                pin_host: None,
+            },
+            AuthProbeAttempt {
+                args: vec!["auth".to_string(), "status".to_string()],
+                withhold: true,
+                pin_host: None,
+            },
         ];
         let hosts = run_auth_probe_with(&legacy_order, None, |args, _, _| {
             if args.iter().any(|arg| arg == "--all") {
@@ -5998,11 +6159,11 @@ mod tests {
         assert_eq!(auth_probe_attempts(false, "code.acme.dev").len(), 2);
         let attempts = auth_probe_attempts(true, "code.acme.dev");
         assert_eq!(attempts.len(), 3);
-        assert_eq!(attempts[0].0, vec!["auth", "status"]);
-        assert_eq!(attempts[1].0, vec!["auth", "status", "--all"]);
-        assert_eq!(attempts[2].0, vec!["auth", "status", "--hostname", "code.acme.dev"]);
-        assert!(attempts[0].1 && attempts[1].1);
-        assert!(!attempts[2].1, "the default host keeps its environment token");
+        assert_eq!(attempts[0].args, vec!["auth", "status"]);
+        assert_eq!(attempts[1].args, vec!["auth", "status", "--all"]);
+        assert_eq!(attempts[2].args, vec!["auth", "status", "--hostname", "code.acme.dev"]);
+        assert!(attempts[0].withhold && attempts[1].withhold);
+        assert!(!attempts[2].withhold, "the default host keeps its environment token");
 
         let calls = std::sync::Mutex::new(Vec::<(String, bool)>::new());
         let hosts = run_auth_probe_with(&attempts, None, |args, withhold, _| {
@@ -6290,13 +6451,16 @@ mod tests {
         let _auth_guard = AUTH_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
         wait_for_background_auth_refresh();
         *AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = None;
-        let seeded = authenticated_hosts_impl(&|| Ok(vec!["code.acme.dev".to_string()]), false);
+        let seeded = authenticated_hosts_impl(
+            &|| AuthProbeOutcome::ok(vec!["code.acme.dev".to_string()]),
+            false,
+        );
         assert_eq!(seeded.hosts, vec!["code.acme.dev".to_string()]);
 
         let attempts = auth_probe_attempts(false, "");
         let lookup = authenticated_hosts_impl(
             &|| {
-                run_auth_probe_with(&attempts, None, |args, _, _| {
+                run_auth_probe_outcome(&attempts, None, |args, _, _, _| {
                     if args.iter().any(|arg| arg == "--all") {
                         Err(GlabFailure::new("timeout", "The GitLab CLI command timed out."))
                     } else {
@@ -6364,5 +6528,123 @@ mod tests {
         assert_eq!(reply["reason"], "output-too-large", "{reply}");
         assert!(reply.get("nextCursor").is_none_or(Value::is_null), "{reply}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn env_token_port_host_probe_pins_gitlab_host_without_hostname_flag() {
+        let attempts = auth_probe_attempts(true, "code.acme.dev:8443");
+        assert_eq!(attempts.len(), 3);
+        assert_eq!(attempts[2].args, vec!["auth", "status"]);
+        assert_eq!(attempts[2].pin_host.as_deref(), Some("code.acme.dev:8443"));
+        assert!(!attempts[2].withhold);
+        let calls = std::sync::Mutex::new(Vec::<(String, bool, Option<String>)>::new());
+        let outcome = run_auth_probe_outcome(&attempts, None, |args, withhold, pin, _| {
+            calls.lock().unwrap_or_else(PoisonError::into_inner).push((
+                args.join(" "),
+                withhold,
+                pin.map(str::to_string),
+            ));
+            if pin == Some("code.acme.dev:8443") && !withhold {
+                Ok((
+                    true,
+                    "code.acme.dev:8443\n  ✓ Logged in to code.acme.dev:8443 as ada (token)"
+                        .to_string(),
+                    String::new(),
+                ))
+            } else {
+                Ok((true, "You are not logged into any GitLab hosts.".to_string(), String::new()))
+            }
+        });
+        assert_eq!(outcome.hosts, vec!["code.acme.dev:8443".to_string()]);
+        let calls = calls.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[2].0, "auth status");
+        assert!(!calls[2].0.contains("--hostname"));
+        assert_eq!(calls[2].2.as_deref(), Some("code.acme.dev:8443"));
+        assert!(!calls[2].1);
+        let envs = auth_attempt_envs(attempts[2].withhold, attempts[2].pin_host.as_deref());
+        assert!(
+            envs.iter().any(|(key, value)| key == "GITLAB_HOST" && value == "code.acme.dev:8443")
+        );
+        assert!(
+            !envs.iter().any(|(_, value)| value.is_empty()),
+            "the environment token is kept for the pinned default host"
+        );
+    }
+
+    #[test]
+    fn partial_probe_success_and_timeout_union_with_cached_hosts() {
+        let _auth_guard = AUTH_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        wait_for_background_auth_refresh();
+        *AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let seeded = authenticated_hosts_impl(
+            &|| AuthProbeOutcome::ok(vec!["a.example".to_string(), "b.example".to_string()]),
+            false,
+        );
+        assert_eq!(seeded.hosts, vec!["a.example".to_string(), "b.example".to_string()]);
+        let attempts = auth_probe_attempts(false, "");
+        let lookup = authenticated_hosts_impl(
+            &|| {
+                run_auth_probe_outcome(&attempts, None, |args, _, _, _| {
+                    if args.iter().any(|arg| arg == "--all") {
+                        Err(GlabFailure::new("timeout", "The GitLab CLI command timed out."))
+                    } else {
+                        Ok((
+                            true,
+                            "a.example\n  ✓ Logged in to a.example as ada (token)".to_string(),
+                            String::new(),
+                        ))
+                    }
+                })
+            },
+            false,
+        );
+        assert_eq!(
+            lookup.hosts,
+            vec!["a.example".to_string(), "b.example".to_string()],
+            "partial success keeps the previously cached host"
+        );
+        assert_eq!(
+            lookup.failure.as_ref().map(|failure| failure.reason.as_str()),
+            Some("timeout"),
+            "partial success still records the failed attempt"
+        );
+        assert_eq!(cached_authenticated_hosts(), lookup.hosts);
+        *AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    #[test]
+    fn explicit_probe_lock_wait_respects_deadline_and_keeps_cache() {
+        let _auth_guard = AUTH_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        wait_for_background_auth_refresh();
+        *AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = Some(AuthCache {
+            hosts: vec!["code.acme.dev".to_string()],
+            checked_at: Instant::now() - Duration::from_secs(120),
+            failure: None,
+        });
+        let (locked_tx, locked_rx) = std::sync::mpsc::channel::<()>();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let holder = std::thread::spawn(move || {
+            let _guard = AUTH_PROBE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+            locked_tx.send(()).unwrap();
+            let _ = release_rx.recv_timeout(Duration::from_secs(2));
+        });
+        locked_rx.recv_timeout(Duration::from_secs(1)).unwrap();
+        let started = Instant::now();
+        let lookup = authenticated_hosts_impl_until(
+            &|| AuthProbeOutcome::ok(vec!["new.example".to_string()]),
+            true,
+            Some(Instant::now() + Duration::from_millis(40)),
+        );
+        assert!(
+            started.elapsed() < Duration::from_millis(500),
+            "explicit request must not wait through the in-flight probe: {:?}",
+            started.elapsed()
+        );
+        assert_eq!(lookup.hosts, vec!["code.acme.dev".to_string()]);
+        assert_eq!(lookup.failure.as_ref().map(|failure| failure.reason.as_str()), Some("timeout"));
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        *AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = None;
     }
 }

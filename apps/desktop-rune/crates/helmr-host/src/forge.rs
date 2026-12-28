@@ -317,6 +317,22 @@ fn normalize_gitlab_list_reply(reply: Value, targets: &[(Project, String, String
     })
 }
 
+fn requested_host(request: &Value) -> Option<String> {
+    request
+        .get("host")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|host| !host.is_empty())
+        .map(str::to_ascii_lowercase)
+}
+
+fn is_github_explicit_host(host: &str) -> bool {
+    matches!(
+        host.trim_end_matches('.').to_ascii_lowercase().as_str(),
+        "github.com" | "www.github.com"
+    )
+}
+
 fn handle_list(projects: &[Project], request: &Value, deadline: Instant) -> Value {
     let host_filtered =
         request.get("host").and_then(Value::as_str).is_some_and(|host| !host.trim().is_empty());
@@ -361,9 +377,9 @@ fn handle_list(projects: &[Project], request: &Value, deadline: Instant) -> Valu
     }
     if gitlab_ids.is_empty() {
         let reply = if unresolved_errors.is_empty() && github_ids.len() == selected.len() {
-            github::handle(projects, request)
+            github::handle_until(projects, request, deadline)
         } else {
-            github::handle(projects, &subset_request(request, &github_ids))
+            github::handle_until(projects, &subset_request(request, &github_ids), deadline)
         };
         return append_errors(reply, &unresolved_errors);
     }
@@ -375,7 +391,8 @@ fn handle_list(projects: &[Project], request: &Value, deadline: Instant) -> Valu
         );
         return append_errors(reply, &unresolved_errors);
     }
-    let github_reply = github::handle(projects, &subset_request(request, &github_ids));
+    let github_reply =
+        github::handle_until(projects, &subset_request(request, &github_ids), deadline);
     let gitlab_request = gitlab_request(&subset_request(request, &gitlab_ids));
     let gitlab_reply = normalize_gitlab_list_reply(
         gitlab::handle_until(projects, &gitlab_request, deadline),
@@ -385,6 +402,8 @@ fn handle_list(projects: &[Project], request: &Value, deadline: Instant) -> Valu
 }
 
 fn handle_single(projects: &[Project], request: &Value, deadline: Instant) -> Value {
+    let wanted_host = requested_host(request);
+    let github_allowed = wanted_host.as_deref().is_none_or(is_github_explicit_host);
     if let Some(id) = request.get("projectId").and_then(Value::as_str).filter(|id| !id.is_empty()) {
         let Some(project) = projects.iter().find(|project| project.id == id) else {
             return json!({
@@ -398,7 +417,18 @@ fn handle_single(projects: &[Project], request: &Value, deadline: Instant) -> Va
                 gitlab::handle_until(projects, &gitlab_request(request), deadline)
             }
             Ok(Resolution::Forge(Forge::GitHub(_))) | Ok(Resolution::None) | Err(_) => {
-                github::handle(projects, request)
+                if github_allowed {
+                    github::handle_until(projects, request, deadline)
+                } else {
+                    json!({
+                        "ok": false,
+                        "reason": "not-found",
+                        "message": format!("No GitLab project was found for host `{}`.", wanted_host.as_deref().unwrap_or("")),
+                        "provider": "gitlab",
+                        "host": wanted_host.clone().unwrap_or_default(),
+                        "projectId": project.id,
+                    })
+                }
             }
             Ok(Resolution::Unresolved { host, failure, .. }) => {
                 unresolved_response(project, &host, failure.as_ref())
@@ -412,12 +442,19 @@ fn handle_single(projects: &[Project], request: &Value, deadline: Instant) -> Va
         for project in projects.iter().filter(|project| project.archived_at.is_none()) {
             match resolve_project(&project.root_path(), deadline) {
                 Ok(Resolution::Forge(Forge::GitLab(remote)))
-                    if remote.project.eq_ignore_ascii_case(repository) =>
+                    if remote.project.eq_ignore_ascii_case(repository)
+                        && wanted_host
+                            .as_deref()
+                            .is_none_or(|host| remote.host.eq_ignore_ascii_case(host)) =>
                 {
                     return gitlab::handle_until(projects, &gitlab_request(request), deadline);
                 }
                 Ok(Resolution::Unresolved { host, project: candidate, failure })
-                    if candidate.eq_ignore_ascii_case(repository) && unresolved.is_none() =>
+                    if candidate.eq_ignore_ascii_case(repository)
+                        && wanted_host
+                            .as_deref()
+                            .is_none_or(|wanted| wanted.eq_ignore_ascii_case(&host))
+                        && unresolved.is_none() =>
                 {
                     unresolved = Some((project.clone(), host, failure));
                 }
@@ -427,11 +464,28 @@ fn handle_single(projects: &[Project], request: &Value, deadline: Instant) -> Va
         if let Some((project, host, failure)) = unresolved {
             return unresolved_response(&project, &host, failure.as_ref());
         }
-        return github::handle(projects, request);
+        if github_allowed {
+            return github::handle_until(projects, request, deadline);
+        }
+        let host = wanted_host.unwrap_or_default();
+        return json!({
+            "ok": false,
+            "reason": "not-found",
+            "message": format!("No GitLab project with repository `{repository}` was found on host `{host}`."),
+            "provider": "gitlab",
+            "host": host,
+            "repository": repository,
+        });
+    }
+    if let Some(host) = wanted_host.as_deref() {
+        if is_github_explicit_host(host) {
+            return github::handle_until(projects, request, deadline);
+        }
+        return gitlab::handle_until(projects, &gitlab_request(request), deadline);
     }
     let active: Vec<&Project> = projects.iter().filter(|p| p.archived_at.is_none()).collect();
     if active.is_empty() {
-        return github::handle(projects, request);
+        return github::handle_until(projects, request, deadline);
     }
     let mut all_gitlab = true;
     let mut any_github = false;
@@ -457,10 +511,10 @@ fn handle_single(projects: &[Project], request: &Value, deadline: Instant) -> Va
         if let Some((project, host, failure)) = unresolved {
             unresolved_response(&project, &host, failure.as_ref())
         } else {
-            github::handle(projects, request)
+            github::handle_until(projects, request, deadline)
         }
     } else {
-        github::handle(projects, request)
+        github::handle_until(projects, request, deadline)
     }
 }
 
@@ -501,6 +555,33 @@ mod tests {
     fn git(dir: &Path, args: &[&str]) {
         let (ok, err) = git_support::run_git(dir, args, true).unwrap();
         assert!(ok, "git {args:?} failed: {err}");
+    }
+
+    static FORGE_ENV_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    struct EnvRestore {
+        key: &'static str,
+        previous: Option<String>,
+    }
+
+    impl EnvRestore {
+        fn set(key: &'static str, value: Option<&str>) -> Self {
+            let previous = std::env::var(key).ok();
+            match value {
+                Some(value) => unsafe { std::env::set_var(key, value) },
+                None => unsafe { std::env::remove_var(key) },
+            }
+            Self { key, previous }
+        }
+    }
+
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(value) => unsafe { std::env::set_var(self.key, value) },
+                None => unsafe { std::env::remove_var(self.key) },
+            }
+        }
     }
 
     fn project(id: &str, root: &Path) -> Project {
@@ -594,6 +675,8 @@ mod tests {
 
     #[test]
     fn github_host_filter_excludes_gitlab_and_local_projects() {
+        let _env_guard =
+            FORGE_ENV_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let (gh_dir, gh_project) = repo("host-gh", Some("https://github.com/acme/atlas.git"));
         let (gl_dir, gl_project) =
             repo("host-gl", Some("https://gitlab.example.com/acme/atlas.git"));
@@ -817,6 +900,103 @@ mod tests {
         assert_eq!(gitlab_error["host"], "gitlab.example.com");
         assert_eq!(gitlab_error["repository"], "acme/atlas");
         assert_eq!(gitlab_error["reason"], "timeout");
+        let _ = std::fs::remove_dir_all(&gh_dir);
+        let _ = std::fs::remove_dir_all(&gl_dir);
+    }
+
+    #[test]
+    fn repository_only_gitlab_host_never_falls_through_to_a_github_project() {
+        let _env_guard =
+            FORGE_ENV_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _gh = EnvRestore::set("HELMR_GH_BIN", Some("helmr-gh-definitely-missing"));
+        let _glab = EnvRestore::set("HELMR_GLAB_BIN", Some("helmr-glab-definitely-missing"));
+        let (gh_dir, gh_project) =
+            repo("repo-only-cross-gh", Some("https://github.com/acme/tool.git"));
+        let (gl_dir, gl_project) =
+            repo("repo-only-cross-gl", Some("https://gitlab.example.com/acme/api.git"));
+        let reply = handle(
+            &[gh_project, gl_project],
+            &json!({
+                "type": "github_pr_view",
+                "host": "gitlab.example.com",
+                "repository": "acme/tool",
+                "number": 1
+            }),
+        );
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(reply["reason"], "not-found", "{reply}");
+        assert_eq!(reply["provider"], "gitlab", "{reply}");
+        assert_eq!(reply["host"], "gitlab.example.com", "{reply}");
+        assert!(
+            !reply["message"].as_str().unwrap_or("").contains("GitHub CLI"),
+            "the GitHub backend must not be called for an explicit GitLab host: {reply}"
+        );
+        let _ = std::fs::remove_dir_all(&gh_dir);
+        let _ = std::fs::remove_dir_all(&gl_dir);
+    }
+
+    #[test]
+    fn host_only_gitlab_request_never_falls_through_to_a_github_project() {
+        let _env_guard =
+            FORGE_ENV_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _gh = EnvRestore::set("HELMR_GH_BIN", Some("helmr-gh-definitely-missing"));
+        let _glab = EnvRestore::set("HELMR_GLAB_BIN", Some("helmr-glab-definitely-missing"));
+        let (gh_dir, gh_project) =
+            repo("host-only-cross-gh", Some("https://github.com/acme/tool.git"));
+        let (gl_dir, gl_project) =
+            repo("host-only-cross-gl", Some("https://gitlab.example.com/acme/api.git"));
+        let reply = handle(
+            &[gh_project, gl_project],
+            &json!({
+                "type": "github_issue_detail",
+                "host": "gitlab.example.com",
+                "number": 1
+            }),
+        );
+        assert_eq!(reply["ok"], false, "{reply}");
+        let message = reply["message"].as_str().unwrap_or("");
+        assert!(
+            message.contains("GitLab") || message.contains("glab"),
+            "the explicit GitLab host must route to the GitLab backend: {reply}"
+        );
+        assert!(
+            !message.contains("GitHub CLI"),
+            "the GitHub backend must not be called for an explicit GitLab host: {reply}"
+        );
+        let _ = std::fs::remove_dir_all(&gh_dir);
+        let _ = std::fs::remove_dir_all(&gl_dir);
+    }
+
+    #[test]
+    fn mixed_list_passes_the_shared_deadline_into_the_github_half() {
+        let _env_guard =
+            FORGE_ENV_TEST_LOCK.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _gh = EnvRestore::set("HELMR_GH_BIN", Some("helmr-gh-definitely-missing"));
+        let (gh_dir, gh_project) =
+            repo("mixed-deadline-gh", Some("https://github.com/acme/atlas.git"));
+        let (gl_dir, gl_project) =
+            repo("mixed-deadline-gl", Some("https://gitlab.example.com/acme/atlas.git"));
+        let started = Instant::now();
+        let reply = handle_list(
+            &[gh_project, gl_project],
+            &json!({"type": "github_pr_list", "state": "open"}),
+            Instant::now() - std::time::Duration::from_millis(1),
+        );
+        assert!(started.elapsed() < std::time::Duration::from_millis(500));
+        assert_eq!(reply["ok"], true, "{reply}");
+        let errors = reply["errors"].as_array().unwrap();
+        let github_error = errors
+            .iter()
+            .find(|error| error["projectId"] == "mixed-deadline-gh")
+            .expect("github half error");
+        assert_eq!(
+            github_error["reason"], "timeout",
+            "an already-spent shared deadline must time out the GitHub half: {reply}"
+        );
+        assert!(
+            github_error["message"].as_str().unwrap_or("").contains("budget"),
+            "{github_error}"
+        );
         let _ = std::fs::remove_dir_all(&gh_dir);
         let _ = std::fs::remove_dir_all(&gl_dir);
     }

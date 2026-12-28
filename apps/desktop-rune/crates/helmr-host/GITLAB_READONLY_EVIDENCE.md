@@ -139,6 +139,26 @@ are read-only), per the brief's dropped write-mutation scope.
   (`tests::gitlab_diff_advertises_withheld_file_reads_without_changing_github`).
   `head_pipeline` remains the only GitLab check ported; stage/job/downstream
   pipeline checks are a documented scope limitation (carried in the PR body, lead-owned).
+  Sixteenth gate-review fixes: explicit host/provider resolution keeps single-item requests
+  on their requested provider instead of falling through to GitHub
+  (`forge::tests::repository_only_gitlab_host_never_falls_through_to_a_github_project`,
+  `forge::tests::host_only_gitlab_request_never_falls_through_to_a_github_project`).
+  The GitHub backend receives the remaining absolute forge deadline on every path
+  (`github::tests::shared_deadline_expires_before_spawning_gh_for_a_ready_project`,
+  `forge::tests::mixed_list_passes_the_shared_deadline_into_the_github_half`). Port-bearing
+  env-token auth probes omit `--hostname` and pin `GITLAB_HOST`
+  (`gitlab::tests::env_token_port_host_probe_pins_gitlab_host_without_hostname_flag`);
+  partial probe hosts union with the cached set while keeping the failure
+  (`gitlab::tests::partial_probe_success_and_timeout_union_with_cached_hosts`);
+  an explicit probe's lock wait is bounded by its deadline and returns timeout while
+  keeping cached hosts
+  (`gitlab::tests::explicit_probe_lock_wait_respects_deadline_and_keeps_cache`).
+  Degraded list review state is marked null/unavailable and warned in the shim instead of
+  appearing as a definitive false
+  (`gitlab::tests::normal_list_fills_verdicts_and_state_failure_leaves_them_unknown`,
+  `tests::gitlab_states_unavailable_marks_entries_and_warns` in helmr-t3shim). Forge
+  requests run on a fixed worker pool with a bounded queue
+  (`tests::forge_pool_bounds_workers_and_rejects_when_the_queue_is_full`).
 - r3 local Git served — `git_support::tests::local_git_status_diff_and_commit_work_on_a_gitlab_remote_without_any_cli`
   covers local Git status/diff/stage/commit with a GitLab remote and no GitLab CLI.
 - r3 ADE part handed-off: lead (dori) / Helmr ADE owner — **unmet here**: no ADE
@@ -161,8 +181,8 @@ Run from `apps/desktop-rune` with `cargo +1.99.1-x86_64-pc-windows-gnu`:
 - `cargo fmt --all -- --check`
 - `cargo clippy --locked -p helmr-host -p helmr-t3shim -p t3-composer-menus --all-targets --no-deps`
 
-Test counts after the fifteenth gate-review fixes: helmr-host 159 passed, helmr-t3shim
-46 passed; t3-composer-menus 24 passed and t3-pr-code 15 passed in prior runs and were
+Test counts after the sixteenth gate-review fixes: helmr-host 167 passed, helmr-t3shim
+47 passed; t3-composer-menus 24 passed and t3-pr-code 15 passed in prior runs and were
 unchanged this round.
 
 ## Unverified / not tested

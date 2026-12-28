@@ -1484,6 +1484,7 @@ fn build_pr_entry(project: &Value, item: &Value) -> Value {
     let (_, overall) = gh_checks(&item["statusCheckRollup"], provider == "gitlab");
     let review = item["reviewDecision"].as_str().unwrap_or("");
     let host = project["host"].as_str().unwrap_or("github.com");
+    let states_unavailable = project["statesUnavailable"].as_bool().unwrap_or(false);
     json!({
         "provider": provider,
         "host": host,
@@ -1506,7 +1507,9 @@ fn build_pr_entry(project: &Value, item: &Value) -> Value {
         "reviewDecision": pr_review_decision(review),
         "checksState": overall,
         "viewer": item["viewer"].as_str(),
-        "viewerReviewRequested": item["viewerReviewRequested"].as_bool().unwrap_or(false),
+        "viewerReviewRequested": item["viewerReviewRequested"]
+            .as_bool()
+            .or_else(|| (!states_unavailable).then_some(false)),
     })
 }
 
@@ -1535,6 +1538,7 @@ fn build_pr_list(reply: &Value) -> Value {
     let mut grouped: Vec<(String, String, Vec<Value>)> = Vec::new();
     let mut viewers = serde_json::Map::new();
     let mut truncated = false;
+    let mut errors = Vec::new();
     if let Some(results) = reply["results"].as_array() {
         for result in results {
             if let Some(id) = result["projectId"].as_str() {
@@ -1545,12 +1549,30 @@ fn build_pr_list(reply: &Value) -> Value {
                 viewers.insert(host.to_string(), json!(viewer));
             }
             truncated |= result["truncated"].as_bool().unwrap_or(false);
+            let states_unavailable = result["statesUnavailable"].as_bool().unwrap_or(false);
+            if states_unavailable {
+                errors.push(json!({
+                    "projectId": result["projectId"],
+                    "projectTitle": result["projectTitle"].as_str().unwrap_or("workspace"),
+                    "provider": result["provider"],
+                    "host": result["host"],
+                    "reason": "review-state-unavailable",
+                    "message": "Review state could not be read for this project; review decisions and requests may be incomplete.",
+                }));
+            }
             if let Some(items) = result["items"].as_array() {
-                entries.extend(items.iter().map(|item| build_pr_entry(result, item)));
+                entries.extend(items.iter().map(|item| {
+                    let mut entry = build_pr_entry(result, item);
+                    if states_unavailable {
+                        entry["reviewDecision"] = Value::Null;
+                        entry["viewerReviewRequested"] = Value::Null;
+                        entry["reviewStateUnavailable"] = json!(true);
+                    }
+                    entry
+                }));
             }
         }
     }
-    let mut errors = Vec::new();
     if let Some(list) = reply["errors"].as_array() {
         for error in list {
             if let Some(id) = error["projectId"].as_str() {
@@ -9522,5 +9544,50 @@ mod tests {
             "errors": []
         }));
         assert_eq!(list["entries"][0]["checksState"], Value::Null);
+    }
+
+    #[test]
+    fn gitlab_states_unavailable_marks_entries_and_warns() {
+        let list = build_pr_list(&json!({
+            "provider": "gitlab",
+            "results": [{
+                "projectId": "p1", "projectTitle": "API", "repository": "acme/api",
+                "host": "gitlab.example.com", "provider": "gitlab", "viewer": "ada",
+                "truncated": false, "statesUnavailable": true,
+                "items": [{
+                    "number": 5, "title": "Unknown review state", "url": "u5",
+                    "author": {"login": "erin"}, "state": "OPEN", "labels": [],
+                    "viewer": "ada", "viewerReviewRequested": null, "reviewDecision": null
+                }]
+            }],
+            "errors": []
+        }));
+        let entry = &list["entries"][0];
+        assert_eq!(entry["reviewStateUnavailable"], true);
+        assert_eq!(entry["reviewDecision"], Value::Null);
+        assert_eq!(
+            entry["viewerReviewRequested"],
+            Value::Null,
+            "unknown review state must not be presented as a definitive false"
+        );
+        let errors = list["errors"].as_array().unwrap();
+        assert_eq!(errors.len(), 1);
+        assert_eq!(errors[0]["reason"], "review-state-unavailable");
+        assert_eq!(errors[0]["projectId"], "p1");
+
+        // An available list without an explicit reviewer flag keeps the existing false default.
+        let normal = build_pr_list(&json!({
+            "provider": "gitlab",
+            "results": [{
+                "projectId": "p1", "projectTitle": "API", "repository": "acme/api",
+                "host": "gitlab.example.com", "provider": "gitlab", "truncated": false,
+                "items": [{
+                    "number": 6, "title": "Known default", "url": "u6",
+                    "author": {"login": "erin"}, "state": "OPEN", "labels": []
+                }]
+            }],
+            "errors": []
+        }));
+        assert_eq!(normal["entries"][0]["viewerReviewRequested"], false);
     }
 }
