@@ -3102,27 +3102,67 @@ fn decode_git_path_token(raw: &str) -> String {
     if !raw.starts_with('"') {
         return raw.to_string();
     }
-    let mut out = String::new();
-    let mut chars = raw[1..].chars();
-    while let Some(ch) = chars.next() {
-        match ch {
-            '"' => break,
-            '\\' => match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('t') => out.push('\t'),
-                Some('r') => out.push('\r'),
-                Some('\\') => out.push('\\'),
-                Some('"') => out.push('"'),
-                Some(other) => {
-                    out.push('\\');
-                    out.push(other);
+    let bytes = raw.as_bytes();
+    let mut out: Vec<u8> = Vec::new();
+    let mut index = 1usize;
+    while index < bytes.len() {
+        let byte = bytes[index];
+        match byte {
+            b'"' => break,
+            b'\\' => {
+                index += 1;
+                if index >= bytes.len() {
+                    break;
                 }
-                None => {}
-            },
-            _ => out.push(ch),
+                let escaped = bytes[index];
+                match escaped {
+                    b'n' => {
+                        out.push(b'\n');
+                        index += 1;
+                    }
+                    b't' => {
+                        out.push(b'\t');
+                        index += 1;
+                    }
+                    b'r' => {
+                        out.push(b'\r');
+                        index += 1;
+                    }
+                    b'\\' => {
+                        out.push(b'\\');
+                        index += 1;
+                    }
+                    b'"' => {
+                        out.push(b'"');
+                        index += 1;
+                    }
+                    b'0'..=b'7' => {
+                        let mut value = 0u32;
+                        let mut count = 0;
+                        while count < 3
+                            && index < bytes.len()
+                            && (b'0'..=b'7').contains(&bytes[index])
+                        {
+                            value = value * 8 + u32::from(bytes[index] - b'0');
+                            index += 1;
+                            count += 1;
+                        }
+                        out.push(value as u8);
+                    }
+                    other => {
+                        out.push(b'\\');
+                        out.push(other);
+                        index += 1;
+                    }
+                }
+            }
+            _ => {
+                out.push(byte);
+                index += 1;
+            }
         }
     }
-    out
+    String::from_utf8_lossy(&out).into_owned()
 }
 
 fn take_git_path_token(text: &str) -> Option<(&str, &str)> {
@@ -3165,6 +3205,10 @@ fn raw_section_paths(section: &str) -> Vec<String> {
         }
     };
     for line in section.lines() {
+        // Only the file header block names paths; hunk content can contain "---"/"+++" lines.
+        if line.starts_with("@@") {
+            break;
+        }
         if let Some(rest) = line.strip_prefix("diff --git ") {
             if let Some((first, rest)) = take_git_path_token(rest) {
                 push(strip_diff_side(&decode_git_path_token(first), 'a'));
@@ -6977,5 +7021,77 @@ deleted file mode 100644
         release_tx.send(()).unwrap();
         holder.join().unwrap();
         *AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+    }
+
+    #[test]
+    fn withheld_raw_diff_matches_quoted_octal_unicode_paths() {
+        let (dir, project) =
+            gitlab_repo("withheld-unicode", "https://gitlab.example.com/acme/api.git");
+        let raw = r#"diff --git "a/caf\303\251/\346\226\207\344\273\266.txt" "b/caf\303\251/\346\226\207\344\273\266.txt"
+index 1111111..2222222 100644
+--- "a/caf\303\251/\346\226\207\344\273\266.txt"
++++ "b/caf\303\251/\346\226\207\344\273\266.txt"
+@@ -1 +1 @@
+-old text
++new text
+"#;
+        let run = move |_root: &Path,
+                        _host: &str,
+                        _req: &GlabRequest|
+              -> Result<String, GlabFailure> { Ok(raw.to_string()) };
+        let reply = handle_with(
+            std::slice::from_ref(&project),
+            &json!({
+                "type": "github_pr_diff", "projectId": "p1", "host": "gitlab.example.com",
+                "repository": "acme/api", "number": 3, "path": "café/文件.txt"
+            }),
+            &run,
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        let patch = reply["patch"].as_str().unwrap();
+        assert!(patch.contains("-old text\n+new text\n"), "{patch}");
+        assert!(patch.contains("caf\\303\\251"), "the raw quoted path is preserved: {patch}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn withheld_raw_diff_ignores_hunk_lines_that_look_like_file_headers() {
+        let (dir, project) =
+            gitlab_repo("withheld-hunk-headers", "https://gitlab.example.com/acme/api.git");
+        let raw = r#"diff --git a/alpha.txt b/alpha.txt
+--- a/alpha.txt
++++ b/alpha.txt
+@@ -1,2 +1,2 @@
+ keep
+--- fake-target.txt
++++ fake-target.txt
+diff --git a/fake-target.txt b/fake-target.txt
+--- a/fake-target.txt
++++ b/fake-target.txt
+@@ -1 +1 @@
+-old target
++new target
+"#;
+        let run = move |_root: &Path,
+                        _host: &str,
+                        _req: &GlabRequest|
+              -> Result<String, GlabFailure> { Ok(raw.to_string()) };
+        let reply = handle_with(
+            std::slice::from_ref(&project),
+            &json!({
+                "type": "github_pr_diff", "projectId": "p1", "host": "gitlab.example.com",
+                "repository": "acme/api", "number": 3, "path": "fake-target.txt"
+            }),
+            &run,
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        let patch = reply["patch"].as_str().unwrap();
+        assert!(patch.contains("diff --git a/fake-target.txt b/fake-target.txt"), "{patch}");
+        assert!(patch.contains("-old target\n+new target\n"), "{patch}");
+        assert!(
+            !patch.contains("diff --git a/alpha.txt"),
+            "a removed hunk line must not select the alpha section: {patch}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

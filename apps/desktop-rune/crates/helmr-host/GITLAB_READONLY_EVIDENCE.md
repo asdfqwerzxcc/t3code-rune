@@ -176,6 +176,16 @@ are read-only), per the brief's dropped write-mutation scope.
   sections for modified/renamed/deleted files with explicit unsupported errors and
   page-aware readability advertisement; remote parsing accepts uppercase schemes and
   arbitrary `user@` scp-like URLs; auth status parsing matches both host and API host.
+  Eighteenth gate-review fixes: Rune `pr-list` decodes `viewerReviewRequested` as
+  `Option<bool>` plus `reviewStateUnavailable`, renders an unavailable review state
+  instead of dropping entries, and has a degraded-payload decode test
+  (`t3-pr-list model::tests::degraded_review_state_null_keeps_the_pr_entry`);
+  `pr-detail` preserves full GitLab authority including explicit ports in parsed links
+  and project matching (`t3-pr-detail forge::tests::port_bearing_gitlab_link_resolves_the_port_project`);
+  the raw-diff withheld parser decodes Git C-style octal byte escapes for Unicode paths
+  and scans only the file-header block before the first `@@`
+  (`gitlab::tests::withheld_raw_diff_matches_quoted_octal_unicode_paths`,
+  `gitlab::tests::withheld_raw_diff_ignores_hunk_lines_that_look_like_file_headers`).
 - r3 local Git served — `git_support::tests::local_git_status_diff_and_commit_work_on_a_gitlab_remote_without_any_cli`
   covers local Git status/diff/stage/commit with a GitLab remote and no GitLab CLI.
 - r3 ADE part handed-off: lead (dori) / Helmr ADE owner — **unmet here**: no ADE
@@ -198,9 +208,9 @@ Run from `apps/desktop-rune` with `cargo +1.99.1-x86_64-pc-windows-gnu`:
 - `cargo fmt --all -- --check`
 - `cargo clippy --locked -p helmr-host -p helmr-t3shim -p t3-composer-menus --all-targets --no-deps`
 
-Test counts after the seventeenth gate-review fixes: helmr-host 170 passed, helmr-t3shim
-47 passed; t3-composer-menus 24 passed and t3-pr-code 15 passed in prior runs and were
-unchanged this round.
+Test counts after the eighteenth gate-review fixes: helmr-host 172 passed, helmr-t3shim
+47 passed, t3-pr-list 31 passed, t3-pr-detail 9 passed; t3-composer-menus 24 passed and
+t3-pr-code 15 passed in prior runs and were unchanged this round.
 
 ## Unverified / not tested
 

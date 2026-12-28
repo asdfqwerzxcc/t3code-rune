@@ -139,7 +139,9 @@ pub struct Entry {
     #[serde(default)]
     pub observed_at: Option<i64>,
     #[serde(default)]
-    pub viewer_review_requested: bool,
+    pub viewer_review_requested: Option<bool>,
+    #[serde(default)]
+    pub review_state_unavailable: bool,
     #[serde(default, deserialize_with = "each")]
     pub labels: Vec<Label>,
     #[serde(default)]
@@ -305,3 +307,40 @@ pub fn needs_setup(reason: Option<&str>) -> bool {
 }
 
 pub type Row = Arc<Entry>;
+
+#[cfg(test)]
+mod tests {
+    use super::ListResult;
+    use serde_json::json;
+
+    #[test]
+    fn degraded_review_state_null_keeps_the_pr_entry() {
+        let payload = json!({
+            "viewers": {"gitlab.example.com": "ada"},
+            "providers": [{
+                "host": "gitlab.example.com", "kind": "gitlab",
+                "searchesOnHost": true, "projectIds": ["p1"]
+            }],
+            "entries": [{
+                "provider": "gitlab", "host": "gitlab.example.com",
+                "projectId": "p1", "repository": "acme/api", "number": 5,
+                "title": "Unknown review state", "url": "https://gitlab.example.com/acme/api/-/merge_requests/5",
+                "state": "open", "author": {"login": "erin"},
+                "viewer": "ada", "viewerReviewRequested": null,
+                "reviewStateUnavailable": true, "reviewDecision": null
+            }],
+            "errors": [{
+                "projectId": "p1", "projectTitle": "API",
+                "reason": "review-state-unavailable", "message": "Review state could not be read."
+            }],
+            "truncated": false,
+            "nextCursors": {}
+        });
+        let result = ListResult::read(&"fixtures".into(), payload)
+            .expect("degraded null review request must still decode the list");
+        assert_eq!(result.entries.len(), 1, "the row is not silently dropped");
+        assert_eq!(result.entries[0].number, 5);
+        assert_eq!(result.entries[0].viewer_review_requested, None);
+        assert!(result.entries[0].review_state_unavailable);
+    }
+}
