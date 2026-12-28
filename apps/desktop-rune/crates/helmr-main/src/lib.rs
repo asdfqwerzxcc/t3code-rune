@@ -18,6 +18,8 @@ use std::time::{Duration, Instant};
 use rune::QuitCleanup;
 use t3_core::App;
 
+mod secure_fs;
+
 fn truthy_value(value: &str) -> bool {
     matches!(
         value.trim().to_ascii_lowercase().as_str(),
@@ -125,8 +127,18 @@ fn hide_console(command: &mut Command) {
 
 fn log_pair(state_dir: &Path, name: &str) -> Result<(std::fs::File, std::fs::File), String> {
     let path = state_dir.join(name);
-    let file = std::fs::File::create(&path)
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(&path)
         .map_err(|error| format!("cannot create {}: {error}", path.display()))?;
+    #[cfg(windows)]
+    let _ = secure_fs::secure_file(&path);
     let err = file
         .try_clone()
         .map_err(|error| format!("cannot clone {} handle: {error}", path.display()))?;
@@ -145,11 +157,11 @@ pub fn launch() -> Result<(), String> {
         return Ok(());
     }
     let state_dir = state_dir();
-    std::fs::create_dir_all(&state_dir).map_err(|error| {
+    secure_fs::secure_dir(&state_dir).map_err(|error| {
         format!("cannot create HelmR state dir {}: {error}", state_dir.display())
     })?;
     let host_dir = state_dir.join("host");
-    std::fs::create_dir_all(&host_dir)
+    secure_fs::secure_dir(&host_dir)
         .map_err(|error| format!("cannot create HelmR host dir {}: {error}", host_dir.display()))?;
 
     let host_addr_override = env_nonempty("HELMR_HOST_ADDR");
@@ -592,5 +604,49 @@ mod tests {
         assert_ne!(port, 0);
         let listener = TcpListener::bind(("127.0.0.1", port));
         assert!(listener.is_ok(), "port {port} should be bindable on localhost");
+    }
+
+    #[cfg(windows)]
+    fn assert_user_only(path: &Path) {
+        let output = std::process::Command::new("icacls").arg(path).output().expect("icacls");
+        assert!(output.status.success(), "icacls failed for {}: {output:?}", path.display());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let ace_lines: Vec<&str> =
+            stdout.lines().map(str::trim).filter(|line| line.contains(":(")).collect();
+        assert_eq!(ace_lines.len(), 1, "expected one user ACE for {}: {stdout}", path.display());
+        let line = ace_lines[0];
+        assert!(line.contains("(F)"), "current user full access: {stdout}");
+        assert!(!line.contains("(I)"), "no inherited ACEs: {stdout}");
+        let lower = line.to_ascii_lowercase();
+        assert!(
+            !lower.contains("everyone")
+                && !lower.contains("builtin")
+                && !lower.contains("authenticated users")
+                && !lower.contains("nt authority"),
+            "foreign principal: {stdout}"
+        );
+    }
+
+    #[cfg(unix)]
+    fn assert_user_only(path: &Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::metadata(path).unwrap();
+        let mode = meta.permissions().mode() & 0o777;
+        assert_eq!(mode, if meta.is_dir() { 0o700 } else { 0o600 }, "mode for {}", path.display());
+    }
+
+    #[test]
+    fn launcher_state_dirs_and_logs_are_user_only() {
+        let dir = std::env::temp_dir().join(format!("helmr-secure-main-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        secure_fs::secure_dir(&dir).unwrap();
+        let (mut out, mut err) = log_pair(&dir, "child.log").unwrap();
+        use std::io::Write;
+        writeln!(out, "stdout").unwrap();
+        writeln!(err, "stderr").unwrap();
+        assert_user_only(&dir);
+        assert_user_only(&dir.join("child.log"));
+        assert_eq!(std::fs::read_to_string(dir.join("child.log")).unwrap(), "stdout\nstderr\n");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

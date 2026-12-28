@@ -149,6 +149,8 @@ fn run(opts: Opts) -> Result<(), String> {
             .map_err(|error| format!("could not start host reader: {error}"))?;
     }
     authenticate_host(&host, &opts.host_token)?;
+    let full_hello = host.call(json!({ "type": "hello" }))?;
+    state.lock().unwrap_or_else(PoisonError::into_inner).apply_hello(&full_hello);
     {
         let host = Arc::clone(&host);
         let state = Arc::clone(&state);
@@ -370,6 +372,90 @@ fn query_param(query: &str, name: &str) -> Option<String> {
     })
 }
 
+fn host_is_loopback(value: &str) -> bool {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let host_only = if let Some(rest) = trimmed.strip_prefix('[') {
+        let Some((host, after)) = rest.split_once(']') else { return false };
+        if !after.is_empty() && !after.starts_with(':') {
+            return false;
+        }
+        host
+    } else if let Some((host, port)) = trimmed.rsplit_once(':') {
+        if port.is_empty() || !port.chars().all(|ch| ch.is_ascii_digit()) {
+            return false;
+        }
+        host
+    } else {
+        trimmed
+    };
+    if host_only.eq_ignore_ascii_case("localhost") {
+        return true;
+    }
+    host_only.parse::<std::net::IpAddr>().map(|ip| ip.is_loopback()).unwrap_or(false)
+}
+
+fn origin_is_loopback(value: &str) -> bool {
+    let Some((scheme, rest)) = value.trim().split_once("://") else { return false };
+    if scheme.is_empty() {
+        return false;
+    }
+    let authority = rest.split('/').next().unwrap_or("");
+    host_is_loopback(authority)
+}
+
+fn bearer_authorized(headers: &HashMap<String, String>, state: &Mutex<ShimState>) -> bool {
+    let Some(value) = headers.get("authorization") else { return false };
+    let presented =
+        value.strip_prefix("Bearer ").or_else(|| value.strip_prefix("bearer ")).unwrap_or("");
+    if presented.is_empty() {
+        return false;
+    }
+    let token = state.lock().unwrap_or_else(PoisonError::into_inner).token.clone();
+    constant_time_eq(token.as_bytes(), presented.as_bytes())
+}
+
+fn is_supported_runtime_mode(mode: &str) -> bool {
+    matches!(mode, "approval-required" | "auto-accept-edits" | "auto" | "full-access")
+}
+
+fn raster_mime(mime: &str) -> Option<&'static str> {
+    match mime.trim().to_ascii_lowercase().as_str() {
+        "image/png" => Some("image/png"),
+        "image/jpeg" | "image/jpg" => Some("image/jpeg"),
+        "image/gif" => Some("image/gif"),
+        "image/webp" => Some("image/webp"),
+        "image/bmp" | "image/x-ms-bmp" => Some("image/bmp"),
+        _ => None,
+    }
+}
+
+fn magic_matches_mime(mime: &str, bytes: &[u8]) -> bool {
+    match mime {
+        "image/png" => bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+        "image/jpeg" => bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+        "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+        "image/webp" => bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+        "image/bmp" => bytes.starts_with(b"BM"),
+        _ => false,
+    }
+}
+
+fn content_disposition(name: &str) -> String {
+    let sanitized: String = name
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '.' | '-' | '_' | ' ') { ch } else { '_' }
+        })
+        .take(80)
+        .collect();
+    let trimmed = sanitized.trim().trim_matches('.');
+    let safe = if trimmed.is_empty() { "attachment" } else { trimmed };
+    format!("inline; filename=\"{safe}\"")
+}
+
 fn random_hex(bytes: usize) -> Result<String, String> {
     random_hex_from(bytes, fill_random)
 }
@@ -424,25 +510,40 @@ fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     haystack.windows(needle.len()).position(|window| window == needle)
 }
 
-fn respond_json(stream: &mut TcpStream, status: &str, body: &Value) {
-    let body = body.to_string();
+const SECURITY_HEADERS: &str = "X-Content-Type-Options: nosniff\r\nContent-Security-Policy: default-src 'none'; frame-ancestors 'none'; sandbox\r\nReferrer-Policy: no-referrer\r\nCache-Control: no-store\r\n";
+
+fn respond_raw(
+    stream: &mut TcpStream,
+    status: &str,
+    content_type: &str,
+    extra_headers: &str,
+    body: &[u8],
+) {
     let _ = write!(
         stream,
-        "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        body.len(),
-        body
+        "HTTP/1.1 {status}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n{SECURITY_HEADERS}{extra_headers}Connection: close\r\n\r\n",
+        body.len()
     );
+    let _ = stream.write_all(body);
     let _ = stream.flush();
 }
 
+fn respond_json(stream: &mut TcpStream, status: &str, body: &Value) {
+    respond_raw(stream, status, "application/json", "", body.to_string().as_bytes());
+}
+
 fn respond_text(stream: &mut TcpStream, status: &str, body: &str) {
-    let _ = write!(
+    respond_raw(stream, status, "text/plain; charset=utf-8", "", body.as_bytes());
+}
+
+fn respond_unauthorized(stream: &mut TcpStream, body: &str) {
+    respond_raw(
         stream,
-        "HTTP/1.1 {status}\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
-        body.len(),
-        body
+        "401 Unauthorized",
+        "text/plain; charset=utf-8",
+        "WWW-Authenticate: Bearer\r\n",
+        body.as_bytes(),
     );
-    let _ = stream.flush();
 }
 
 fn base64_encode(bytes: &[u8]) -> String {
@@ -494,14 +595,15 @@ fn base64_decode(text: &str) -> Result<Vec<u8>, String> {
     Ok(out)
 }
 
-fn respond_bytes(stream: &mut TcpStream, status: &str, mime: &str, bytes: &[u8]) {
-    let _ = write!(
-        stream,
-        "HTTP/1.1 {status}\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nConnection: close\r\n\r\n",
-        bytes.len()
-    );
-    let _ = stream.write_all(bytes);
-    let _ = stream.flush();
+fn respond_bytes(
+    stream: &mut TcpStream,
+    status: &str,
+    mime: &str,
+    disposition: &str,
+    bytes: &[u8],
+) {
+    let extra = format!("Content-Disposition: {disposition}\r\n");
+    respond_raw(stream, status, mime, &extra, bytes);
 }
 
 const MAX_HTTP_REQUEST: usize = 12 * 1024 * 1024;
@@ -553,6 +655,25 @@ fn handle_http(
             respond_text(&mut stream, "413 Payload Too Large", "request too large");
             return Ok(());
         }
+    }
+
+    if !headers.get("host").is_some_and(|host| host_is_loopback(host)) {
+        respond_text(&mut stream, "400 Bad Request", "Host header must name a loopback address");
+        return Ok(());
+    }
+    if let Some(origin) = headers.get("origin")
+        && !origin_is_loopback(origin)
+    {
+        respond_text(&mut stream, "403 Forbidden", "Origin header must be a loopback origin");
+        return Ok(());
+    }
+    let protected_route = path == "/api/pull-requests/diff"
+        || (path.starts_with("/api/orchestration/threads/") && path.ends_with("/history"))
+        || (path.starts_with("/helmr/attachments/")
+            && (path.ends_with("/upload") || path.ends_with("/content")));
+    if protected_route && !bearer_authorized(&headers, &state) {
+        respond_unauthorized(&mut stream, "missing or invalid bearer token");
+        return Ok(());
     }
 
     let query = target.split_once('?').map(|(_, query)| query).unwrap_or("");
@@ -691,18 +812,47 @@ fn handle_http(
                 respond_text(&mut stream, "404 Not Found", "unknown attachment upload");
                 return Ok(());
             };
+            let Some(expected_mime) =
+                pending.get("mimeType").and_then(Value::as_str).and_then(raster_mime)
+            else {
+                respond_text(
+                    &mut stream,
+                    "415 Unsupported Media Type",
+                    "only raster images are accepted",
+                );
+                return Ok(());
+            };
             let body_end = total.min(buf.len());
             let body = &buf[head_end..body_end];
+            if body.is_empty() {
+                respond_text(&mut stream, "400 Bad Request", "empty attachment body");
+                return Ok(());
+            }
+            if body.len() > 10 * 1024 * 1024 {
+                respond_text(
+                    &mut stream,
+                    "413 Payload Too Large",
+                    "attachment exceeds the 10 MiB limit",
+                );
+                return Ok(());
+            }
+            if !magic_matches_mime(expected_mime, body) {
+                respond_text(
+                    &mut stream,
+                    "415 Unsupported Media Type",
+                    "attachment bytes do not match the declared raster image type",
+                );
+                return Ok(());
+            }
             eprintln!(
-                "helmr-t3shim: attachment upload id={id} bytes={} mime={}",
-                body.len(),
-                pending["mimeType"].as_str().unwrap_or("")
+                "helmr-t3shim: attachment upload id={id} bytes={} mime={expected_mime}",
+                body.len()
             );
             let request = json!({
                 "type": "attachment_put",
                 "attachmentId": id,
                 "name": pending.get("name").cloned().unwrap_or(json!("image")),
-                "mimeType": pending.get("mimeType").cloned().unwrap_or(json!("image/png")),
+                "mimeType": expected_mime,
                 "dataBase64": base64_encode(body),
             });
             match host.call(request) {
@@ -784,9 +934,23 @@ fn handle_http(
             );
             match host.call(json!({ "type": "attachment_get", "attachmentId": id })) {
                 Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {
-                    let mime = reply["mimeType"].as_str().unwrap_or("application/octet-stream");
+                    let Some(mime) = reply["mimeType"].as_str().and_then(raster_mime) else {
+                        respond_text(
+                            &mut stream,
+                            "415 Unsupported Media Type",
+                            "unsupported attachment type",
+                        );
+                        return Ok(());
+                    };
+                    let name = reply.get("name").and_then(Value::as_str).unwrap_or("attachment");
                     match reply["dataBase64"].as_str().map(base64_decode) {
-                        Some(Ok(bytes)) => respond_bytes(&mut stream, "200 OK", mime, &bytes),
+                        Some(Ok(bytes)) if magic_matches_mime(mime, &bytes) => respond_bytes(
+                            &mut stream,
+                            "200 OK",
+                            mime,
+                            &content_disposition(name),
+                            &bytes,
+                        ),
                         _ => {
                             respond_text(&mut stream, "500 Internal Server Error", "bad image data")
                         }
@@ -2857,11 +3021,11 @@ fn handle_request(
             let (local, remote) = match host.call(status_request) {
                 Ok(reply) => {
                     eprintln!(
-                        "helmr-t3shim: vcs status isRepo={} ref={} changed={} remote={}",
+                        "helmr-t3shim: vcs status isRepo={} ref={} changed={} remoteBytes={}",
                         reply["local"]["isRepo"],
                         reply["local"]["refName"],
                         reply["local"]["workingTree"]["files"].as_array().map_or(0, Vec::len),
-                        reply.get("remote").map(Value::to_string).unwrap_or_else(|| "null".into())
+                        reply.get("remote").map_or(0, |value| value.to_string().len())
                     );
                     (reply["local"].clone(), reply.get("remote").cloned().unwrap_or(Value::Null))
                 }
@@ -2983,22 +3147,36 @@ fn handle_request(
         }
         "attachments.createUploadUrl" => {
             let kind = payload.get("type").and_then(Value::as_str).unwrap_or("");
-            let mime = payload.get("mimeType").and_then(Value::as_str).unwrap_or("");
+            let raw_mime = payload.get("mimeType").and_then(Value::as_str).unwrap_or("");
             let name = payload.get("name").and_then(Value::as_str).unwrap_or("image");
             let size = payload.get("sizeBytes").and_then(Value::as_u64).unwrap_or(0);
-            if kind != "image" || !mime.starts_with("image/") {
-                let reason = "HelmR/OmO supports image attachments only; the OmO RPC prompt schema has no generic file attachment field.";
+            let Some(mime) = raster_mime(raw_mime).filter(|_| kind == "image") else {
+                let reason = "HelmR/OmO supports raster image attachments (png, jpeg, gif, webp, bmp) only; file and vector attachments are disabled.";
                 eprintln!(
-                    "helmr-t3shim: attachment upload refused kind={kind} mime={mime}: {reason}"
+                    "helmr-t3shim: attachment upload refused kind={kind} mime={raw_mime}: {reason}"
                 );
                 return vec![exit_failure(&id, reason)];
-            }
+            };
             if size > 10 * 1024 * 1024 {
                 return vec![exit_failure(&id, "image attachment exceeds the 10 MiB limit")];
             }
             let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
-            let attachment_id = format!("att-{}-{}", now_ms(), guard.next_attachment_id);
-            guard.next_attachment_id += 1;
+            let attachment_id = loop {
+                let token = match random_hex(16) {
+                    Ok(token) => token,
+                    Err(error) => {
+                        drop(guard);
+                        return vec![exit_failure(
+                            &id,
+                            &format!("could not generate attachment id: {error}"),
+                        )];
+                    }
+                };
+                let candidate = format!("att-{token}");
+                if !guard.pending_attachments.contains_key(&candidate) {
+                    break candidate;
+                }
+            };
             guard.pending_attachments.insert(
                 attachment_id.clone(),
                 json!({ "name": name, "mimeType": mime, "sizeBytes": size }),
@@ -4599,6 +4777,9 @@ fn dispatch_command(
             let mode = payload.get("runtimeMode").and_then(Value::as_str).unwrap_or("").to_string();
             if mode.is_empty() {
                 return vec![exit_failure(id, "runtimeMode is required")];
+            }
+            if !is_supported_runtime_mode(&mode) {
+                return vec![exit_failure(id, "unsupported runtimeMode")];
             }
             if let Some(thread) =
                 state.lock().unwrap_or_else(PoisonError::into_inner).threads.get_mut(&thread_id)
@@ -6811,7 +6992,6 @@ struct ShimState {
     detail_changes: Vec<DetailChange>,
     deltas: Vec<DeltaUpdate>,
     pending_attachments: HashMap<String, Value>,
-    next_attachment_id: u64,
     created_ms: u64,
 }
 
@@ -6886,7 +7066,8 @@ impl ShimState {
             default_runtime_mode: hello
                 .get("runtimeMode")
                 .and_then(Value::as_str)
-                .unwrap_or("full-access")
+                .filter(|mode| is_supported_runtime_mode(mode))
+                .unwrap_or("approval-required")
                 .to_string(),
             provider_catalog: Vec::new(),
             catalog_error: None,
@@ -6914,7 +7095,6 @@ impl ShimState {
             detail_changes: Vec::new(),
             deltas: Vec::new(),
             pending_attachments: HashMap::new(),
-            next_attachment_id: 1,
             created_ms: now,
         };
         if let Some(threads) = hello.get("threads").and_then(Value::as_array) {
@@ -6939,6 +7119,104 @@ impl ShimState {
             }
         }
         state
+    }
+
+    fn apply_hello(&mut self, hello: &Value) {
+        let now = now_ms();
+        if let Some(projects) =
+            hello.get("projects").and_then(Value::as_array).filter(|projects| !projects.is_empty())
+        {
+            self.projects = projects.clone();
+        } else if let Some(project) = hello.get("project") {
+            let id = project
+                .get("id")
+                .and_then(Value::as_str)
+                .filter(|id| !id.is_empty())
+                .unwrap_or(&self.default_project_id)
+                .to_string();
+            let title = project
+                .get("name")
+                .and_then(Value::as_str)
+                .unwrap_or(&self.project_name)
+                .to_string();
+            let root = project
+                .get("root")
+                .and_then(Value::as_str)
+                .unwrap_or(&self.project_root)
+                .to_string();
+            self.projects = vec![json!({ "id": id, "title": title, "workspaceRoot": root })];
+        }
+        if let Some(project_id) = hello
+            .get("project")
+            .and_then(|project| project.get("id"))
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty())
+        {
+            self.default_project_id = project_id.to_string();
+        } else if let Some(id) = self
+            .projects
+            .first()
+            .and_then(|project| project.get("id"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+        {
+            self.default_project_id = id;
+        }
+        if let Some(project) = hello.get("project") {
+            if let Some(name) = project.get("name").and_then(Value::as_str) {
+                self.project_name = name.to_string();
+            }
+            if let Some(root) = project.get("root").and_then(Value::as_str) {
+                self.project_root = root.to_string();
+            }
+        }
+        if let Some(mode) = hello.get("defaultThreadEnvMode").and_then(Value::as_str) {
+            self.default_thread_env_mode = mode.to_string();
+        }
+        if let Some(overrides) = hello.get("projectSettingsOverrides") {
+            self.project_settings_overrides = overrides.clone();
+        }
+        if let Some(model) = hello.get("model").and_then(Value::as_str) {
+            self.model = model.to_string();
+            self.default_model = model.to_string();
+        }
+        if let Some(provider) = hello.get("provider").and_then(Value::as_str) {
+            self.default_provider = provider.to_string();
+        }
+        if let Some(mode) = hello
+            .get("runtimeMode")
+            .and_then(Value::as_str)
+            .filter(|mode| is_supported_runtime_mode(mode))
+        {
+            self.default_runtime_mode = mode.to_string();
+        }
+        if let Some(engine) = hello.get("engine").and_then(Value::as_str) {
+            self.engine = engine.to_string();
+        }
+        if let Some(pid) = hello.get("pid").and_then(Value::as_u64) {
+            self.manager_id = format!("helmr-host-{pid}");
+        }
+        if let Some(threads) = hello.get("threads").and_then(Value::as_array) {
+            for summary in threads {
+                let mut thread = ThreadState::from_summary(summary, now);
+                if thread.provider.is_empty() {
+                    thread.provider = self.default_provider.clone();
+                }
+                if thread.model.is_empty() {
+                    thread.model = self.default_model.clone();
+                }
+                if thread.runtime_mode.is_empty() {
+                    thread.runtime_mode = self.default_runtime_mode.clone();
+                }
+                if thread.project_id.is_empty() {
+                    thread.project_id = self.default_project_id.clone();
+                }
+                if let Some(queued) = summary.get("queued").and_then(Value::as_array) {
+                    thread.on_queue_changed(queued);
+                }
+                self.threads.insert(thread.id.clone(), thread);
+            }
+        }
     }
 
     fn register_client(&mut self) -> u64 {
@@ -11018,5 +11296,328 @@ mod tests {
             .cloned()
             .unwrap();
         assert_eq!(sent["grantee"], "dori-bot");
+    }
+
+    #[test]
+    fn minimal_hello_state_hydrates_after_auth() {
+        let minimal = json!({"type": "hello", "host": "helmr-host", "authRequired": true});
+        let mut state = ShimState::new(&minimal, "tok");
+        assert_eq!(state.default_runtime_mode, "approval-required");
+        assert!(state.threads.is_empty());
+        state.apply_hello(&json!({
+            "type": "hello",
+            "project": {"id": "p1", "name": "Proj", "root": "/w"},
+            "projects": [{"id": "p1", "title": "Proj", "workspaceRoot": "/w"}],
+            "provider": "prov",
+            "model": "mod",
+            "runtimeMode": "auto",
+            "engine": "omo",
+            "pid": 7,
+            "threads": [{"id": "thr-1", "title": "T", "status": "idle", "updatedAt": 1, "runtimeMode": "full-access"}]
+        }));
+        assert_eq!(state.default_project_id, "p1");
+        assert_eq!(state.project_name, "Proj");
+        assert_eq!(state.project_root, "/w");
+        assert_eq!(state.model, "mod");
+        assert_eq!(state.default_provider, "prov");
+        assert_eq!(state.default_runtime_mode, "auto");
+        assert!(state.threads.contains_key("thr-1"));
+        assert_eq!(state.threads["thr-1"].runtime_mode, "full-access");
+        assert_eq!(state.engine, "omo");
+        assert_eq!(state.manager_id, "helmr-host-7");
+    }
+
+    #[test]
+    fn thread_runtime_mode_set_rejects_unknown_modes() {
+        let (host, client) = fake_host(|_| json!({"ok": true}));
+        let hello = json!({
+            "project": {"name": "workspace", "root": "."},
+            "model": "m", "engine": "omo", "threads": []
+        });
+        let state = Arc::new(Mutex::new(ShimState::new(&hello, "token")));
+        let reader_state = Arc::clone(&state);
+        let reader_host = Arc::clone(&host);
+        std::thread::spawn(move || {
+            host_reader(
+                BufReader::new(client.try_clone().expect("clone")),
+                reader_host,
+                reader_state,
+            )
+        });
+        let frames = dispatch_command(
+            "set-bad",
+            &json!({"type": "thread.runtime-mode.set", "threadId": "t-1", "runtimeMode": "root-shell"}),
+            &state,
+            &host,
+        );
+        assert_eq!(frames[0]["exit"]["_tag"], "Failure", "{frames:?}");
+        assert!(
+            frames[0]["exit"]["cause"][0]["error"]["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("unsupported runtimeMode"),
+            "{frames:?}"
+        );
+        assert!(state.lock().unwrap().threads.get("t-1").is_none());
+    }
+
+    #[test]
+    fn http_data_routes_require_loopback_headers_bearer_auth_and_raster_magic() {
+        type Stored = HashMap<String, (String, String, Vec<u8>)>;
+        let stored: Arc<Mutex<Stored>> = Arc::new(Mutex::new(HashMap::new()));
+        let stored_host = Arc::clone(&stored);
+        let (host, host_client) = fake_host(move |request| {
+            match request.get("type").and_then(Value::as_str).unwrap_or("") {
+                "attachment_put" => {
+                    let id = request["attachmentId"].as_str().unwrap_or("").to_string();
+                    let name = request["name"].as_str().unwrap_or("image").to_string();
+                    let mime = request["mimeType"].as_str().unwrap_or("").to_string();
+                    let bytes = base64_decode(request["dataBase64"].as_str().unwrap_or(""))
+                        .unwrap_or_default();
+                    stored_host.lock().unwrap().insert(id, (name, mime, bytes));
+                    json!({"ok": true})
+                }
+                "attachment_get" => {
+                    let id = request["attachmentId"].as_str().unwrap_or("");
+                    match stored_host.lock().unwrap().get(id) {
+                        Some((name, mime, bytes)) => json!({
+                            "ok": true,
+                            "attachmentId": id,
+                            "name": name,
+                            "mimeType": mime,
+                            "dataBase64": base64_encode(bytes),
+                        }),
+                        None => json!({"ok": false, "error": "not found"}),
+                    }
+                }
+                "github_pr_diff" => json!({
+                    "ok": true,
+                    "patch": "diff --git a/x b/x\n",
+                    "truncated": false,
+                    "nextCursor": null,
+                    "withheldFilesReadable": false,
+                    "withheldPaths": [],
+                }),
+                _ => json!({"ok": true}),
+            }
+        });
+        let hello = json!({
+            "project": {"name": "workspace", "root": "."},
+            "model": "m", "engine": "omo", "threads": []
+        });
+        let state = Arc::new(Mutex::new(ShimState::new(&hello, "shim-token")));
+        {
+            let reader_state = Arc::clone(&state);
+            let reader_host = Arc::clone(&host);
+            std::thread::spawn(move || {
+                host_reader(
+                    BufReader::new(host_client.try_clone().expect("clone")),
+                    reader_host,
+                    reader_state,
+                )
+            });
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").expect("shim test port");
+        let shim_addr = listener.local_addr().expect("shim address");
+        let server_state = Arc::clone(&state);
+        let server_host = Arc::clone(&host);
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let state = Arc::clone(&server_state);
+                let host = Arc::clone(&server_host);
+                std::thread::spawn(move || {
+                    let _ = handle_http(stream, state, host);
+                });
+            }
+        });
+
+        fn exchange_bytes(addr: std::net::SocketAddr, raw: &str) -> Vec<u8> {
+            let mut stream = TcpStream::connect(addr).expect("connect shim");
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            stream.write_all(raw.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            let mut out = Vec::new();
+            let _ = stream.read_to_end(&mut out);
+            out
+        }
+        fn exchange(addr: std::net::SocketAddr, raw: &str) -> String {
+            String::from_utf8_lossy(&exchange_bytes(addr, raw)).into_owned()
+        }
+        let port = shim_addr.port();
+        let loopback_host = format!("127.0.0.1:{port}");
+        let loopback_origin = format!("http://localhost:{port}");
+        let request = |method: &str, path: &str, extra: &str| {
+            format!(
+                "{method} {path} HTTP/1.1\r\nHost: {loopback_host}\r\n{extra}Content-Length: 0\r\n\r\n"
+            )
+        };
+
+        let bad_host = exchange(
+            shim_addr,
+            "GET /.well-known/t3/environment HTTP/1.1\r\nHost: evil.example\r\n\r\n",
+        );
+        assert!(bad_host.starts_with("HTTP/1.1 400"), "{bad_host}");
+        let missing_host = exchange(shim_addr, "GET /.well-known/t3/environment HTTP/1.1\r\n\r\n");
+        assert!(missing_host.starts_with("HTTP/1.1 400"), "{missing_host}");
+        let bad_origin = exchange(
+            shim_addr,
+            &format!(
+                "GET /.well-known/t3/environment HTTP/1.1\r\nHost: localhost\r\nOrigin: http://evil.example\r\n\r\n"
+            ),
+        );
+        assert!(bad_origin.starts_with("HTTP/1.1 403"), "{bad_origin}");
+        let good_env = exchange(
+            shim_addr,
+            &format!(
+                "GET /.well-known/t3/environment HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nOrigin: {loopback_origin}\r\n\r\n"
+            ),
+        );
+        assert!(good_env.starts_with("HTTP/1.1 200"), "{good_env}");
+        assert!(good_env.contains("X-Content-Type-Options: nosniff"), "{good_env}");
+        assert!(good_env.contains("Content-Security-Policy:"), "{good_env}");
+        let bad_ws_host = exchange(
+            shim_addr,
+            "GET /ws?wsTicket=x HTTP/1.1\r\nHost: evil.example\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n",
+        );
+        assert!(bad_ws_host.starts_with("HTTP/1.1 400"), "{bad_ws_host}");
+
+        let history_path = "/api/orchestration/threads/t-1/history";
+        let history_unauth = exchange(shim_addr, &request("GET", history_path, ""));
+        assert!(history_unauth.starts_with("HTTP/1.1 401"), "{history_unauth}");
+        assert!(history_unauth.contains("WWW-Authenticate: Bearer"), "{history_unauth}");
+        let history_wrong =
+            exchange(shim_addr, &request("GET", history_path, "Authorization: Bearer wrong\r\n"));
+        assert!(history_wrong.starts_with("HTTP/1.1 401"), "{history_wrong}");
+        let history_ok = exchange(
+            shim_addr,
+            &request("GET", history_path, "Authorization: Bearer shim-token\r\n"),
+        );
+        assert!(history_ok.starts_with("HTTP/1.1 200"), "{history_ok}");
+        assert!(history_ok.contains("X-Content-Type-Options: nosniff"), "{history_ok}");
+        assert!(history_ok.contains("Content-Security-Policy:"), "{history_ok}");
+        assert!(history_ok.contains("\"items\""), "{history_ok}");
+
+        let diff_body = "{}";
+        let diff_request = |auth: &str| {
+            format!(
+                "POST /api/pull-requests/diff HTTP/1.1\r\nHost: {loopback_host}\r\n{auth}Content-Length: {}\r\n\r\n{diff_body}",
+                diff_body.len()
+            )
+        };
+        let diff_unauth = exchange(shim_addr, &diff_request(""));
+        assert!(diff_unauth.starts_with("HTTP/1.1 401"), "{diff_unauth}");
+        let diff_wrong = exchange(shim_addr, &diff_request("Authorization: Bearer wrong\r\n"));
+        assert!(diff_wrong.starts_with("HTTP/1.1 401"), "{diff_wrong}");
+        let diff_ok = exchange(shim_addr, &diff_request("Authorization: Bearer shim-token\r\n"));
+        assert!(diff_ok.starts_with("HTTP/1.1 200"), "{diff_ok}");
+        assert!(diff_ok.contains("diff --git a/x b/x"), "{diff_ok}");
+        assert!(diff_ok.contains("X-Content-Type-Options: nosniff"), "{diff_ok}");
+
+        let create = |name: &str, mime: &str| {
+            handle_request(
+                format!("create-{name}"),
+                "attachments.createUploadUrl".into(),
+                json!({"type": "image", "mimeType": mime, "name": name, "sizeBytes": 8}),
+                1,
+                &state,
+                &host,
+            )
+        };
+        let frames = create("shot\".png", "image/png");
+        assert_eq!(frames[0]["exit"]["_tag"], "Success", "{frames:?}");
+        let attachment_id =
+            frames[0]["exit"]["value"]["attachmentId"].as_str().expect("attachment id").to_string();
+        assert!(attachment_id.starts_with("att-"), "{attachment_id}");
+        let suffix = &attachment_id[4..];
+        assert_eq!(suffix.len(), 32, "{attachment_id}");
+        assert!(suffix.chars().all(|ch| ch.is_ascii_hexdigit()), "{attachment_id}");
+        let second = create("two.png", "image/png");
+        let second_id = second[0]["exit"]["value"]["attachmentId"].as_str().unwrap();
+        assert_ne!(
+            attachment_id, second_id,
+            "attachment ids must not be timestamp/counter guesses"
+        );
+        let svg = create("x.svg", "image/svg+xml");
+        assert_eq!(svg[0]["exit"]["_tag"], "Failure", "{svg:?}");
+        let file = handle_request(
+            "create-file".into(),
+            "attachments.createUploadUrl".into(),
+            json!({"type": "file", "mimeType": "image/png", "name": "x.bin", "sizeBytes": 8}),
+            1,
+            &state,
+            &host,
+        );
+        assert_eq!(file[0]["exit"]["_tag"], "Failure", "{file:?}");
+
+        let png: [u8; 8] = [0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let upload_path = format!("/helmr/attachments/{attachment_id}/upload");
+        let upload_request = |auth: &str, body: &[u8]| {
+            let mut raw = format!(
+                "POST {upload_path} HTTP/1.1\r\nHost: {loopback_host}\r\n{auth}Content-Length: {}\r\n\r\n",
+                body.len()
+            )
+            .into_bytes();
+            raw.extend_from_slice(body);
+            raw
+        };
+        fn exchange_raw(addr: std::net::SocketAddr, raw: &[u8]) -> String {
+            let mut stream = TcpStream::connect(addr).expect("connect shim");
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            stream.write_all(raw).unwrap();
+            stream.flush().unwrap();
+            let mut out = Vec::new();
+            let _ = stream.read_to_end(&mut out);
+            String::from_utf8_lossy(&out).into_owned()
+        }
+        let upload_unauth = exchange_raw(shim_addr, &upload_request("", &png));
+        assert!(upload_unauth.starts_with("HTTP/1.1 401"), "{upload_unauth}");
+        let upload_wrong =
+            exchange_raw(shim_addr, &upload_request("Authorization: Bearer wrong\r\n", &png));
+        assert!(upload_wrong.starts_with("HTTP/1.1 401"), "{upload_wrong}");
+        let upload_bad_magic = exchange_raw(
+            shim_addr,
+            &upload_request("Authorization: Bearer shim-token\r\n", b"<svg></svg>"),
+        );
+        assert!(upload_bad_magic.starts_with("HTTP/1.1 415"), "{upload_bad_magic}");
+        assert!(
+            stored.lock().unwrap().get(&attachment_id).is_none(),
+            "bad magic must never reach the host"
+        );
+        let upload_ok =
+            exchange_raw(shim_addr, &upload_request("Authorization: Bearer shim-token\r\n", &png));
+        assert!(upload_ok.starts_with("HTTP/1.1 200"), "{upload_ok}");
+        let stored_bytes = stored
+            .lock()
+            .unwrap()
+            .get(&attachment_id)
+            .map(|(_, mime, bytes)| (mime.clone(), bytes.clone()))
+            .expect("upload reached host");
+        assert_eq!(stored_bytes.0, "image/png");
+        assert_eq!(stored_bytes.1, png.to_vec());
+
+        let content_path = format!("/helmr/attachments/{attachment_id}/content");
+        let content_unauth = exchange(shim_addr, &request("GET", &content_path, ""));
+        assert!(content_unauth.starts_with("HTTP/1.1 401"), "{content_unauth}");
+        let content_wrong =
+            exchange(shim_addr, &request("GET", &content_path, "Authorization: Bearer wrong\r\n"));
+        assert!(content_wrong.starts_with("HTTP/1.1 401"), "{content_wrong}");
+        let content_bytes = exchange_bytes(
+            shim_addr,
+            &request("GET", &content_path, "Authorization: Bearer shim-token\r\n"),
+        );
+        let split = content_bytes
+            .windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .expect("response header separator");
+        let content_head = String::from_utf8_lossy(&content_bytes[..split]);
+        assert!(content_head.starts_with("HTTP/1.1 200"), "{content_head}");
+        assert!(content_head.contains("Content-Type: image/png"), "{content_head}");
+        assert!(content_head.contains("X-Content-Type-Options: nosniff"), "{content_head}");
+        assert!(content_head.contains("Content-Security-Policy:"), "{content_head}");
+        assert!(
+            content_head.contains("Content-Disposition: inline; filename=\"shot_.png\""),
+            "{content_head}"
+        );
+        assert_eq!(&content_bytes[split + 4..], &png);
     }
 }

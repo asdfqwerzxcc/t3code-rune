@@ -140,7 +140,7 @@ struct StateLock {
 }
 
 fn acquire_file_lock(state_dir: &Path) -> Result<FileLock, String> {
-    fs::create_dir_all(state_dir)
+    crate::secure_fs::secure_dir(state_dir)
         .map_err(|error| format!("cannot create state dir {}: {error}", state_dir.display()))?;
     let path = state_dir.join(LOCK_FILE);
     let file = OpenOptions::new()
@@ -150,6 +150,7 @@ fn acquire_file_lock(state_dir: &Path) -> Result<FileLock, String> {
         .truncate(false)
         .open(&path)
         .map_err(|error| format!("cannot open state lock {}: {error}", path.display()))?;
+    let _ = crate::secure_fs::secure_file(&path);
     let deadline = Instant::now() + LOCK_WAIT;
     loop {
         match file.try_lock() {
@@ -184,7 +185,7 @@ fn load_state(state_dir: &Path) -> Result<ApprovalState, String> {
 }
 
 fn save_state(state_dir: &Path, state: &ApprovalState) -> Result<(), String> {
-    fs::create_dir_all(state_dir)
+    crate::secure_fs::secure_dir(state_dir)
         .map_err(|error| format!("cannot create state dir {}: {error}", state_dir.display()))?;
     let path = state_dir.join(APPROVALS_FILE);
     let bytes = serde_json::to_vec_pretty(state)
@@ -192,10 +193,18 @@ fn save_state(state_dir: &Path, state: &ApprovalState) -> Result<(), String> {
     let unique = TEMP_COUNTER.fetch_add(1, Ordering::Relaxed);
     let tmp = state_dir.join(format!("{APPROVALS_FILE}.{}.{unique}.tmp", std::process::id()));
     {
-        let mut file =
-            OpenOptions::new().write(true).create_new(true).open(&tmp).map_err(|error| {
-                format!("cannot create approval temp file {}: {error}", tmp.display())
-            })?;
+        let mut options = OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let mut file = options.open(&tmp).map_err(|error| {
+            format!("cannot create approval temp file {}: {error}", tmp.display())
+        })?;
+        #[cfg(windows)]
+        let _ = crate::secure_fs::secure_file(&tmp);
         if let Err(error) = file.write_all(&bytes).and_then(|_| file.sync_all()) {
             let _ = fs::remove_file(&tmp);
             return Err(format!("cannot write approval state {}: {error}", tmp.display()));
@@ -217,7 +226,7 @@ fn append_audit_locked(
     result: &str,
     reason: Option<&str>,
 ) -> Result<(), String> {
-    fs::create_dir_all(state_dir)
+    crate::secure_fs::secure_dir(state_dir)
         .map_err(|error| format!("cannot create state dir {}: {error}", state_dir.display()))?;
     let mut entry = json!({
         "at": now_ms(),
@@ -239,6 +248,7 @@ fn append_audit_locked(
         .append(true)
         .open(&path)
         .map_err(|error| format!("cannot open audit log {}: {error}", path.display()))?;
+    let _ = crate::secure_fs::secure_file(&path);
     file.write_all(line.as_bytes())
         .and_then(|_| file.sync_all())
         .map_err(|error| format!("cannot write audit log {}: {error}", path.display()))

@@ -337,7 +337,7 @@ fn near_text(value: Option<&Value>, key: &str, max_chars: usize) -> Option<Strin
 }
 
 fn load_or_create_identity(state_dir: &Path) -> Result<Identity, String> {
-    std::fs::create_dir_all(state_dir)
+    crate::secure_fs::secure_dir(state_dir)
         .map_err(|error| format!("cannot create state dir: {error}"))?;
     let path = state_dir.join(IDENTITY_FILE);
     if let Ok(bytes) = std::fs::read(&path)
@@ -413,7 +413,8 @@ fn persist_identity(state_dir: &Path, identity: &Identity) -> Result<(), String>
     let path = state_dir.join(IDENTITY_FILE);
     let tmp = state_dir.join(format!("{IDENTITY_FILE}.tmp-{}", std::process::id()));
     let bytes = serde_json::to_vec_pretty(&identity.stored()).map_err(|e| e.to_string())?;
-    std::fs::write(&tmp, bytes).map_err(|e| format!("cannot write identity: {e}"))?;
+    crate::secure_fs::write_private(&tmp, &bytes)
+        .map_err(|e| format!("cannot write identity: {e}"))?;
     std::fs::rename(&tmp, &path).map_err(|e| format!("cannot replace identity: {e}"))
 }
 
@@ -796,7 +797,7 @@ impl Inner {
         let tmp = self.state_dir.join(format!("{PAIRED_FILE}.tmp-{}", std::process::id()));
         match serde_json::to_vec_pretty(&state.devices) {
             Ok(bytes) => {
-                if let Err(error) = std::fs::write(&tmp, bytes) {
+                if let Err(error) = crate::secure_fs::write_private(&tmp, &bytes) {
                     eprintln!("helmr-host: cannot write paired devices: {error}");
                     return;
                 }

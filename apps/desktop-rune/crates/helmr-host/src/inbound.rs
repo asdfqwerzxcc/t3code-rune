@@ -265,18 +265,20 @@ impl BotStore {
 
     fn save(&self) {
         if let Some(parent) = self.path.parent()
-            && let Err(error) = fs::create_dir_all(parent)
+            && let Err(error) = crate::secure_fs::secure_dir(parent)
         {
             eprintln!("helmr-host: could not create inbound state dir: {error}");
             return;
         }
         let Ok(bytes) = serde_json::to_vec_pretty(&self.state) else { return };
         let tmp = self.path.with_extension("json.tmp");
-        if fs::write(&tmp, &bytes).is_ok() && fs::rename(&tmp, &self.path).is_ok() {
+        if crate::secure_fs::write_private(&tmp, &bytes).is_ok()
+            && fs::rename(&tmp, &self.path).is_ok()
+        {
             return;
         }
         let _ = fs::remove_file(&tmp);
-        if let Err(error) = fs::write(&self.path, &bytes) {
+        if let Err(error) = crate::secure_fs::write_private(&self.path, &bytes) {
             eprintln!("helmr-host: could not save inbound store: {error}");
         }
     }
@@ -592,7 +594,8 @@ impl BotStore {
         let text = record.get("text").and_then(Value::as_str).unwrap_or("");
         let received_at = record.get("receivedAt").and_then(Value::as_u64).unwrap_or_else(now_ms);
         let dir = self.dori_home.join("state/inbound");
-        fs::create_dir_all(&dir).map_err(|error| format!("create Dori inbound dir: {error}"))?;
+        crate::secure_fs::secure_dir(&dir)
+            .map_err(|error| format!("create Dori inbound dir: {error}"))?;
         let path = dir.join(format!("{id}.json"));
         let value = json!({
             "id": id,
@@ -606,21 +609,23 @@ impl BotStore {
         });
         let bytes = serde_json::to_vec(&value).map_err(|error| error.to_string())?;
         let tmp = dir.join(format!("{id}.json.tmp"));
-        fs::write(&tmp, &bytes).map_err(|error| format!("write Dori inbound: {error}"))?;
+        crate::secure_fs::write_private(&tmp, &bytes)
+            .map_err(|error| format!("write Dori inbound: {error}"))?;
         if fs::rename(&tmp, &path).is_err() {
             let _ = fs::remove_file(&tmp);
-            fs::write(&path, &bytes).map_err(|error| format!("write Dori inbound: {error}"))?;
+            crate::secure_fs::write_private(&path, &bytes)
+                .map_err(|error| format!("write Dori inbound: {error}"))?;
         }
         Ok(path)
     }
 
     pub fn ensure_reply_helper(&self) -> Result<PathBuf, String> {
-        fs::create_dir_all(&self.state_dir)
+        crate::secure_fs::secure_dir(&self.state_dir)
             .map_err(|error| format!("create reply helper dir: {error}"))?;
         let path = self.reply_helper_path();
         let current = fs::read_to_string(&path).unwrap_or_default();
         if current != REPLY_HELPER_SCRIPT {
-            fs::write(&path, REPLY_HELPER_SCRIPT)
+            crate::secure_fs::write_private(&path, REPLY_HELPER_SCRIPT.as_bytes())
                 .map_err(|error| format!("write reply helper: {error}"))?;
         }
         Ok(path)

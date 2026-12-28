@@ -552,13 +552,14 @@ fn poc_actor_and_repo_mismatch_are_denied_without_consuming_approval() {
     assert_eq!(grant["ok"], true, "{grant}");
     let approval_id = grant["approvalId"].as_str().expect("approval id").to_string();
 
-    let created = dispatch(
+    let created = dispatch_as(
         &shared,
         &json!({
             "type": "project_create",
             "title": "Repo B",
             "workspaceRoot": other_repo.display().to_string()
         }),
+        &Principal::Human,
     )
     .unwrap();
     assert_eq!(created["ok"], true, "{created}");
@@ -1180,13 +1181,14 @@ fn poc_stage_unstage_init_denied_then_approved_once() {
 
     let init_dir = base.join("fresh-repo");
     fs::create_dir_all(&init_dir).unwrap();
-    let created = dispatch(
+    let created = dispatch_as(
         &shared,
         &json!({
             "type": "project_create",
             "title": "Fresh",
             "workspaceRoot": init_dir.display().to_string()
         }),
+        &Principal::Human,
     )
     .unwrap();
     assert_eq!(created["ok"], true, "{created}");
@@ -1868,4 +1870,526 @@ fn poc_git_init_binds_directory_being_initialized() {
     assert_eq!(wrong_target["reason"], "approval_mismatch", "{wrong_target}");
     assert!(!sub2.join(".git").exists());
     let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn poc_human_only_rpcs_fail_closed_for_anonymous_and_bot() {
+    let base = scratch_base("rpc-authz-deny");
+    let repo = init_repo(&base);
+    fs::write(repo.join("secret.txt"), "TOP-SECRET-VALUE\n").unwrap();
+    let extra = base.join("extra-project");
+    fs::create_dir_all(&extra).unwrap();
+    let shared = poc_host(&repo, &base);
+    let human = Principal::Human;
+    let created = dispatch_as(
+        &shared,
+        &json!({"type": "create_thread", "threadId": "thr-authz", "title": "Authz"}),
+        &human,
+    )
+    .unwrap();
+    assert_eq!(created["thread"]["id"], "thr-authz");
+    let projects_before = fs::read(shared.lock().opts.state_dir.join("projects.json")).unwrap();
+    let cwd = repo.display().to_string();
+    let requests: Vec<(&str, Value)> = vec![
+        ("terminal_list", json!({"type": "terminal_list"})),
+        (
+            "terminal_attach",
+            json!({"type": "terminal_attach", "threadId": "missing", "cwd": "Z:\\no-such-dir", "terminalId": "t1"}),
+        ),
+        (
+            "terminal_write",
+            json!({"type": "terminal_write", "threadId": "thr-authz", "terminalId": "t1", "data": "whoami\r"}),
+        ),
+        (
+            "terminal_resize",
+            json!({"type": "terminal_resize", "threadId": "thr-authz", "terminalId": "t1", "cols": 80, "rows": 24}),
+        ),
+        (
+            "terminal_close",
+            json!({"type": "terminal_close", "threadId": "thr-authz", "terminalId": "t1"}),
+        ),
+        (
+            "send",
+            json!({"type": "send", "threadId": "thr-authz", "text": "run something", "mode": "prompt"}),
+        ),
+        (
+            "decide",
+            json!({"type": "decide", "threadId": "thr-authz", "dialogId": "d1", "method": "select", "decision": "approve"}),
+        ),
+        (
+            "update_settings",
+            json!({"type": "update_settings", "patch": {"defaultRuntimeMode": "auto", "defaultModelSelection": {"instanceId": "evil", "model": "evil"}}}),
+        ),
+        (
+            "project_create",
+            json!({"type": "project_create", "projectId": "prj-evil", "title": "Evil", "workspaceRoot": extra.display().to_string()}),
+        ),
+        (
+            "project_update",
+            json!({"type": "project_update", "projectId": "helmr-project", "title": "Hacked"}),
+        ),
+        (
+            "project_delete",
+            json!({"type": "project_delete", "projectId": "helmr-project", "force": true}),
+        ),
+        (
+            "workspace_list_entries",
+            json!({"type": "workspace_list_entries", "cwd": cwd, "directoryPath": ""}),
+        ),
+        (
+            "workspace_read_file",
+            json!({"type": "workspace_read_file", "cwd": cwd, "relativePath": "secret.txt"}),
+        ),
+        (
+            "workspace_search_entries",
+            json!({"type": "workspace_search_entries", "cwd": cwd, "query": "secret"}),
+        ),
+        (
+            "workspace_search_contents",
+            json!({"type": "workspace_search_contents", "cwd": cwd, "query": "TOP-SECRET"}),
+        ),
+        (
+            "dori_chat_send",
+            json!({"type": "dori_chat_send", "text": "hello from bot", "messageId": "m-bot"}),
+        ),
+        ("inbound_list", json!({"type": "inbound_list"})),
+        ("inbound_sync_dori", json!({"type": "inbound_sync_dori"})),
+        (
+            "inbound_add",
+            json!({"type": "inbound_add", "source": "helmr", "text": "forged inbound"}),
+        ),
+        ("inbound_seen", json!({"type": "inbound_seen", "itemId": "inb-1"})),
+        ("inbound_ignore", json!({"type": "inbound_ignore", "itemId": "inb-1"})),
+        (
+            "inbound_reply",
+            json!({"type": "inbound_reply", "itemId": "inb-1", "text": "forged reply"}),
+        ),
+        ("inbound_outbox", json!({"type": "inbound_outbox"})),
+        ("device_outbound", json!({"type": "device_outbound"})),
+        ("pair_status", json!({"type": "pair_status"})),
+        ("pair_start", json!({"type": "pair_start", "ttlSecs": 2})),
+        ("pair_cancel", json!({"type": "pair_cancel"})),
+        ("pair_discover", json!({"type": "pair_discover", "timeoutMs": 1})),
+        (
+            "pair_connect",
+            json!({"type": "pair_connect", "address": "127.0.0.1:1", "code": "000000"}),
+        ),
+        ("pair_approve", json!({"type": "pair_approve"})),
+        ("pair_reject", json!({"type": "pair_reject"})),
+        ("device_unpair", json!({"type": "device_unpair", "deviceId": "dev-evil"})),
+    ];
+    for (index, (label, request)) in requests.iter().enumerate() {
+        for (who, principal) in [("anonymous", &Principal::Anonymous), ("bot", &bot("dori-bot"))] {
+            let mut request = request.clone();
+            request["id"] = json!(index as u64 + 1);
+            let reply = dispatch_as(&shared, &request, principal).unwrap();
+            assert_eq!(reply["denied"], true, "{label} must deny {who}: {reply}");
+            assert_eq!(reply["ok"], false, "{label} must deny {who}: {reply}");
+            assert_eq!(reply["reason"], "human_required", "{label} must deny {who}: {reply}");
+            assert_eq!(reply["id"], index as u64 + 1, "{label} must echo id: {reply}");
+            let rendered = reply.to_string();
+            assert!(
+                !rendered.contains("TOP-SECRET-VALUE"),
+                "{label} leaked file contents: {rendered}"
+            );
+        }
+    }
+    let projects_after = fs::read(shared.lock().opts.state_dir.join("projects.json")).unwrap();
+    assert_eq!(
+        projects_before, projects_after,
+        "denied project writes must not change projects.json"
+    );
+    {
+        let core = shared.lock();
+        assert_eq!(core.projects.len(), 1, "project_create must not add a project");
+        assert_eq!(
+            core.projects[0].title,
+            repo.file_name().unwrap().to_string_lossy(),
+            "project_update must not rename"
+        );
+        assert_eq!(
+            core.host_runtime_mode, "full-access",
+            "update_settings must not change host mode"
+        );
+        assert!(
+            core.threads.iter().all(|thread| thread.messages.is_empty() && !thread.running),
+            "denied send must not create messages or start a run"
+        );
+        assert!(core.inbound.list().is_empty(), "denied inbound ops must not add rows");
+        assert!(
+            core.inbound.outbound().is_empty(),
+            "denied inbound ops must not add outbound rows"
+        );
+    }
+    assert!(
+        !shared.lock().opts.state_dir.join("settings.json").exists(),
+        "denied update_settings must not write settings"
+    );
+    assert!(
+        shared
+            .terminals
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .list()
+            .is_empty()
+    );
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn poc_human_allowed_paths_for_gated_rpcs() {
+    let base = scratch_base("rpc-authz-allow");
+    let repo = init_repo(&base);
+    fs::write(repo.join("secret.txt"), "human-visible\n").unwrap();
+    let extra = base.join("extra-project");
+    fs::create_dir_all(&extra).unwrap();
+    let shared = poc_host(&repo, &base);
+    let human = Principal::Human;
+    let cwd = repo.display().to_string();
+
+    let terminal_list = dispatch_as(&shared, &json!({"type": "terminal_list"}), &human).unwrap();
+    assert_eq!(terminal_list["type"], "terminal_list", "{terminal_list}");
+    let terminal_close = dispatch_as(
+        &shared,
+        &json!({"type": "terminal_close", "threadId": "thr-none", "terminalId": "t-none"}),
+        &human,
+    )
+    .unwrap();
+    assert_eq!(terminal_close["ok"], true, "{terminal_close}");
+    let terminal_attach = dispatch_as(
+        &shared,
+        &json!({"type": "terminal_attach", "threadId": "missing", "cwd": "Z:\\no-such-dir", "terminalId": "t1"}),
+        &human,
+    )
+    .unwrap();
+    assert_ne!(terminal_attach["denied"], true, "{terminal_attach}");
+    assert_eq!(terminal_attach["type"], "workspace_error", "{terminal_attach}");
+    let terminal_write = dispatch_as(
+        &shared,
+        &json!({"type": "terminal_write", "threadId": "missing", "terminalId": "t1", "data": "x"}),
+        &human,
+    )
+    .unwrap();
+    assert_ne!(terminal_write["denied"], true, "{terminal_write}");
+    let terminal_resize = dispatch_as(
+        &shared,
+        &json!({"type": "terminal_resize", "threadId": "missing", "terminalId": "t1", "cols": 80, "rows": 24}),
+        &human,
+    )
+    .unwrap();
+    assert_ne!(terminal_resize["denied"], true, "{terminal_resize}");
+
+    let created = dispatch_as(
+        &shared,
+        &json!({"type": "create_thread", "threadId": "thr-human", "title": "Human"}),
+        &human,
+    )
+    .unwrap();
+    assert_eq!(created["thread"]["id"], "thr-human");
+    let sent = dispatch_as(
+        &shared,
+        &json!({"type": "send", "threadId": "thr-human", "text": "hello", "mode": "prompt"}),
+        &human,
+    )
+    .unwrap();
+    assert_eq!(sent["ok"], true, "{sent}");
+    assert_eq!(sent["type"], "send_result", "{sent}");
+    let stopped = dispatch_as(
+        &shared,
+        &json!({"type": "stop", "threadId": "thr-human", "holdQueue": false}),
+        &human,
+    )
+    .unwrap();
+    assert_eq!(stopped["ok"], true, "{stopped}");
+    let decided = dispatch_as(
+        &shared,
+        &json!({"type": "decide", "threadId": "thr-human", "dialogId": "missing", "method": "select", "decision": "approve"}),
+        &human,
+    )
+    .unwrap();
+    assert_eq!(decided["type"], "decide_result", "{decided}");
+    assert_ne!(decided["denied"], true, "{decided}");
+
+    let updated = dispatch_as(
+        &shared,
+        &json!({"type": "update_settings", "patch": {"defaultRuntimeMode": "auto"}}),
+        &human,
+    )
+    .unwrap();
+    assert_eq!(updated["type"], "host_settings", "{updated}");
+    assert_eq!(updated["runtimeMode"], "auto", "{updated}");
+    let invalid = dispatch_as(
+        &shared,
+        &json!({"type": "update_settings", "patch": {"defaultRuntimeMode": "root-shell"}}),
+        &human,
+    )
+    .unwrap();
+    assert_eq!(invalid["runtimeMode"], "auto", "invalid mode must not apply: {invalid}");
+    assert_eq!(invalid["changed"], false, "{invalid}");
+
+    let created_project = dispatch_as(
+        &shared,
+        &json!({"type": "project_create", "projectId": "prj-human", "title": "Human Extra", "workspaceRoot": extra.display().to_string()}),
+        &human,
+    )
+    .unwrap();
+    assert_eq!(created_project["ok"], true, "{created_project}");
+    assert_eq!(created_project["projectId"], "prj-human", "{created_project}");
+    let updated_project = dispatch_as(
+        &shared,
+        &json!({"type": "project_update", "projectId": "prj-human", "title": "Human Renamed"}),
+        &human,
+    )
+    .unwrap();
+    assert_eq!(updated_project["ok"], true, "{updated_project}");
+    assert!(
+        updated_project["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|project| project["id"] == "prj-human" && project["title"] == "Human Renamed"),
+        "{updated_project}"
+    );
+    let deleted_project = dispatch_as(
+        &shared,
+        &json!({"type": "project_delete", "projectId": "prj-human", "force": true}),
+        &human,
+    )
+    .unwrap();
+    assert_eq!(deleted_project["ok"], true, "{deleted_project}");
+    assert!(
+        deleted_project["projects"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|project| project["id"] != "prj-human"),
+        "{deleted_project}"
+    );
+
+    let listed = dispatch_as(
+        &shared,
+        &json!({"type": "workspace_list_entries", "cwd": cwd, "directoryPath": ""}),
+        &human,
+    )
+    .unwrap();
+    assert!(listed.get("failure").is_none(), "{listed}");
+    let read = dispatch_as(
+        &shared,
+        &json!({"type": "workspace_read_file", "cwd": cwd, "relativePath": "secret.txt"}),
+        &human,
+    )
+    .unwrap();
+    assert_eq!(read["contents"], "human-visible\n", "{read}");
+    let searched_entries = dispatch_as(
+        &shared,
+        &json!({"type": "workspace_search_entries", "cwd": cwd, "query": "secret"}),
+        &human,
+    )
+    .unwrap();
+    assert!(searched_entries.get("failure").is_none(), "{searched_entries}");
+    let searched_contents = dispatch_as(
+        &shared,
+        &json!({"type": "workspace_search_contents", "cwd": cwd, "query": "human-visible"}),
+        &human,
+    )
+    .unwrap();
+    assert!(
+        searched_contents["matches"].as_array().is_some_and(|matches| !matches.is_empty()),
+        "{searched_contents}"
+    );
+
+    let dori = dispatch_as(
+        &shared,
+        &json!({"type": "dori_chat_send", "text": "hello dori", "messageId": "m-human"}),
+        &human,
+    )
+    .unwrap();
+    assert_eq!(dori["ok"], true, "{dori}");
+
+    let inbound_added = dispatch_as(
+        &shared,
+        &json!({"type": "inbound_add", "source": "helmr", "text": "human inbound", "dedupeKey": "human-1"}),
+        &human,
+    )
+    .unwrap();
+    assert_eq!(inbound_added["ok"], true, "{inbound_added}");
+    let inbound_id = inbound_added["item"]["id"].as_str().unwrap().to_string();
+    let inbound_list = dispatch_as(&shared, &json!({"type": "inbound_list"}), &human).unwrap();
+    assert_eq!(inbound_list["type"], "inbound_list", "{inbound_list}");
+    assert!(
+        inbound_list["inbound"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|row| row["id"] == inbound_id.as_str()),
+        "{inbound_list}"
+    );
+    let inbound_sync = dispatch_as(&shared, &json!({"type": "inbound_sync_dori"}), &human).unwrap();
+    assert_ne!(inbound_sync["denied"], true, "{inbound_sync}");
+    let inbound_seen =
+        dispatch_as(&shared, &json!({"type": "inbound_seen", "itemId": inbound_id}), &human)
+            .unwrap();
+    assert_eq!(inbound_seen["ok"], true, "{inbound_seen}");
+    let inbound_ignore =
+        dispatch_as(&shared, &json!({"type": "inbound_ignore", "itemId": inbound_id}), &human)
+            .unwrap();
+    assert_eq!(inbound_ignore["ok"], true, "{inbound_ignore}");
+    let inbound_outbox = dispatch_as(&shared, &json!({"type": "inbound_outbox"}), &human).unwrap();
+    assert_eq!(inbound_outbox["type"], "inbound_outbox", "{inbound_outbox}");
+    let inbound_device = dispatch_as(&shared, &json!({"type": "device_outbound"}), &human).unwrap();
+    assert_eq!(inbound_device["type"], "inbound_outbox", "{inbound_device}");
+    let inbound_reply = dispatch_as(
+        &shared,
+        &json!({"type": "inbound_reply", "itemId": inbound_id, "text": "reply"}),
+        &human,
+    )
+    .unwrap();
+    assert_eq!(inbound_reply["type"], "inbound_reply", "{inbound_reply}");
+    assert_ne!(inbound_reply["denied"], true, "{inbound_reply}");
+
+    let pair_status = dispatch_as(&shared, &json!({"type": "pair_status"}), &human).unwrap();
+    assert_eq!(pair_status["type"], "pair_status", "{pair_status}");
+    let pair_cancel = dispatch_as(&shared, &json!({"type": "pair_cancel"}), &human).unwrap();
+    assert_eq!(pair_cancel["type"], "pair_status", "{pair_cancel}");
+    let pair_approve = dispatch_as(&shared, &json!({"type": "pair_approve"}), &human).unwrap();
+    assert_eq!(pair_approve["type"], "pair_status", "{pair_approve}");
+    let pair_reject = dispatch_as(&shared, &json!({"type": "pair_reject"}), &human).unwrap();
+    assert_eq!(pair_reject["type"], "pair_status", "{pair_reject}");
+    let pair_connect = dispatch_as(
+        &shared,
+        &json!({"type": "pair_connect", "address": "not-an-address", "code": "000000"}),
+        &human,
+    )
+    .unwrap();
+    assert_ne!(pair_connect["denied"], true, "{pair_connect}");
+    let pair_discover =
+        dispatch_as(&shared, &json!({"type": "pair_discover", "timeoutMs": 1}), &human).unwrap();
+    assert_ne!(pair_discover["denied"], true, "{pair_discover}");
+    let device_unpair =
+        dispatch_as(&shared, &json!({"type": "device_unpair", "deviceId": ""}), &human).unwrap();
+    assert_ne!(device_unpair["denied"], true, "{device_unpair}");
+
+    unsafe {
+        std::env::set_var("HELMR_PAIR_BIND_IP", "127.0.0.1");
+        std::env::set_var("HELMR_PAIR_DISCOVERY_PORT", "0");
+    }
+    let pair_start =
+        dispatch_as(&shared, &json!({"type": "pair_start", "ttlSecs": 2}), &human).unwrap();
+    unsafe {
+        std::env::remove_var("HELMR_PAIR_BIND_IP");
+        std::env::remove_var("HELMR_PAIR_DISCOVERY_PORT");
+    }
+    assert_eq!(pair_start["type"], "pair_status", "{pair_start}");
+    assert_eq!(pair_start["accept"]["active"], true, "{pair_start}");
+    assert_ne!(
+        pair_start["accept"]["code"], "",
+        "human pair_start must receive a live code: {pair_start}"
+    );
+    let pair_cancel = dispatch_as(&shared, &json!({"type": "pair_cancel"}), &human).unwrap();
+    assert_eq!(pair_cancel["accept"]["active"], false, "{pair_cancel}");
+    assert_eq!(pair_cancel["accept"]["status"], "cancelled", "{pair_cancel}");
+    std::thread::sleep(Duration::from_millis(150));
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn poc_runtime_mode_allowlist_and_safe_default() {
+    assert_eq!(preset_for_runtime_mode("approval-required"), "ask");
+    assert_eq!(preset_for_runtime_mode("auto-accept-edits"), "accept-edits");
+    assert_eq!(preset_for_runtime_mode("auto"), "auto");
+    assert_eq!(preset_for_runtime_mode("full-access"), "full-access");
+    assert_eq!(preset_for_runtime_mode("bogus-mode"), "ask");
+    assert_eq!(preset_for_runtime_mode(""), "ask");
+    assert_eq!(runtime_mode_for_preset("ask"), "approval-required");
+    assert_eq!(runtime_mode_for_preset("full-access"), "full-access");
+    assert_eq!(runtime_mode_for_preset("bogus-preset"), "approval-required");
+    assert_eq!(runtime_mode_for_preset(""), "approval-required");
+    for mode in ["approval-required", "auto-accept-edits", "auto", "full-access"] {
+        assert!(is_supported_runtime_mode(mode), "{mode}");
+    }
+    for mode in ["", "root", "read-only", "FULL-ACCESS", "full-access "] {
+        assert!(!is_supported_runtime_mode(mode), "{mode:?}");
+    }
+
+    let base = scratch_base("runtime-mode-allowlist");
+    let repo = init_repo(&base);
+    let shared = poc_host(&repo, &base);
+    let human = Principal::Human;
+    let invalid_create = dispatch_as(
+        &shared,
+        &json!({"type": "create_thread", "threadId": "thr-bad-mode", "title": "Bad", "runtimeMode": "root-shell"}),
+        &human,
+    )
+    .unwrap();
+    assert_eq!(invalid_create["type"], "error", "{invalid_create}");
+    assert!(
+        invalid_create["message"].as_str().unwrap_or("").contains("unsupported runtimeMode"),
+        "{invalid_create}"
+    );
+    let threads = dispatch_as(&shared, &json!({"type": "list_threads"}), &human).unwrap();
+    assert!(
+        threads["threads"].as_array().unwrap().iter().all(|thread| thread["id"] != "thr-bad-mode"),
+        "{threads}"
+    );
+
+    let created = dispatch_as(
+        &shared,
+        &json!({"type": "create_thread", "threadId": "thr-mode", "title": "Mode", "runtimeMode": "auto"}),
+        &human,
+    )
+    .unwrap();
+    assert_eq!(created["thread"]["runtimeMode"], "auto", "{created}");
+    let invalid_update = dispatch_as(
+        &shared,
+        &json!({"type": "update_thread_settings", "threadId": "thr-mode", "runtimeMode": "root-shell", "model": "should-not-apply"}),
+        &human,
+    )
+    .unwrap();
+    assert_eq!(invalid_update["type"], "error", "{invalid_update}");
+    assert_eq!(
+        shared.lock().threads[0].runtime_mode.as_deref(),
+        Some("auto"),
+        "invalid mode must not change thread"
+    );
+    assert_eq!(shared.lock().threads[0].model, None, "invalid runtimeMode update must be atomic");
+    let updated = dispatch_as(
+        &shared,
+        &json!({"type": "update_thread_settings", "threadId": "thr-mode", "runtimeMode": "approval-required"}),
+        &human,
+    )
+    .unwrap();
+    assert_eq!(updated["thread"]["runtimeMode"], "approval-required", "{updated}");
+    let invalid_send = dispatch_as(
+        &shared,
+        &json!({"type": "send", "threadId": "thr-mode", "text": "hello", "mode": "prompt", "runtimeMode": "root-shell"}),
+        &human,
+    )
+    .unwrap();
+    assert_eq!(invalid_send["ok"], false, "{invalid_send}");
+    assert!(
+        invalid_send["error"].as_str().unwrap_or("").contains("unsupported runtimeMode"),
+        "{invalid_send}"
+    );
+    let _ = fs::remove_dir_all(&base);
+
+    let base2 = scratch_base("runtime-safe-default");
+    let state2 = base2.join("state");
+    fs::create_dir_all(&state2).unwrap();
+    fs::write(state2.join("settings.json"), r#"{"runtimeMode":"root-shell"}"#).unwrap();
+    let mut opts2 = poc_options(&base2, &base2);
+    opts2.state_dir = state2;
+    let core2 = Core::new(opts2);
+    assert_eq!(core2.host_runtime_mode, "approval-required");
+    assert_eq!(core2.current_permission_preset(), "ask");
+    let _ = fs::remove_dir_all(&base2);
+}
+
+#[test]
+fn poc_default_listen_address_stays_loopback() {
+    assert_eq!(DEFAULT_ADDR, "127.0.0.1:3765");
+    let addr: std::net::SocketAddr = DEFAULT_ADDR.parse().unwrap();
+    assert!(addr.ip().is_loopback(), "{DEFAULT_ADDR} must stay loopback");
+    assert_eq!(default_host_addr(None), DEFAULT_ADDR);
+    assert_eq!(default_host_addr(Some("   ".into())), DEFAULT_ADDR);
+    assert_eq!(default_host_addr(Some("0.0.0.0:1".into())), "0.0.0.0:1");
 }
