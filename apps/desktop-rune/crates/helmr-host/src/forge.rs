@@ -136,7 +136,7 @@ pub(crate) fn selected_projects(projects: &[Project], request: &Value) -> Vec<Pr
     selected_projects_until(projects, request, Instant::now() + gitlab::FORGE_DEADLINE)
 }
 
-fn selected_projects_until(
+pub(crate) fn selected_projects_until(
     projects: &[Project],
     request: &Value,
     deadline: Instant,

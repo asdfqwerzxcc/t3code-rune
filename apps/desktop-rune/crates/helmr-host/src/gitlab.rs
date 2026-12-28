@@ -631,11 +631,13 @@ fn gitlab_remote_named_resolved(
     Ok(None)
 }
 
+#[cfg(test)]
 pub fn gitlab_remote_named_for(root: &Path) -> Result<Option<(String, GitLabRemote)>, String> {
     gitlab_remote_named_resolved(root, None).map_err(|failure| failure.message)
 }
 
 /// The project's GitLab remote (labelled, or refined by `glab auth status`), preferring `origin`.
+#[cfg(test)]
 pub fn gitlab_remote_for(root: &Path) -> Result<Option<GitLabRemote>, String> {
     Ok(gitlab_remote_named_for(root)?.map(|(_, remote)| remote))
 }
@@ -1136,12 +1138,20 @@ struct ResolvedProject {
     root: PathBuf,
 }
 
-fn resolve_projects(projects: &[Project], request: &Value) -> (Vec<ResolvedProject>, Vec<Value>) {
+fn resolve_projects(
+    projects: &[Project],
+    request: &Value,
+    deadline: Option<Instant>,
+) -> (Vec<ResolvedProject>, Vec<Value>) {
+    let selected = match deadline {
+        Some(deadline) => forge::selected_projects_until(projects, request, deadline),
+        None => forge::selected_projects(projects, request),
+    };
     let mut resolved = Vec::new();
     let mut errors = Vec::new();
-    for project in forge::selected_projects(projects, request) {
+    for project in selected {
         let root = project.root_path();
-        let (remote_name, remote) = match gitlab_remote_named_resolved(&root, None) {
+        let (remote_name, remote) = match gitlab_remote_named_resolved(&root, deadline) {
             Ok(Some((name, remote))) => (name, remote),
             Ok(None) => {
                 errors.push(json!({
@@ -1224,7 +1234,11 @@ fn explicit_target_host(request: &Value) -> Option<String> {
         .map(str::to_ascii_lowercase)
 }
 
-fn find_target(projects: &[Project], request: &Value) -> Result<(ResolvedProject, u64), Value> {
+fn find_target(
+    projects: &[Project],
+    request: &Value,
+    deadline: Option<Instant>,
+) -> Result<(ResolvedProject, u64), Value> {
     let number = requested_number(request).ok_or_else(|| {
         target_failure("invalid-request", "Missing merge request or issue number.")
     })?;
@@ -1244,16 +1258,16 @@ fn find_target(projects: &[Project], request: &Value) -> Result<(ResolvedProject
         && let Some(repo) = &wanted_repo
     {
         pool.sort_by_key(|project| {
-            !gitlab_remote_for(&project.root_path())
+            !gitlab_remote_named_resolved(&project.root_path(), deadline)
                 .ok()
                 .flatten()
-                .is_some_and(|remote| remote.project.eq_ignore_ascii_case(repo))
+                .is_some_and(|(_, remote)| remote.project.eq_ignore_ascii_case(repo))
         });
     }
     let mut last_error: Option<Value> = None;
     for project in pool {
         let root = project.root_path();
-        let (remote_name, mut remote) = match gitlab_remote_named_resolved(&root, None) {
+        let (remote_name, mut remote) = match gitlab_remote_named_resolved(&root, deadline) {
             Ok(Some(found)) => found,
             Ok(None) => {
                 last_error = Some(target_failure(
@@ -1808,7 +1822,7 @@ fn apply_list_states(
 }
 
 fn handle_pr_list(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Value {
-    let (resolved, mut errors) = resolve_projects(projects, request);
+    let (resolved, mut errors) = resolve_projects(projects, request, Some(ctx.deadline));
     let state = map_state(request.get("state").and_then(Value::as_str), "open");
     let state = match state.as_str() {
         "closed" | "merged" | "all" => state,
@@ -2412,7 +2426,7 @@ fn fetch_merge_request_stats(
 }
 
 fn handle_pr_view(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Value {
-    let (target, number) = match find_target(projects, request) {
+    let (target, number) = match find_target(projects, request, Some(ctx.deadline)) {
         Ok(found) => found,
         Err(error) => return error,
     };
@@ -2858,11 +2872,120 @@ fn fetch_commit_diff(
     accumulate_diff_pages(ctx, root, host, &page_path, start_page)
 }
 
+/// Resolves the requested commit (or the merge request head) and fetches a file's raw text.
+fn fetch_target_file_text(
+    ctx: &ForgeCtx,
+    root: &Path,
+    host: &str,
+    encoded: &str,
+    number: u64,
+    path: &str,
+    requested_commit: Option<&str>,
+) -> Result<(String, String), GlabFailure> {
+    let commit = match requested_commit.map(str::trim).filter(|commit| !commit.is_empty()) {
+        Some(commit) => commit.to_string(),
+        None => {
+            let head_path = format!("projects/{encoded}/merge_requests/{number}");
+            let raw = ctx.get(root, host, &head_path)?;
+            parse_json(&raw, "merge_request")?
+                .get("sha")
+                .and_then(Value::as_str)
+                .filter(|sha| !sha.is_empty())
+                .map(str::to_string)
+                .unwrap_or_default()
+        }
+    };
+    if commit.is_empty() {
+        return Err(GlabFailure::new(
+            "operation-failed",
+            "The merge request head commit is unavailable.",
+        ));
+    }
+    let encoded_path = encode_project_path(path);
+    let file_path = format!(
+        "projects/{encoded}/repository/files/{encoded_path}/raw?ref={}",
+        percent_encode(&commit)
+    );
+    let text = ctx.get(root, host, &file_path)?;
+    if text.len() > MAX_PR_FILE_BYTES {
+        return Err(GlabFailure::new(
+            "file-too-large",
+            &format!(
+                "The file is too large to load as read-only text ({} bytes; limit {}).",
+                text.len(),
+                MAX_PR_FILE_BYTES
+            ),
+        ));
+    }
+    if text.contains('\0') || text.contains('\u{FFFD}') {
+        return Err(GlabFailure::new(
+            "binary-file",
+            "Binary files cannot be loaded as UTF-8 text.",
+        ));
+    }
+    Ok((commit, text))
+}
+
+/// One-file patch for a withheld file loaded on demand: its text is shown as added lines so the
+/// UI's diff page can render the file the list withheld.
+fn single_file_withheld_patch(path: &str, text: &str) -> String {
+    let lines: Vec<&str> = text.lines().collect();
+    let mut patch = format!(
+        "diff --git {} {}\n",
+        quote_git_path(&format!("a/{path}")),
+        quote_git_path(&format!("b/{path}"))
+    );
+    patch.push_str("new file mode 100644\n");
+    patch.push_str("--- /dev/null\n");
+    patch.push_str(&format!("+++ {}\n", quote_git_path(&format!("b/{path}"))));
+    if !lines.is_empty() {
+        patch.push_str(&format!("@@ -0,0 +1,{} @@\n", lines.len()));
+        for line in lines {
+            patch.push('+');
+            patch.push_str(line);
+            patch.push('\n');
+        }
+    }
+    patch
+}
+
 fn handle_pr_diff(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Value {
-    let (target, number) = match find_target(projects, request) {
+    let (target, number) = match find_target(projects, request, Some(ctx.deadline)) {
         Ok(found) => found,
         Err(error) => return error,
     };
+    let requested_path =
+        request.get("path").and_then(Value::as_str).map(str::trim).filter(|path| !path.is_empty());
+    if let Some(path) = requested_path {
+        let encoded = encode_project_path(&target.remote.project);
+        let requested_commit = request.get("commit").and_then(Value::as_str);
+        let (commit, text) = match fetch_target_file_text(
+            ctx,
+            &target.root,
+            &target.remote.host,
+            &encoded,
+            number,
+            path,
+            requested_commit,
+        ) {
+            Ok(found) => found,
+            Err(error) => return failure_response(error),
+        };
+        return json!({
+            "ok": true,
+            "type": "forge_result",
+            "provider": "gitlab",
+            "projectId": target.project.id,
+            "repository": target.remote.project,
+            "host": target.remote.host,
+            "path": path,
+            "commit": commit,
+            "patch": single_file_withheld_patch(path, &text),
+            "truncated": false,
+            "withheldPaths": [],
+            "nextCursor": Value::Null,
+        });
+    }
     let start_page = match request.get("cursor").and_then(Value::as_str).map(str::trim) {
         None | Some("") => 1usize,
         Some(cursor) => match cursor.parse::<usize>() {
@@ -2910,7 +3033,7 @@ fn handle_pr_diff(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Valu
 }
 
 fn handle_pr_file_contents(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Value {
-    let (target, number) = match find_target(projects, request) {
+    let (target, number) = match find_target(projects, request, Some(ctx.deadline)) {
         Ok(found) => found,
         Err(error) => return error,
     };
@@ -2931,61 +3054,19 @@ fn handle_pr_file_contents(projects: &[Project], request: &Value, ctx: &ForgeCtx
     }
     let host = target.remote.host.clone();
     let encoded = encode_project_path(&target.remote.project);
-    let commit = match request
-        .get("commit")
-        .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|commit| !commit.is_empty())
-    {
-        Some(commit) => commit.to_string(),
-        None => {
-            let head_path = format!("projects/{encoded}/merge_requests/{number}");
-            let raw = match ctx.get(&target.root, &host, &head_path) {
-                Ok(raw) => raw,
-                Err(error) => return failure_response(error),
-            };
-            match parse_json(&raw, "merge_request") {
-                Ok(mr) => mr
-                    .get("sha")
-                    .and_then(Value::as_str)
-                    .filter(|sha| !sha.is_empty())
-                    .map(str::to_string)
-                    .unwrap_or_default(),
-                Err(error) => return failure_response(error),
-            }
-        }
-    };
-    if commit.is_empty() {
-        return failure_response(GlabFailure::new(
-            "operation-failed",
-            "The merge request head commit is unavailable.",
-        ));
-    }
-    let encoded_path = encode_project_path(path);
-    let file_path = format!(
-        "projects/{encoded}/repository/files/{encoded_path}/raw?ref={}",
-        percent_encode(&commit)
-    );
-    let text = match ctx.get(&target.root, &host, &file_path) {
-        Ok(text) => text,
+    let requested_commit = request.get("commit").and_then(Value::as_str);
+    let (commit, text) = match fetch_target_file_text(
+        ctx,
+        &target.root,
+        &host,
+        &encoded,
+        number,
+        path,
+        requested_commit,
+    ) {
+        Ok(found) => found,
         Err(error) => return failure_response(error),
     };
-    if text.len() > MAX_PR_FILE_BYTES {
-        return failure_response(GlabFailure::new(
-            "file-too-large",
-            &format!(
-                "The file is too large to load as read-only text ({} bytes; limit {}).",
-                text.len(),
-                MAX_PR_FILE_BYTES
-            ),
-        ));
-    }
-    if text.contains('\0') || text.contains('\u{FFFD}') {
-        return failure_response(GlabFailure::new(
-            "binary-file",
-            "Binary files cannot be loaded as UTF-8 text.",
-        ));
-    }
     json!({
         "ok": true,
         "type": "forge_result",
@@ -3059,7 +3140,7 @@ fn issue_involvement_params(
 }
 
 fn handle_issue_list(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Value {
-    let (resolved, mut errors) = resolve_projects(projects, request);
+    let (resolved, mut errors) = resolve_projects(projects, request, Some(ctx.deadline));
     let state = match request.get("state").and_then(Value::as_str).unwrap_or("open") {
         "closed" => "closed",
         "all" => "all",
@@ -3226,7 +3307,7 @@ fn split_paged_response(raw: &str) -> (&str, Option<Option<u64>>) {
 }
 
 fn handle_issue_detail(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Value {
-    let (target, number) = match find_target(projects, request) {
+    let (target, number) = match find_target(projects, request, Some(ctx.deadline)) {
         Ok(found) => found,
         Err(error) => return error,
     };
@@ -6058,6 +6139,67 @@ mod tests {
         );
         assert_eq!(reply["ok"], true, "{reply}");
         assert_eq!(reply["data"]["state"], "OPEN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn withheld_path_diff_serves_single_file_patch_from_file_contents() {
+        let (dir, project) =
+            gitlab_repo("withheld-path", "https://gitlab.example.com/acme/api.git");
+        let run = |_root: &Path, _host: &str, req: &GlabRequest| -> Result<String, GlabFailure> {
+            let path = req.path;
+            assert!(
+                !path.contains("/diffs") && !path.contains("/changes"),
+                "path-bearing withheld request must not refetch the MR diff: {path}"
+            );
+            if path == "projects/acme%2Fapi/repository/files/huge%20file.txt/raw?ref=abc123" {
+                return Ok("first line\nsecond line\n".to_string());
+            }
+            Err(GlabFailure::new("not-found", "no fixture"))
+        };
+        let reply = handle_with(
+            std::slice::from_ref(&project),
+            &json!({
+                "type": "github_pr_diff",
+                "projectId": "p1",
+                "host": "gitlab.example.com",
+                "repository": "acme/api",
+                "number": 3,
+                "path": "huge file.txt",
+                "commit": "abc123"
+            }),
+            &run,
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["provider"], "gitlab");
+        assert_eq!(reply["repository"], "acme/api");
+        assert_eq!(reply["truncated"], false);
+        assert_eq!(reply["withheldPaths"], json!([]));
+        assert_eq!(reply["nextCursor"], Value::Null);
+        let patch = reply["patch"].as_str().unwrap();
+        assert!(patch.contains("diff --git \"a/huge file.txt\" \"b/huge file.txt\"\n"), "{patch}");
+        assert!(patch.contains("new file mode 100644\n"), "{patch}");
+        assert!(patch.contains("--- /dev/null\n"), "{patch}");
+        assert!(patch.contains("+++ \"b/huge file.txt\"\n"), "{patch}");
+        assert!(patch.contains("@@ -0,0 +1,2 @@\n+first line\n+second line\n"), "{patch}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn inner_resolution_uses_the_outer_deadline_not_a_fresh_budget() {
+        let _auth_guard = AUTH_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        wait_for_background_auth_refresh();
+        *AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let (dir, project) =
+            gitlab_repo("outer-deadline", "https://code.deadline.test/acme/tool.git");
+        let expired = Instant::now() - Duration::from_millis(1);
+        let (resolved, errors) =
+            resolve_projects(&[project], &json!({"type": "github_pr_list"}), Some(expired));
+        assert!(resolved.is_empty());
+        assert_eq!(errors.len(), 1, "{errors:?}");
+        assert_eq!(errors[0]["reason"], "timeout");
+        assert!(errors[0]["message"].as_str().unwrap_or("").contains("time budget"));
+        *AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = None;
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

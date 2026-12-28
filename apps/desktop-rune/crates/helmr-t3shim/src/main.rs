@@ -534,8 +534,7 @@ fn handle_http(
                     return Ok(());
                 }
             };
-            let mut request = payload;
-            request["type"] = json!("github_pr_diff");
+            let request = diff_route_request(payload);
             match host.call(request) {
                 Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {
                     let page = build_pr_diff_page(&reply);
@@ -2136,6 +2135,11 @@ fn build_issues_comments(reply: &Value) -> Value {
         .cloned()
         .unwrap_or(Value::Null);
     json!({ "comments": comments, "nextCursor": next_cursor })
+}
+
+fn diff_route_request(mut payload: Value) -> Value {
+    payload["type"] = json!("github_pr_diff");
+    payload
 }
 
 fn build_pr_diff_page(reply: &Value) -> Value {
@@ -9415,6 +9419,21 @@ mod tests {
             "truncated": false
         }));
         assert_eq!(github["withheldFilesReadable"], false);
+
+        let routed = diff_route_request(json!({
+            "projectId": "p1", "host": "gitlab.example.com", "repository": "acme/api",
+            "number": 3, "path": "huge file.txt", "commit": "abc123"
+        }));
+        assert_eq!(routed["type"], "github_pr_diff");
+        assert_eq!(routed["path"], "huge file.txt");
+        assert_eq!(routed["commit"], "abc123");
+        let page = build_pr_diff_page(&json!({
+            "provider": "gitlab",
+            "patch": "diff --git \"a/huge file.txt\" \"b/huge file.txt\"\n+++ \"b/huge file.txt\"\n@@ -0,0 +1,1 @@\n+loaded line\n",
+            "truncated": false, "nextCursor": null
+        }));
+        assert_eq!(page["withheldFilesReadable"], true);
+        assert!(page["patch"].as_str().is_some_and(|patch| patch.contains("+loaded line")));
     }
 
     #[test]

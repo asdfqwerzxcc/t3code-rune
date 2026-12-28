@@ -49,7 +49,15 @@ are read-only), per the brief's dropped write-mutation scope.
   GitLab `/approvals` boolean is authoritative so a partial approval
   (`approved: false` with approvers) reports `REVIEW_REQUIRED`, not `APPROVED`
   (`gitlab::tests::partial_approval_reports_review_required`); a self-hosted GitLab URL
-  with an explicit port resolves to the same project identity in the Code/diff tab
+  Withheld GitLab files are served when the diff route receives a path-bearing request:
+  the host loads the raw file text at the requested commit and returns a single-file patch
+  the UI can render (`withheld_path_diff_serves_single_file_patch_from_file_contents`,
+  shim `diff_route_request` preserves path/commit). Forge workers only hold a shared
+  optional sender, so shutdown closes the writer channel without waiting on them
+  (`connection_output_closes_without_waiting_for_forge_worker`). Inner list/detail
+  resolution receives the outer operation deadline instead of a fresh budget
+  (`inner_resolution_uses_the_outer_deadline_not_a_fresh_budget`).
+  A self-hosted GitLab URL with an explicit port resolves to the same project identity in the Code/diff tab
   (`reference::tests::resolves_a_self_hosted_gitlab_url_with_an_explicit_port`);
   a port-bearing URL still falls back to a portless identity for older/non-GitLab
   hosts (`reference::tests::port_bearing_url_falls_back_to_a_portless_identity`).
@@ -132,8 +140,8 @@ Run from `apps/desktop-rune` with `cargo +1.99.1-x86_64-pc-windows-gnu`:
 - `cargo fmt --all -- --check`
 - `cargo clippy --locked -p helmr-host -p helmr-t3shim -p t3-composer-menus --all-targets --no-deps`
 
-Test counts after the twelfth gate-review fixes: helmr-host 151 passed, helmr-t3shim
-46 passed, t3-composer-menus 24 passed; t3-pr-code 15 passed in the prior run and was
+Test counts after the thirteenth gate-review fixes: helmr-host 154 passed, helmr-t3shim
+46 passed; t3-composer-menus 24 passed and t3-pr-code 15 passed in prior runs and were
 unchanged this round.
 
 ## Unverified / not tested

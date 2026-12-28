@@ -3480,6 +3480,14 @@ impl Drop for ForgePermit<'_> {
 
 static FORGE_READ_GATE: ForgeGate = ForgeGate::new();
 
+type ClientOut = Arc<Mutex<Option<mpsc::Sender<String>>>>;
+
+fn send_client(out: &ClientOut, line: String) {
+    if let Some(tx) = out.lock().unwrap_or_else(std::sync::PoisonError::into_inner).as_ref() {
+        let _ = tx.send(line);
+    }
+}
+
 fn forge_read_permit() -> ForgePermit<'static> {
     FORGE_READ_GATE.acquire()
 }
@@ -3501,6 +3509,7 @@ fn handle_client(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> 
     let _ = stream.set_nodelay(true);
     let mut writer = stream.try_clone()?;
     let (tx, rx) = mpsc::channel::<String>();
+    let out: ClientOut = Arc::new(Mutex::new(Some(tx.clone())));
     let client_id = {
         let mut core = shared.lock();
         let client_id = core.next_client_id;
@@ -3510,6 +3519,7 @@ fn handle_client(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> 
         let _ = tx.send(hello.to_string());
         client_id
     };
+    drop(tx);
     let write_thread = std::thread::spawn(move || {
         while let Ok(line) = rx.recv() {
             let value: Value = serde_json::from_str(&line).unwrap_or(Value::Null);
@@ -3534,7 +3544,7 @@ fn handle_client(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> 
             Err(error) => {
                 let error_line =
                     json!({ "type": "error", "message": format!("invalid JSON: {error}") });
-                let _ = tx.send(error_line.to_string());
+                send_client(&out, error_line.to_string());
                 continue;
             }
         };
@@ -3542,17 +3552,18 @@ fn handle_client(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> 
         if is_forge_read(kind) {
             // Forge reads wait on an external CLI; run them beside the connection loop so a slow
             // GitLab call never blocks unrelated RPCs (local git_status, terminals) on this client.
+            // Workers hold only the shared output handle, so a shutdown never waits on them.
             let shared = Arc::clone(&shared);
-            let tx = tx.clone();
+            let out = Arc::clone(&out);
             let request = request.clone();
             std::thread::spawn(move || {
                 let _permit = forge_read_permit();
                 if let Some(response) = dispatch(&shared, &request) {
-                    let _ = tx.send(response.to_string());
+                    send_client(&out, response.to_string());
                 }
             });
         } else if let Some(response) = dispatch(&shared, &request) {
-            let _ = tx.send(response.to_string());
+            send_client(&out, response.to_string());
         }
         if kind == "shutdown" {
             shutdown = true;
@@ -3563,7 +3574,7 @@ fn handle_client(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> 
         let mut core = shared.lock();
         core.clients.retain(|client| client.id != client_id);
     }
-    drop(tx);
+    out.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
     let _ = write_thread.join();
     if shutdown {
         // Let the ack leave the writer thread before the process goes away.
@@ -6453,5 +6464,23 @@ mod tests {
             "all permits released"
         );
         let _permit = forge_read_permit();
+    }
+
+    #[test]
+    fn connection_output_closes_without_waiting_for_forge_worker() {
+        let (tx, rx) = mpsc::channel::<String>();
+        let out: ClientOut = Arc::new(Mutex::new(Some(tx)));
+        let worker_out = Arc::clone(&out);
+        let (release, wait) = mpsc::channel::<()>();
+        let worker = std::thread::spawn(move || {
+            wait.recv().unwrap();
+            send_client(&worker_out, "late".to_string());
+        });
+        out.lock().unwrap_or_else(std::sync::PoisonError::into_inner).take();
+        let writer = std::thread::spawn(move || rx.recv());
+        let result = writer.join().unwrap();
+        assert!(result.is_err(), "channel closes while an in-flight worker still runs");
+        release.send(()).unwrap();
+        worker.join().unwrap();
     }
 }
