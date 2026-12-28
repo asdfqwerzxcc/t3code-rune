@@ -3673,4 +3673,51 @@ mod tests {
         requester.shutdown();
         let _ = std::fs::remove_dir_all(dir);
     }
+
+    fn assert_user_only(path: &Path) {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let meta = std::fs::metadata(path).unwrap();
+            let mode = meta.permissions().mode() & 0o777;
+            let expected = if meta.is_dir() { 0o700 } else { 0o600 };
+            assert_eq!(mode, expected, "{} must be user-only: {:o}", path.display(), mode);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            let output = std::process::Command::new("icacls")
+                .arg(path)
+                .creation_flags(0x0800_0000)
+                .output()
+                .expect("icacls");
+            let text = String::from_utf8_lossy(&output.stdout).to_string();
+            assert!(output.status.success(), "icacls failed for {}: {text}", path.display());
+            let aces: Vec<&str> = text.lines().filter(|line| line.contains(":(")).collect();
+            assert_eq!(aces.len(), 1, "{} must have one user ACE: {text}", path.display());
+            assert!(!aces[0].contains("(I)"), "{} must not inherit ACEs: {text}", path.display());
+            assert!(aces[0].contains("(F)"), "{} must grant full control: {text}", path.display());
+        }
+        #[cfg(not(any(unix, windows)))]
+        let _ = path;
+    }
+
+    #[test]
+    fn identity_and_paired_files_are_user_only() {
+        let dir = temp_dir("perms");
+        let pairing = DevicePairing::new_with_bind(&dir, Some(Ipv4Addr::LOCALHOST));
+        {
+            let state = pairing.inner.state();
+            pairing.inner.persist_devices_locked(&state);
+        }
+        let identity = dir.join(IDENTITY_FILE);
+        let paired = dir.join(PAIRED_FILE);
+        assert!(identity.exists(), "identity file missing");
+        assert!(paired.exists(), "paired file missing");
+        assert_user_only(&dir);
+        assert_user_only(&identity);
+        assert_user_only(&paired);
+        pairing.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
 }

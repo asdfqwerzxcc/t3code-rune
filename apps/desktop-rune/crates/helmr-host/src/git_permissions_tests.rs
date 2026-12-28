@@ -2681,3 +2681,103 @@ fn poc_bot_create_thread_cannot_read_existing_or_force_full_access() {
     assert_eq!(bot_safe["thread"]["id"], "thr-bot-safe", "{bot_safe}");
     let _ = fs::remove_dir_all(&base);
 }
+const PAIR_HUMAN_ONLY_RPCS: [&str; 8] = [
+    "pair_status",
+    "pair_start",
+    "pair_cancel",
+    "pair_connect",
+    "pair_approve",
+    "pair_reject",
+    "pair_discover",
+    "device_unpair",
+];
+
+fn pair_rpc_request(kind: &str, id: u64) -> Value {
+    match kind {
+        "pair_start" => json!({ "id": id, "type": kind, "ttlSecs": 30 }),
+        "pair_connect" => {
+            json!({ "id": id, "type": kind, "address": "127.0.0.1:1", "code": "123456" })
+        }
+        "pair_discover" => json!({ "id": id, "type": kind, "timeoutMs": 250 }),
+        "device_unpair" => json!({ "id": id, "type": kind, "deviceId": "dev-any" }),
+        _ => json!({ "id": id, "type": kind }),
+    }
+}
+
+#[test]
+fn poc_pair_rpcs_fail_closed_for_anonymous_and_bot() {
+    let base = scratch_base("pair-authz");
+    let repo = init_repo(&base);
+    let shared = poc_host(&repo, &base);
+    for principal in [Principal::Anonymous, bot("dori-bot")] {
+        for (index, kind) in PAIR_HUMAN_ONLY_RPCS.iter().enumerate() {
+            let request = pair_rpc_request(kind, index as u64 + 1);
+            let reply = dispatch_as(&shared, &request, &principal).unwrap();
+            assert_eq!(reply["denied"], json!(true), "{principal:?} {kind} -> {reply}");
+            assert_eq!(reply["reason"], json!("human_required"), "{kind} -> {reply}");
+            assert_eq!(reply["type"], json!("permission_denied"), "{kind} -> {reply}");
+            assert_eq!(reply["id"], request["id"], "{kind} -> {reply}");
+            assert!(!reply.to_string().contains("\"code\""), "{kind} leaked a code: {reply}");
+        }
+    }
+    let status =
+        dispatch_as(&shared, &json!({ "id": 99, "type": "pair_status" }), &Principal::Human)
+            .unwrap();
+    assert!(status["accept"].is_null(), "denied pair_start must not open a window: {status}");
+    shared.lock().pairing.shutdown();
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn poc_pair_status_exposes_live_code_only_to_human() {
+    let base = scratch_base("pair-human");
+    let repo = init_repo(&base);
+    let shared = poc_host(&repo, &base);
+    let started = dispatch_as(
+        &shared,
+        &json!({ "id": 1, "type": "pair_start", "ttlSecs": 30 }),
+        &Principal::Human,
+    )
+    .unwrap();
+    let code = started["accept"]["code"].as_str().unwrap_or("").to_string();
+    assert_eq!(code.len(), 6, "human pair_start must return a live 6-digit code: {started}");
+    let human_status =
+        dispatch_as(&shared, &json!({ "id": 2, "type": "pair_status" }), &Principal::Human)
+            .unwrap();
+    assert_eq!(human_status["accept"]["code"], json!(code), "{human_status}");
+    for principal in [Principal::Anonymous, bot("dori-bot")] {
+        let denied =
+            dispatch_as(&shared, &json!({ "id": 3, "type": "pair_status" }), &principal).unwrap();
+        assert_eq!(denied["denied"], json!(true), "{principal:?} -> {denied}");
+        assert!(
+            !denied.to_string().contains(&code),
+            "non-human must not see the live code: {denied}"
+        );
+        assert!(
+            !denied.to_string().contains("\"code\""),
+            "non-human reply must not carry code: {denied}"
+        );
+    }
+    let approve =
+        dispatch_as(&shared, &json!({ "id": 4, "type": "pair_approve" }), &Principal::Human)
+            .unwrap();
+    assert_eq!(approve["type"], json!("pair_status"), "human approve allowed: {approve}");
+    let reject =
+        dispatch_as(&shared, &json!({ "id": 5, "type": "pair_reject" }), &Principal::Human)
+            .unwrap();
+    assert_eq!(reject["type"], json!("pair_status"), "human reject allowed: {reject}");
+    let cancelled =
+        dispatch_as(&shared, &json!({ "id": 6, "type": "pair_cancel" }), &Principal::Human)
+            .unwrap();
+    assert_eq!(cancelled["accept"]["status"], json!("cancelled"), "{cancelled}");
+    assert_eq!(cancelled["accept"]["code"], json!(""), "{cancelled}");
+    let unpair = dispatch_as(
+        &shared,
+        &json!({ "id": 7, "type": "device_unpair", "deviceId": "" }),
+        &Principal::Human,
+    )
+    .unwrap();
+    assert_eq!(unpair["type"], json!("devices_status"), "{unpair}");
+    shared.lock().pairing.shutdown();
+    let _ = fs::remove_dir_all(&base);
+}
