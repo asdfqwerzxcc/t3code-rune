@@ -1257,3 +1257,152 @@ fn poc_auth_failures_are_rate_limited() {
     assert_eq!(head(&repo), before);
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn poc_grant_binds_same_repo_for_subdirectory_workspace() {
+    let base = scratch_base("subdir-grant");
+    let outer = init_repo(&base);
+    let subdir = outer.join("sub");
+    fs::create_dir_all(&subdir).unwrap();
+    fs::write(subdir.join("data.txt"), "one\n").unwrap();
+    git_support::run_git(&outer, &["add", "-A"], false).unwrap();
+    git_support::run_git(&outer, &["commit", "-m", "sub initial", "--no-verify"], false).unwrap();
+    let before = head(&outer);
+    fs::write(subdir.join("data.txt"), "two\n").unwrap();
+    let shared = Arc::new(Shared::new(poc_options(&subdir, &base)));
+    let cwd = subdir.display().to_string();
+
+    let grant = grant_commit(&shared, &cwd, "dori-bot");
+    assert_eq!(grant["ok"], true, "{grant}");
+    assert_eq!(grant["repo"], git_permissions::canonical_repo(&outer), "{grant}");
+    let approval_id = grant["approvalId"].as_str().expect("approval id");
+    let committed = dispatch_as(
+        &shared,
+        &json!({
+            "type": "git_run_action",
+            "cwd": cwd,
+            "action": "commit",
+            "commitMessage": "subdir workspace commit",
+            "approvalId": approval_id
+        }),
+        &bot("dori-bot"),
+    )
+    .unwrap();
+    assert_eq!(committed["ok"], true, "{committed}");
+    assert_ne!(head(&outer), before);
+    let files = git_support::git_ok(&outer, &["show", "--name-only", "--format=", "HEAD"]).unwrap();
+    assert!(files.contains("sub/data.txt"), "{files}");
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn poc_grant_can_target_nested_repo_via_thread_and_cwd() {
+    let base = scratch_base("nested-grant");
+    let root = init_repo(&base);
+    let nested = init_named_repo(&root.join("nested"));
+    let root_before = head(&root);
+    let nested_before = head(&nested);
+    fs::write(nested.join("README.md"), "nested grant\n").unwrap();
+    let shared = poc_host(&root, &base);
+    let thread =
+        dispatch(&shared, &json!({"type": "create_thread", "title": "Nested thread"})).unwrap();
+    let thread_id = thread["thread"]["id"].as_str().expect("thread id").to_string();
+    let nested_cwd = nested.display().to_string();
+
+    let grant = dispatch_as(
+        &shared,
+        &json!({
+            "type": "git_approval_grant",
+            "threadId": thread_id,
+            "cwd": nested_cwd,
+            "grantee": "dori-bot",
+            "action": "commit"
+        }),
+        &Principal::Human,
+    )
+    .unwrap();
+    assert_eq!(grant["ok"], true, "{grant}");
+    assert_eq!(grant["repo"], git_permissions::canonical_repo(&nested), "{grant}");
+    let approval_id = grant["approvalId"].as_str().expect("approval id");
+    let committed = dispatch_as(
+        &shared,
+        &json!({
+            "type": "git_run_action",
+            "threadId": thread_id,
+            "cwd": nested_cwd,
+            "action": "commit",
+            "commitMessage": "nested approved commit",
+            "approvalId": approval_id
+        }),
+        &bot("dori-bot"),
+    )
+    .unwrap();
+    assert_eq!(committed["ok"], true, "{committed}");
+    assert_ne!(head(&nested), nested_before);
+    assert_eq!(head(&root), root_before);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn poc_worktree_removal_requires_human_principal() {
+    let base = scratch_base("worktree-delete");
+    let repo = init_repo(&base);
+    let shared = poc_host(&repo, &base);
+
+    let created = dispatch_as(
+        &shared,
+        &json!({
+            "type": "create_thread",
+            "title": "Human worktree",
+            "workspaceStrategy": {"type": "worktree", "branch": "probe-delete-branch"}
+        }),
+        &Principal::Human,
+    )
+    .unwrap();
+    assert_eq!(created["type"], "thread", "{created}");
+    let thread_id = created["thread"]["id"].as_str().expect("thread id").to_string();
+    let worktree_path =
+        created["thread"]["worktreePath"].as_str().expect("worktree path").to_string();
+    assert!(Path::new(&worktree_path).exists());
+    assert!(branch_exists(&repo, "probe-delete-branch"));
+
+    let bot_delete = dispatch_as(
+        &shared,
+        &json!({"type": "delete_thread", "threadId": thread_id}),
+        &bot("dori-bot"),
+    )
+    .unwrap();
+    assert_eq!(bot_delete["ok"], false, "{bot_delete}");
+    assert_eq!(bot_delete["reason"], "approval_required", "{bot_delete}");
+    assert!(Path::new(&worktree_path).exists());
+    assert!(branch_exists(&repo, "probe-delete-branch"));
+
+    let anon_delete = dispatch_as(
+        &shared,
+        &json!({"type": "delete_thread", "threadId": thread_id}),
+        &Principal::Anonymous,
+    )
+    .unwrap();
+    assert_eq!(anon_delete["ok"], false, "{anon_delete}");
+    assert_eq!(anon_delete["reason"], "approval_required", "{anon_delete}");
+
+    let bot_project_delete = dispatch_as(
+        &shared,
+        &json!({"type": "project_delete", "projectId": "helmr-project", "force": true}),
+        &bot("dori-bot"),
+    )
+    .unwrap();
+    assert_eq!(bot_project_delete["ok"], false, "{bot_project_delete}");
+    assert_eq!(bot_project_delete["reason"], "approval_required", "{bot_project_delete}");
+    assert!(Path::new(&worktree_path).exists());
+
+    let human_delete = dispatch_as(
+        &shared,
+        &json!({"type": "delete_thread", "threadId": thread_id}),
+        &Principal::Human,
+    )
+    .unwrap();
+    assert_eq!(human_delete["type"], "thread_deleted", "{human_delete}");
+    assert!(!Path::new(&worktree_path).exists());
+    let _ = fs::remove_dir_all(&base);
+}

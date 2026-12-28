@@ -93,6 +93,13 @@ fn print_help() {
     );
 }
 
+fn scrub_host_token_env() {
+    unsafe {
+        std::env::remove_var("HELMR_HOST_HUMAN_TOKEN");
+        std::env::remove_var("HELMR_HOST_BOT_TOKENS");
+    }
+}
+
 fn parse_bot_token(spec: &str) -> Result<(String, String), String> {
     let Some((actor, token)) = spec.split_once('=') else {
         return Err("bot token expects <actor>=<token>".into());
@@ -1364,6 +1371,8 @@ impl Core {
             "PI_MODEL",
             "PI_REASONING_LEVEL",
             "OMO_BROWSER_ENGINE",
+            "HELMR_HOST_HUMAN_TOKEN",
+            "HELMR_HOST_BOT_TOKENS",
         ] {
             command.env_remove(name);
         }
@@ -2121,6 +2130,8 @@ impl Core {
             "PI_MODEL",
             "PI_REASONING_LEVEL",
             "OMO_BROWSER_ENGINE",
+            "HELMR_HOST_HUMAN_TOKEN",
+            "HELMR_HOST_BOT_TOKENS",
         ] {
             command.env_remove(name);
         }
@@ -4197,6 +4208,22 @@ fn dispatch_until_as(
                         .filter(|thread| thread.project_id.as_deref() == Some(project_id))
                         .map(|thread| thread.id.clone())
                         .collect();
+                    if !principal.is_human()
+                        && core.threads.iter().any(|thread| {
+                            thread.project_id.as_deref() == Some(project_id)
+                                && thread.worktree_path.is_some()
+                        })
+                    {
+                        return Some(json!({
+                            "id": request.get("id").cloned().unwrap_or(Value::Null),
+                            "type": "git_permission_denied",
+                            "ok": false,
+                            "denied": true,
+                            "phase": "permission",
+                            "reason": "approval_required",
+                            "message": "Deleting a project with worktrees requires the local human owner."
+                        }));
+                    }
                     if core.threads.iter().any(|thread| {
                         thread.project_id.as_deref() == Some(project_id) && thread.running
                     }) {
@@ -4839,8 +4866,24 @@ fn dispatch_until_as(
                 Ok(root) => root,
                 Err(error) => return Some(error),
             };
+            let cwd = match git_support::workspace_cwd(&root, request) {
+                Ok(cwd) => cwd,
+                Err(message) => {
+                    let mut response = json!({
+                        "ok": false,
+                        "type": "git_approval_grant",
+                        "denied": true,
+                        "reason": "invalid_cwd",
+                        "message": message,
+                    });
+                    if let Some(id) = request.get("id") {
+                        response["id"] = id.clone();
+                    }
+                    return Some(response);
+                }
+            };
             let state_dir = shared.lock().opts.state_dir.clone();
-            let repo = git_permissions::canonical_repo(&root);
+            let repo = git_permissions::canonical_repo(&git_support::repo_root(&cwd));
             git_permissions::grant(&state_dir, principal, request, &repo)
         }
         "github_pr_list"
@@ -5225,6 +5268,17 @@ fn dispatch_until_as(
                     "message": format!("unknown thread: {thread_id}"),
                 }));
             };
+            if core.threads[index].worktree_path.is_some() && !principal.is_human() {
+                return Some(json!({
+                    "id": request.get("id").cloned().unwrap_or(Value::Null),
+                    "type": "git_permission_denied",
+                    "ok": false,
+                    "denied": true,
+                    "phase": "permission",
+                    "reason": "approval_required",
+                    "message": "Removing a thread worktree requires the local human owner."
+                }));
+            }
             if core.threads[index].running {
                 json!({ "type": "error", "message": "cannot delete a running thread" })
             } else {
@@ -5404,6 +5458,7 @@ fn main() {
             std::process::exit(2);
         }
     };
+    scrub_host_token_env();
     if let Err(error) = std::fs::create_dir_all(&opts.state_dir) {
         eprintln!("helmr-host: cannot create state dir {}: {error}", opts.state_dir.display());
         std::process::exit(1);
@@ -7003,5 +7058,27 @@ mod tests {
             !response["message"].as_str().unwrap_or("").contains("unknown request type"),
             "{response}"
         );
+    }
+
+    #[test]
+    fn host_credentials_are_removed_from_process_env_before_children_spawn() {
+        unsafe {
+            std::env::set_var("HELMR_HOST_HUMAN_TOKEN", "human-env-secret");
+            std::env::set_var("HELMR_HOST_BOT_TOKENS", "dori-bot=bot-env-secret");
+        }
+        scrub_host_token_env();
+        assert!(std::env::var_os("HELMR_HOST_HUMAN_TOKEN").is_none());
+        assert!(std::env::var_os("HELMR_HOST_BOT_TOKENS").is_none());
+        let output = if cfg!(windows) {
+            Command::new("cmd").args(["/C", "set"]).output()
+        } else {
+            Command::new("sh").args(["-c", "env"]).output()
+        }
+        .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(!text.contains("HELMR_HOST_HUMAN_TOKEN"), "child inherited human token");
+        assert!(!text.contains("HELMR_HOST_BOT_TOKENS"), "child inherited bot token");
+        assert!(!text.contains("human-env-secret"));
+        assert!(!text.contains("bot-env-secret"));
     }
 }

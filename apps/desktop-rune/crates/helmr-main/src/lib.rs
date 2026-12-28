@@ -152,8 +152,10 @@ pub fn launch() -> Result<(), String> {
     std::fs::create_dir_all(&host_dir)
         .map_err(|error| format!("cannot create HelmR host dir {}: {error}", host_dir.display()))?;
 
-    let host_token = env_nonempty("HELMR_HOST_TOKEN").unwrap_or_else(random_token);
-    let host_addr = match env_nonempty("HELMR_HOST_ADDR") {
+    let host_addr_override = env_nonempty("HELMR_HOST_ADDR");
+    let host_token =
+        resolve_host_token(host_addr_override.as_deref(), env_nonempty("HELMR_HOST_TOKEN"))?;
+    let host_addr = match host_addr_override {
         Some(addr) => addr,
         None => {
             let host_file = host_dir.join("host.json");
@@ -166,7 +168,10 @@ pub fn launch() -> Result<(), String> {
 
     let shim_addr = env_nonempty("HELMR_SHIM_ADDR")
         .unwrap_or_else(|| format!("127.0.0.1:{}", free_port().unwrap_or(0)));
-    let token = env_nonempty("HELMR_T3_TOKEN").unwrap_or_else(random_token);
+    let token = match env_nonempty("HELMR_T3_TOKEN") {
+        Some(token) => token,
+        None => random_token()?,
+    };
     spawn_shim(&state_dir, &host_addr, &shim_addr, &token, &host_token)?;
     wait_for_tcp(&shim_addr)?;
 
@@ -325,14 +330,35 @@ fn now_ms() -> u128 {
         .as_millis()
 }
 
-fn random_token() -> String {
+fn resolve_host_token(attach: Option<&str>, explicit: Option<String>) -> Result<String, String> {
+    let explicit = explicit.map(|value| value.trim().to_string()).filter(|value| !value.is_empty());
+    if attach.is_some() {
+        return explicit.ok_or_else(|| {
+            "HELMR_HOST_ADDR attach requires an explicit HELMR_HOST_TOKEN for the existing host"
+                .to_string()
+        });
+    }
+    match explicit {
+        Some(token) => Ok(token),
+        None => random_token(),
+    }
+}
+
+fn random_token() -> Result<String, String> {
+    random_token_from(fill_random)
+}
+
+fn random_token_from(fill: impl FnOnce(&mut [u8]) -> Result<(), String>) -> Result<String, String> {
     let mut bytes = [0u8; 32];
-    fill_random(&mut bytes);
-    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+    fill(&mut bytes)?;
+    if bytes.iter().all(|byte| *byte == 0) {
+        return Err("random source returned all-zero bytes".into());
+    }
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 #[cfg(windows)]
-fn fill_random(bytes: &mut [u8]) {
+fn fill_random(bytes: &mut [u8]) -> Result<(), String> {
     #[link(name = "bcrypt")]
     unsafe extern "system" {
         fn BCryptGenRandom(
@@ -343,22 +369,26 @@ fn fill_random(bytes: &mut [u8]) {
         ) -> i32;
     }
     const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 2;
-    unsafe {
-        let _ = BCryptGenRandom(
+    let status = unsafe {
+        BCryptGenRandom(
             std::ptr::null_mut(),
             bytes.as_mut_ptr(),
             bytes.len() as u32,
             BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-        );
+        )
+    };
+    if status != 0 {
+        return Err(format!("BCryptGenRandom failed with status {status:#x}"));
     }
+    Ok(())
 }
 
 #[cfg(unix)]
-fn fill_random(bytes: &mut [u8]) {
+fn fill_random(bytes: &mut [u8]) -> Result<(), String> {
     use std::io::Read;
-    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
-        let _ = file.read_exact(bytes);
-    }
+    let mut file = std::fs::File::open("/dev/urandom")
+        .map_err(|error| format!("cannot open /dev/urandom: {error}"))?;
+    file.read_exact(bytes).map_err(|error| format!("cannot read /dev/urandom: {error}"))
 }
 
 fn stop_children() {
@@ -407,6 +437,28 @@ mod tests {
         for value in ["", "0", "false", "no", "off", "other"] {
             assert!(!truthy_value(value), "{value}");
         }
+    }
+
+    #[test]
+    fn attach_requires_an_explicit_host_token() {
+        assert!(resolve_host_token(Some("127.0.0.1:1"), None).is_err());
+        assert!(resolve_host_token(Some("127.0.0.1:1"), Some("  ".into())).is_err());
+        assert_eq!(resolve_host_token(Some("127.0.0.1:1"), Some(" tok ".into())).unwrap(), "tok");
+        let spawned = resolve_host_token(None, None).unwrap();
+        assert_eq!(spawned.len(), 64);
+        assert!(spawned.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn rng_failure_is_an_error_not_a_zero_token() {
+        assert!(random_token_from(|_| Err("rng failed".into())).is_err());
+        assert!(
+            random_token_from(|bytes| {
+                bytes.fill(0);
+                Ok(())
+            })
+            .is_err()
+        );
     }
 
     #[test]

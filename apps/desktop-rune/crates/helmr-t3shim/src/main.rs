@@ -36,19 +36,23 @@ fn print_help() {
     println!(
         "helmr-t3shim — T3-RPC compatible localhost adapter for helmr-host\n\n\
          USAGE:\n  helmr-t3shim --host-addr 127.0.0.1:PORT [--addr 127.0.0.1:PORT] [--token TOKEN] [--exit-on-stdin-eof]\n\n\
-         OPTIONS:\n  --host-addr ADDR       helmr-host TCP JSONL address (required)\n  --addr ADDR            localhost address to serve HTTP + WebSocket (default 127.0.0.1:0)\n  --token TOKEN          bearer/ticket token accepted by the adapter (default HELMR_T3_TOKEN or helmr-token)\n  --exit-on-stdin-eof    exit when stdin closes (app shutdown)\n  -h, --help             show this help\n\n\
-         ENV:\n  HELMR_T3_TOKEN         default adapter token\n  HELMR_HOST_TOKEN       host connection token (human owner role)"
+         OPTIONS:\n  --host-addr ADDR       helmr-host TCP JSONL address (required)\n  --addr ADDR            localhost address to serve HTTP + WebSocket (default 127.0.0.1:0)\n  --token TOKEN          bearer/ticket token accepted by the adapter (required; or HELMR_T3_TOKEN)\n  --exit-on-stdin-eof    exit when stdin closes (app shutdown)\n  -h, --help             show this help\n\n\
+         ENV:\n  HELMR_T3_TOKEN         adapter token (required when --token is absent)\n  HELMR_HOST_TOKEN       host connection token (human owner role)"
     );
+}
+
+fn resolve_adapter_token(flag: Option<String>, env: Option<String>) -> Result<String, String> {
+    let candidate =
+        flag.or(env).map(|value| value.trim().to_string()).filter(|value| !value.is_empty());
+    candidate
+        .ok_or_else(|| "an adapter token is required via --token or HELMR_T3_TOKEN".to_string())
 }
 
 fn parse_args() -> Result<Opts, String> {
     let mut opts = Opts {
         addr: "127.0.0.1:0".into(),
         host_addr: String::new(),
-        token: std::env::var("HELMR_T3_TOKEN")
-            .ok()
-            .filter(|value| !value.is_empty())
-            .unwrap_or_else(|| "helmr-token".into()),
+        token: String::new(),
         host_token: std::env::var("HELMR_HOST_TOKEN").ok().filter(|value| !value.is_empty()),
         exit_on_stdin_eof: false,
     };
@@ -69,6 +73,8 @@ fn parse_args() -> Result<Opts, String> {
     if opts.host_addr.trim().is_empty() {
         return Err("--host-addr is required".into());
     }
+    let flag = if opts.token.trim().is_empty() { None } else { Some(opts.token) };
+    opts.token = resolve_adapter_token(flag, std::env::var("HELMR_T3_TOKEN").ok())?;
     Ok(opts)
 }
 
@@ -111,6 +117,23 @@ fn run(opts: Opts) -> Result<(), String> {
             .write_all(format!("{auth}\n").as_bytes())
             .and_then(|_| (&host_stream).flush())
             .map_err(|error| format!("could not authenticate with helmr-host: {error}"))?;
+        let _ = host_stream.set_read_timeout(Some(Duration::from_secs(10)));
+        let mut reply_line = String::new();
+        reader
+            .read_line(&mut reply_line)
+            .map_err(|error| format!("could not read helmr-host auth reply: {error}"))?;
+        let _ = host_stream.set_read_timeout(None);
+        let reply: Value = serde_json::from_str(reply_line.trim())
+            .map_err(|error| format!("invalid helmr-host auth reply: {error}"))?;
+        let ok = reply.get("type").and_then(Value::as_str) == Some("authenticated")
+            && reply.get("ok").and_then(Value::as_bool) == Some(true);
+        if !ok {
+            let reason = reply
+                .get("error")
+                .and_then(Value::as_str)
+                .unwrap_or("host did not authenticate the shim token");
+            return Err(format!("helmr-host rejected the host token: {reason}"));
+        }
     }
     let host = Arc::new(Host::new(&host_stream)?);
     let state = Arc::new(Mutex::new(ShimState::new(&hello, &opts.token)));
@@ -319,14 +342,24 @@ fn query_param(query: &str, name: &str) -> Option<String> {
     })
 }
 
-fn random_hex(bytes: usize) -> String {
+fn random_hex(bytes: usize) -> Result<String, String> {
+    random_hex_from(bytes, fill_random)
+}
+
+fn random_hex_from(
+    bytes: usize,
+    fill: impl FnOnce(&mut [u8]) -> Result<(), String>,
+) -> Result<String, String> {
     let mut buf = vec![0u8; bytes];
-    fill_random(&mut buf);
-    buf.iter().map(|byte| format!("{byte:02x}")).collect()
+    fill(&mut buf)?;
+    if buf.iter().all(|byte| *byte == 0) {
+        return Err("random source returned all-zero bytes".into());
+    }
+    Ok(buf.iter().map(|byte| format!("{byte:02x}")).collect())
 }
 
 #[cfg(windows)]
-fn fill_random(bytes: &mut [u8]) {
+fn fill_random(bytes: &mut [u8]) -> Result<(), String> {
     #[link(name = "bcrypt")]
     unsafe extern "system" {
         fn BCryptGenRandom(
@@ -337,22 +370,26 @@ fn fill_random(bytes: &mut [u8]) {
         ) -> i32;
     }
     const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 2;
-    unsafe {
-        let _ = BCryptGenRandom(
+    let status = unsafe {
+        BCryptGenRandom(
             std::ptr::null_mut(),
             bytes.as_mut_ptr(),
             bytes.len() as u32,
             BCRYPT_USE_SYSTEM_PREFERRED_RNG,
-        );
+        )
+    };
+    if status != 0 {
+        return Err(format!("BCryptGenRandom failed with status {status:#x}"));
     }
+    Ok(())
 }
 
 #[cfg(unix)]
-fn fill_random(bytes: &mut [u8]) {
+fn fill_random(bytes: &mut [u8]) -> Result<(), String> {
     use std::io::Read;
-    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
-        let _ = file.read_exact(bytes);
-    }
+    let mut file = std::fs::File::open("/dev/urandom")
+        .map_err(|error| format!("cannot open /dev/urandom: {error}"))?;
+    file.read_exact(bytes).map_err(|error| format!("cannot read /dev/urandom: {error}"))
 }
 
 fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -590,7 +627,17 @@ fn handle_http(
                 );
                 return Ok(());
             }
-            let ticket = random_hex(32);
+            let ticket = match random_hex(32) {
+                Ok(ticket) => ticket,
+                Err(error) => {
+                    respond_json(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        &json!({"reason": "rng_unavailable", "message": error}),
+                    );
+                    return Ok(());
+                }
+            };
             {
                 let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
                 let now = now_ms();
@@ -10013,5 +10060,59 @@ mod tests {
         let reused = exchange(shim_addr, &ws_request(ticket));
         assert!(reused.starts_with("HTTP/1.1 401"), "one-time ticket must be consumed: {reused}");
         assert!(captured.lock().unwrap().is_empty(), "auth handshake must not call host");
+    }
+
+    #[test]
+    fn shim_requires_adapter_token_and_verifies_host_auth_reply() {
+        assert!(resolve_adapter_token(None, None).is_err());
+        assert!(resolve_adapter_token(Some("  ".into()), Some(String::new())).is_err());
+        assert_eq!(resolve_adapter_token(None, Some(" envtok ".into())).unwrap(), "envtok");
+        assert_eq!(
+            resolve_adapter_token(Some("flagtok".into()), Some("envtok".into())).unwrap(),
+            "flagtok"
+        );
+        assert!(random_hex(32).unwrap().len() == 64);
+        assert!(random_hex_from(32, |_| Err("rng failed".into())).is_err());
+        assert!(
+            random_hex_from(32, |bytes| {
+                bytes.fill(0);
+                Ok(())
+            })
+            .is_err()
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let hello = json!({
+                "type": "hello",
+                "project": { "name": "w", "root": "." },
+                "model": "m", "engine": "omo", "threads": []
+            });
+            let _ = stream.write_all(format!("{hello}\n").as_bytes());
+            let _ = stream.flush();
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            let request: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+            let reply = json!({
+                "type": "authenticated",
+                "ok": false,
+                "error": "invalid token",
+                "id": request.get("id").cloned().unwrap_or(Value::Null)
+            });
+            let _ = stream.write_all(format!("{reply}\n").as_bytes());
+            let _ = stream.flush();
+        });
+        let opts = Opts {
+            addr: "127.0.0.1:0".into(),
+            host_addr: addr.to_string(),
+            token: "adapter-token".into(),
+            host_token: Some("wrong-host-token".into()),
+            exit_on_stdin_eof: false,
+        };
+        let error = run(opts).unwrap_err();
+        assert!(error.contains("rejected the host token"), "{error}");
     }
 }
