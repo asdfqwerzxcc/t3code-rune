@@ -1650,3 +1650,97 @@ fn poc_workspace_write_file_requires_human_or_approval() {
     );
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn poc_read_audit_matches_repository_actually_read() {
+    let base = scratch_base("read-audit-repo");
+    let root = init_repo(&base);
+    let nested = init_named_repo(&root.join("nested"));
+    fs::write(nested.join("only-nested.txt"), "nested content\n").unwrap();
+    let shared = poc_host(&root, &base);
+    let thread =
+        dispatch(&shared, &json!({"type": "create_thread", "title": "Read thread"})).unwrap();
+    let thread_id = thread["thread"]["id"].as_str().expect("thread id").to_string();
+    let nested_cwd = nested.display().to_string();
+
+    let status = dispatch_as(
+        &shared,
+        &json!({
+            "type": "git_status",
+            "threadId": thread_id,
+            "cwd": nested_cwd
+        }),
+        &bot("dori-bot"),
+    )
+    .unwrap();
+    assert_eq!(status["type"], "vcs_status", "{status}");
+    let root_path = status["local"]["workingTree"]["rootPath"].as_str().unwrap_or("");
+    assert!(root_path.to_ascii_lowercase().ends_with("nested"), "{status}");
+
+    let file = dispatch_as(
+        &shared,
+        &json!({
+            "type": "git_file_contents",
+            "threadId": thread_id,
+            "cwd": nested_cwd,
+            "newPath": "only-nested.txt",
+            "sourceKind": "unstaged"
+        }),
+        &bot("dori-bot"),
+    )
+    .unwrap();
+    assert_eq!(file["newContents"], "nested content\n", "{file}");
+
+    let audit = audit_entries(&base.join("state"));
+    let nested_repo = git_permissions::canonical_repo(&nested);
+    assert!(
+        audit.iter().any(|e| e["actor"] == "dori-bot"
+            && e["action"] == "repo.read"
+            && e["repo"] == nested_repo.as_str()
+            && e["result"] == "ok"),
+        "read audit must match actually read nested repo: {audit:?}"
+    );
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn poc_shutdown_requires_human_principal() {
+    let base = scratch_base("shutdown-gate");
+    let repo = init_repo(&base);
+    let shared = poc_host(&repo, &base);
+    for (principal, label) in [(Principal::Anonymous, "anonymous"), (bot("dori-bot"), "bot")] {
+        let reply =
+            dispatch_as(&shared, &json!({"id": 1, "type": "shutdown"}), &principal).unwrap();
+        assert_eq!(reply["type"], "error", "{label}: {reply}");
+        assert!(
+            reply["message"].as_str().unwrap_or("").contains("shutdown requires"),
+            "{label}: {reply}"
+        );
+        let ping = dispatch_as(&shared, &json!({"id": 2, "type": "ping"}), &principal).unwrap();
+        assert_eq!(ping["type"], "pong", "{label}: host must stay alive: {ping}");
+    }
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[cfg(unix)]
+#[test]
+fn poc_canonical_repo_is_lossless_on_unix() {
+    use std::ffi::OsString;
+    use std::os::unix::ffi::OsStringExt;
+    let base = scratch_base("unix-canonical");
+    let backslash = base.join("a\\b");
+    let slash = base.join("a").join("b");
+    fs::create_dir_all(&backslash).unwrap();
+    fs::create_dir_all(&slash).unwrap();
+    assert_ne!(
+        git_permissions::canonical_repo(&backslash),
+        git_permissions::canonical_repo(&slash),
+        "backslash and path separator must not collide on Unix"
+    );
+    let raw = base.join(OsString::from_vec(vec![b'n', b'o', b'n', b'-', 0xff]));
+    fs::create_dir_all(&raw).unwrap();
+    let key = git_permissions::canonical_repo(&raw);
+    assert!(key.starts_with("unix:"), "{key}");
+    assert_ne!(key, git_permissions::canonical_repo(&base.join("non-\u{fffd}")));
+    let _ = fs::remove_dir_all(&base);
+}

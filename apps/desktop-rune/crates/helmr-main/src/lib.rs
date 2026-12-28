@@ -199,15 +199,11 @@ fn spawn_host(state_dir: &Path, host_dir: &Path, host_token: &str) -> Result<(),
         .arg(host_dir)
         .arg("--cwd")
         .arg(&cwd)
-        .env("HELMR_HOST_HUMAN_TOKEN", host_token)
-        .env_remove("HELMR_HOST_TOKEN")
-        .env_remove("HELMR_T3_TOKEN")
-        .env_remove("T3_TOKEN")
-        .env_remove("T3_URL")
         .arg("--exit-on-stdin-eof")
         .stdin(Stdio::piped())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log_err));
+    scrub_host_spawn_env(&mut command, host_token);
     if env_truthy("HELMR_FIXTURE") {
         command.arg("--fixture");
     }
@@ -251,6 +247,25 @@ fn spawn_host(state_dir: &Path, host_dir: &Path, host_token: &str) -> Result<(),
     Ok(())
 }
 
+fn scrub_host_spawn_env(command: &mut Command, host_token: &str) {
+    command
+        .env("HELMR_HOST_HUMAN_TOKEN", host_token)
+        .env_remove("HELMR_HOST_TOKEN")
+        .env_remove("HELMR_T3_TOKEN")
+        .env_remove("T3_TOKEN")
+        .env_remove("T3_URL");
+}
+
+fn scrub_shim_spawn_env(command: &mut Command, token: &str, host_token: &str) {
+    command
+        .env("HELMR_T3_TOKEN", token)
+        .env("HELMR_HOST_TOKEN", host_token)
+        .env_remove("HELMR_HOST_HUMAN_TOKEN")
+        .env_remove("HELMR_HOST_BOT_TOKENS")
+        .env_remove("T3_TOKEN")
+        .env_remove("T3_URL");
+}
+
 fn wait_for_host_file(host_file: &Path) -> Result<String, String> {
     let deadline = Instant::now() + Duration::from_secs(12);
     loop {
@@ -283,13 +298,11 @@ fn spawn_shim(
         .arg(host_addr)
         .arg("--addr")
         .arg(shim_addr)
-        .env("HELMR_T3_TOKEN", token)
-        .env("HELMR_HOST_TOKEN", host_token)
-        .env_remove("HELMR_HOST_HUMAN_TOKEN")
         .arg("--exit-on-stdin-eof")
         .stdin(Stdio::piped())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log_err));
+    scrub_shim_spawn_env(&mut command, token, host_token);
     hide_console(&mut command);
     let mut child = command
         .spawn()
@@ -439,6 +452,41 @@ mod tests {
         }
         for value in ["", "0", "false", "no", "off", "other"] {
             assert!(!truthy_value(value), "{value}");
+        }
+    }
+
+    #[test]
+    fn spawn_env_scrubs_unrelated_tokens() {
+        let mut host = Command::new("unused");
+        scrub_host_spawn_env(&mut host, "host-secret");
+        let host_envs: Vec<(String, Option<String>)> = host
+            .get_envs()
+            .map(|(k, v)| {
+                (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))
+            })
+            .collect();
+        assert!(host_envs.iter().any(|(k, v)| k == "HELMR_HOST_HUMAN_TOKEN" && v.is_some()));
+        for name in ["HELMR_HOST_TOKEN", "HELMR_T3_TOKEN", "T3_TOKEN", "T3_URL"] {
+            assert!(
+                host_envs.iter().any(|(k, v)| k == name && v.is_none()),
+                "host spawn must remove {name}: {host_envs:?}"
+            );
+        }
+        let mut shim = Command::new("unused");
+        scrub_shim_spawn_env(&mut shim, "adapter-secret", "host-secret");
+        let shim_envs: Vec<(String, Option<String>)> = shim
+            .get_envs()
+            .map(|(k, v)| {
+                (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))
+            })
+            .collect();
+        assert!(shim_envs.iter().any(|(k, v)| k == "HELMR_T3_TOKEN" && v.is_some()));
+        assert!(shim_envs.iter().any(|(k, v)| k == "HELMR_HOST_TOKEN" && v.is_some()));
+        for name in ["HELMR_HOST_HUMAN_TOKEN", "HELMR_HOST_BOT_TOKENS", "T3_TOKEN", "T3_URL"] {
+            assert!(
+                shim_envs.iter().any(|(k, v)| k == name && v.is_none()),
+                "shim spawn must remove {name}: {shim_envs:?}"
+            );
         }
     }
 

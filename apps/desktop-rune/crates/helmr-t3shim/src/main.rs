@@ -28,7 +28,7 @@ struct Opts {
     addr: String,
     host_addr: String,
     token: String,
-    host_token: Option<String>,
+    host_token: String,
     exit_on_stdin_eof: bool,
 }
 
@@ -37,7 +37,7 @@ fn print_help() {
         "helmr-t3shim — T3-RPC compatible localhost adapter for helmr-host\n\n\
          USAGE:\n  helmr-t3shim --host-addr 127.0.0.1:PORT [--addr 127.0.0.1:PORT] [--token TOKEN] [--exit-on-stdin-eof]\n\n\
          OPTIONS:\n  --host-addr ADDR       helmr-host TCP JSONL address (required)\n  --addr ADDR            localhost address to serve HTTP + WebSocket (default 127.0.0.1:0)\n  --token TOKEN          bearer/ticket token accepted by the adapter (required; or HELMR_T3_TOKEN)\n  --exit-on-stdin-eof    exit when stdin closes (app shutdown)\n  -h, --help             show this help\n\n\
-         ENV:\n  HELMR_T3_TOKEN         adapter token (required when --token is absent)\n  HELMR_HOST_TOKEN       host connection token (human owner role)"
+         ENV:\n  HELMR_T3_TOKEN         adapter token (required when --token is absent)\n  HELMR_HOST_TOKEN       host connection token (required; human owner role)"
     );
 }
 
@@ -48,12 +48,19 @@ fn resolve_adapter_token(flag: Option<String>, env: Option<String>) -> Result<St
         .ok_or_else(|| "an adapter token is required via --token or HELMR_T3_TOKEN".to_string())
 }
 
+fn resolve_host_token_env(env: Option<String>) -> Result<String, String> {
+    env.map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "a host token is required via HELMR_HOST_TOKEN".to_string())
+}
+
 fn parse_args() -> Result<Opts, String> {
+    let host_token = resolve_host_token_env(std::env::var("HELMR_HOST_TOKEN").ok())?;
     let mut opts = Opts {
         addr: "127.0.0.1:0".into(),
         host_addr: String::new(),
         token: String::new(),
-        host_token: std::env::var("HELMR_HOST_TOKEN").ok().filter(|value| !value.is_empty()),
+        host_token,
         exit_on_stdin_eof: false,
     };
     let mut args = std::env::args().skip(1);
@@ -122,9 +129,7 @@ fn run(opts: Opts) -> Result<(), String> {
             .spawn(move || host_reader(reader, host, state))
             .map_err(|error| format!("could not start host reader: {error}"))?;
     }
-    if let Some(token) = opts.host_token.as_deref() {
-        authenticate_host(&host, token)?;
-    }
+    authenticate_host(&host, &opts.host_token)?;
 
     let listener = TcpListener::bind(&opts.addr)
         .map_err(|error| format!("could not bind {}: {error}", opts.addr))?;
@@ -10089,6 +10094,9 @@ mod tests {
 
     #[test]
     fn shim_requires_adapter_token_and_verifies_host_auth_reply() {
+        assert!(resolve_host_token_env(None).is_err());
+        assert!(resolve_host_token_env(Some("  ".into())).is_err());
+        assert_eq!(resolve_host_token_env(Some(" host-tok ".into())).unwrap(), "host-tok");
         assert!(resolve_adapter_token(None, None).is_err());
         assert!(resolve_adapter_token(Some("  ".into()), Some(String::new())).is_err());
         assert_eq!(resolve_adapter_token(None, Some(" envtok ".into())).unwrap(), "envtok");
@@ -10134,7 +10142,7 @@ mod tests {
             addr: "127.0.0.1:0".into(),
             host_addr: addr.to_string(),
             token: "adapter-token".into(),
-            host_token: Some("wrong-host-token".into()),
+            host_token: "wrong-host-token".into(),
             exit_on_stdin_eof: false,
         };
         let error = run(opts).unwrap_err();

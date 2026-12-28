@@ -54,10 +54,23 @@ fn clean_field(raw: &str) -> String {
 }
 
 pub fn canonical_repo(root: &Path) -> String {
-    fs::canonicalize(root)
-        .unwrap_or_else(|_| root.to_path_buf())
-        .to_string_lossy()
-        .replace('\\', "/")
+    let canonical = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    #[cfg(windows)]
+    {
+        canonical.to_string_lossy().replace('\\', "/")
+    }
+    #[cfg(unix)]
+    {
+        use std::fmt::Write as _;
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = canonical.as_os_str().as_bytes();
+        let mut out = String::with_capacity(5 + bytes.len() * 2);
+        out.push_str("unix:");
+        for byte in bytes {
+            let _ = write!(&mut out, "{byte:02x}");
+        }
+        out
+    }
 }
 
 pub fn scope_for_action(action: &str, feature_branch: bool) -> &'static str {

@@ -96,6 +96,7 @@ fn print_help() {
 fn scrub_host_token_env() {
     unsafe {
         std::env::remove_var("HELMR_HOST_HUMAN_TOKEN");
+        std::env::remove_var("HELMR_HOST_TOKEN");
         std::env::remove_var("HELMR_HOST_BOT_TOKENS");
         std::env::remove_var("HELMR_T3_TOKEN");
         std::env::remove_var("T3_TOKEN");
@@ -1375,6 +1376,7 @@ impl Core {
             "PI_REASONING_LEVEL",
             "OMO_BROWSER_ENGINE",
             "HELMR_HOST_HUMAN_TOKEN",
+            "HELMR_HOST_TOKEN",
             "HELMR_HOST_BOT_TOKENS",
             "HELMR_T3_TOKEN",
             "T3_TOKEN",
@@ -2137,6 +2139,7 @@ impl Core {
             "PI_REASONING_LEVEL",
             "OMO_BROWSER_ENGINE",
             "HELMR_HOST_HUMAN_TOKEN",
+            "HELMR_HOST_TOKEN",
             "HELMR_HOST_BOT_TOKENS",
             "HELMR_T3_TOKEN",
             "T3_TOKEN",
@@ -3755,7 +3758,7 @@ fn handle_client(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> 
         } else if let Some(response) = dispatch_until_as(&shared, &request, &principal, None) {
             send_client(&out, response.to_string());
         }
-        if kind == "shutdown" {
+        if kind == "shutdown" && principal.is_human() {
             shutdown = true;
             break;
         }
@@ -3849,6 +3852,7 @@ struct GitGate {
     state_dir: PathBuf,
     principal: git_permissions::Principal,
     repo: String,
+    cwd: PathBuf,
     scope: String,
     approval_id: Option<String>,
 }
@@ -3887,7 +3891,7 @@ fn git_gate(
         }
         denial
     })?;
-    Ok(GitGate { state_dir, principal: principal.clone(), repo, scope, approval_id })
+    Ok(GitGate { state_dir, principal: principal.clone(), repo, cwd, scope, approval_id })
 }
 
 impl GitGate {
@@ -5011,7 +5015,7 @@ fn dispatch_until_as(
                 Ok(gate) => gate,
                 Err(denial) => return Some(denial),
             };
-            let mut result = match git_support::status_with_remote(&root) {
+            let mut result = match git_support::status_with_remote(&gate.cwd) {
                 Ok((local, remote)) => {
                     json!({ "type": "vcs_status", "local": local, "remote": remote })
                 }
@@ -5029,7 +5033,7 @@ fn dispatch_until_as(
                 Ok(gate) => gate,
                 Err(denial) => return Some(denial),
             };
-            let mut result = git_support::diff_preview(&root, request);
+            let mut result = git_support::diff_preview(&gate.cwd, request);
             gate.finish_result(&mut result);
             result
         }
@@ -5042,7 +5046,7 @@ fn dispatch_until_as(
                 Ok(gate) => gate,
                 Err(denial) => return Some(denial),
             };
-            let mut result = git_support::diff_file_contents(&root, request);
+            let mut result = git_support::diff_file_contents(&gate.cwd, request);
             gate.finish_result(&mut result);
             result
         }
@@ -5055,7 +5059,7 @@ fn dispatch_until_as(
                 Ok(gate) => gate,
                 Err(denial) => return Some(denial),
             };
-            let mut result = worktree::ref_listing(&root, &root);
+            let mut result = worktree::ref_listing(&gate.cwd, &gate.cwd);
             gate.finish_result(&mut result);
             result
         }
@@ -5568,6 +5572,13 @@ fn dispatch_until_as(
             Err(message) => json!({ "type": "decide_result", "ok": false, "error": message }),
         },
         "shutdown" => {
+            if !principal.is_human() {
+                return Some(json!({
+                    "id": request.get("id").cloned().unwrap_or(Value::Null),
+                    "type": "error",
+                    "message": "shutdown requires the local human owner"
+                }));
+            }
             shared.terminals.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).close_all();
             let mut core = shared.lock();
             core.pairing.shutdown();
@@ -7210,6 +7221,7 @@ mod tests {
     fn host_credentials_are_removed_from_process_env_before_children_spawn() {
         unsafe {
             std::env::set_var("HELMR_HOST_HUMAN_TOKEN", "human-env-secret");
+            std::env::set_var("HELMR_HOST_TOKEN", "host-env-secret");
             std::env::set_var("HELMR_HOST_BOT_TOKENS", "dori-bot=bot-env-secret");
             std::env::set_var("HELMR_T3_TOKEN", "shim-env-secret");
             std::env::set_var("T3_TOKEN", "t3-env-secret");
@@ -7217,6 +7229,7 @@ mod tests {
         }
         scrub_host_token_env();
         assert!(std::env::var_os("HELMR_HOST_HUMAN_TOKEN").is_none());
+        assert!(std::env::var_os("HELMR_HOST_TOKEN").is_none());
         assert!(std::env::var_os("HELMR_HOST_BOT_TOKENS").is_none());
         assert!(std::env::var_os("HELMR_T3_TOKEN").is_none());
         assert!(std::env::var_os("T3_TOKEN").is_none());
@@ -7229,11 +7242,13 @@ mod tests {
         .unwrap();
         let text = String::from_utf8_lossy(&output.stdout);
         assert!(!text.contains("HELMR_HOST_HUMAN_TOKEN"), "child inherited human token");
+        assert!(!text.contains("HELMR_HOST_TOKEN"), "child inherited host token");
         assert!(!text.contains("HELMR_HOST_BOT_TOKENS"), "child inherited bot token");
         assert!(!text.contains("HELMR_T3_TOKEN"), "child inherited shim adapter token");
         assert!(!text.contains("T3_TOKEN"), "child inherited T3 token");
         assert!(!text.contains("T3_URL"), "child inherited T3 url");
         assert!(!text.contains("human-env-secret"));
+        assert!(!text.contains("host-env-secret"));
         assert!(!text.contains("bot-env-secret"));
         assert!(!text.contains("shim-env-secret"));
         assert!(!text.contains("t3-env-secret"));

@@ -30,9 +30,23 @@ Review rounds:
   `workspace_write_file` was an un-gated file mutator, host auth rate limiting was global
   and could lock out the owner, grant rollback failure was swallowed, `T3_TOKEN`/`T3_URL`
   were not scrubbed, token-validation/re-auth paths lacked tests, and the e2e claim was
-  unreproducible — fixed in this revision.
+  unreproducible — fixed in `95710d4`.
+- PR #11 sixth gate at `95710d4` (BLOCK, 1 MEDIUM + 4 LOW, receipt
+  `C:/Users/USER/.dori/receipts/asdfqwerzxcc__Helmr_11@95710d455fcb3993fac986bb694080dedd520474.review.txt`):
+  Unix approval repo key was lossy/non-injective, read audits could disagree with the
+  repository actually read, residual token env vars were inherited, shim could run without a
+  host token, and `shutdown` was un-gated/omitted from limits — fixed in this revision.
 
 ## Diff plan
+
+Sixth-round changes: `canonical_repo` is lossless on Unix (`unix:` + hex `OsStr` bytes) and
+normalizes separators only on Windows; read RPCs use the resolved `workspace_cwd` from
+`GitGate` so authorization, audit, and read target the same repo; `HELMR_HOST_TOKEN`,
+`T3_TOKEN`, and `T3_URL` join the host/child scrubs and launcher spawn helpers remove
+unrelated tokens from host/shim children; `helmr-t3shim` requires `HELMR_HOST_TOKEN` at
+startup and always authenticates; `shutdown` is human-only.
+
+Fifth-round changes retained:
 
 Fifth-round changes: `workspace_write_file` is gated under `file.write` (grant action
 `file_write`) with denial/approval/human audit like the git gate; authentication failure
@@ -82,11 +96,12 @@ one `{"type":"authenticate","token":"…"}` frame; the host resolves the token s
   bad peer cannot lock out the owner or shim on other connections.
 
 The host reads the token env vars into `Options` and removes `HELMR_HOST_HUMAN_TOKEN`,
-`HELMR_HOST_BOT_TOKENS`, `HELMR_T3_TOKEN`, `T3_TOKEN`, and `T3_URL` from its own environment
-before spawning any
+`HELMR_HOST_BOT_TOKENS`, `HELMR_HOST_TOKEN`, `HELMR_T3_TOKEN`, `T3_TOKEN`, and `T3_URL` from its
+own environment before spawning any
 child (OmO, Dori CLI, git, gh/glab, remote status) so agent/CLI children cannot inherit the
-human, bot, or shim adapter credentials. `helmr-main` also removes `HELMR_T3_TOKEN` from the
-host spawn environment. Tokens are never persisted in state or written to logs,
+human, bot, or shim adapter credentials. `helmr-main` also removes unrelated tokens from child spawns (`HELMR_HOST_TOKEN`,
+`HELMR_T3_TOKEN`, `T3_TOKEN`, `T3_URL` from the host; `HELMR_HOST_HUMAN_TOKEN`,
+`HELMR_HOST_BOT_TOKENS`, `T3_TOKEN`, `T3_URL` from the shim). Tokens are never persisted in state or written to logs,
 audit, or responses.
 
 Local launcher/shim path: `helmr-main` generates fresh CSPRNG human and adapter tokens per
@@ -96,7 +111,8 @@ launch (fallible RNG: `BCryptGenRandom` status checked on Windows, `/dev/urandom
 with `HELMR_HOST_ADDR` requires an explicit `HELMR_HOST_TOKEN` and fails fast otherwise. The
 shim sends the host `authenticate` frame after hello, reads and verifies the
 `authenticated` reply (`ok: true`), and exits with an honest error if the host rejects the
-token. The shim refuses to start without `--token`/`HELMR_T3_TOKEN` (no default credential).
+token. The shim refuses to start without `--token`/`HELMR_T3_TOKEN` (no default credential) and
+without `HELMR_HOST_TOKEN`, failing clearly at startup rather than serving unauthenticated.
 `/oauth/token` validates the adapter credential constant-time, `/api/auth/websocket-ticket`
 requires `Authorization: Bearer <adapter token>` and issues a one-time 64-hex CSPRNG ticket
 valid 60 s (HTTP 500 on RNG failure, no ticket), and `/ws` rejects missing/unknown/reused
@@ -116,6 +132,7 @@ does not implement per-client bot principals.
 | `Anonymous` or missing identity | write | deny | no approval can match `anonymous`; `approval_required`, no mutation |
 | `Human` only | `git_approval_grant` | allow | issues `git-appr-N` bound to grantee bot actor + canonical repo + action scope; bot/anonymous always `approval_requires_human` |
 | `Human` or approved `Bot` (`file_write` scope `file.write`) | `workspace_write_file` | deny for Bot/Anonymous | file writes in the workspace require a human connection or a one-time `file_write` grant; denials and writes audited as `file.write` |
+| `Human` only | `shutdown` | deny for Bot/Anonymous | returns an error (`shutdown requires the local human owner`); host stays alive |
 | `Human` only | worktree removal (`delete_thread` / `project_delete` when any target thread has a worktree) | deny for Bot/Anonymous | returns `approval_required`; human deletion cleans the worktree as before |
 
 Grantable actions map to scopes: `branch` → `repo.branch`, `commit` → `repo.commit`,
@@ -189,18 +206,25 @@ CARGO_TARGET_DIR=.../helmr-dori-bot-permissions/target cargo +1.99.1-x86_64-pc-w
 
 ### Current verification (this tree)
 
-`cargo +1.99.1-x86_64-pc-windows-gnu test -p helmr-host` → `test result: ok. 198 passed;
-0 failed; 0 ignored` (22 git-permission tests, rollback unit tests, host env-scrub and
-bot-token validation tests, and existing suite).
+`cargo +1.99.1-x86_64-pc-windows-gnu test -p helmr-host` → `test result: ok. 200 passed;
+0 failed; 0 ignored` (24 git-permission tests including one Unix-only canonical-path test not
+run on Windows, rollback unit tests, host env-scrub and bot-token validation tests, and
+existing suite).
 
 New in this round:
 
 ```
-poc_workspace_write_file_requires_human_or_approval
-rollback_grant_success_removes_persisted_approval
-rollback_grant_failure_is_surfaced
-bot_token_parsing_rejects_empty_human_and_anonymous_actors
+poc_read_audit_matches_repository_actually_read
+poc_shutdown_requires_human_principal
+poc_canonical_repo_is_lossless_on_unix (#[cfg(unix)]; not run on this Windows workstation)
+spawn_env_scrubs_unrelated_tokens
 ```
+
+Retained fifth-round tests: `poc_workspace_write_file_requires_human_or_approval`,
+`rollback_grant_success_removes_persisted_approval`, `rollback_grant_failure_is_surfaced`,
+`bot_token_parsing_rejects_empty_human_and_anonymous_actors`. The env-scrub test now also
+asserts `HELMR_HOST_TOKEN` and the shim host-token requirement is covered in
+`shim_requires_adapter_token_and_verifies_host_auth_reply`.
 
 Extended tests: `poc_auth_failures_are_rate_limited` now proves a bad peer on one
 connection does not lock out a valid owner on a new connection;
@@ -214,7 +238,7 @@ Retained from earlier rounds: `host_credentials_are_removed_from_process_env_bef
 `shim_requires_adapter_token_and_verifies_host_auth_reply`, `attach_requires_an_explicit_host_token`,
 `rng_failure_is_an_error_not_a_zero_token`.
 
-Suites: `helmr-t3shim` → `53 passed; 0 failed`; `t3-helmr` → `8 passed; 0 failed`.
+Suites: `helmr-t3shim` → `53 passed; 0 failed`; `t3-helmr` → `9 passed; 0 failed`.
 
 `rustfmt --check` clean on all changed files; clippy has no warnings in
 `git_permissions.rs`/`git_permissions_tests.rs`; `cargo build -p helmr-host -p helmr-t3shim`
@@ -274,9 +298,10 @@ updates the PR body).
 ## Limits and notes
 
 - Gated surface (for Bot/Anonymous host-TCP callers): host Git RPCs, `workspace_write_file`
-  (scope `file.write`), thread worktree branch creation, and worktree cleanup via
+  (scope `file.write`), thread worktree branch creation, worktree cleanup via
   `delete_thread`/`project_delete` (non-human principals are refused; human performs cleanup),
-  with audit entries on denial, success, and workspace_error failures. This is the
+  and `shutdown` (human-only), with audit entries on denial, success, and workspace_error
+  failures. This is the
   “default read-only” boundary for those operations; it is not a complete host-API sandbox.
   Remaining ungated mutating RPCs include `update_settings` (runtime mode/model defaults),
   `terminal_attach`/`terminal_write`/`terminal_resize`/`terminal_close` (terminal process
@@ -297,10 +322,14 @@ updates the PR body).
 - Shim auth mirrors the real T3 backend (`/oauth/token` → `/api/auth/websocket-ticket` →
   `/ws?wsTicket=...`); only `/ws` and its credential/ticket endpoints are gated. Other shim
   HTTP endpoints are unchanged. Shim requires an adapter token via `--token` or
-  `HELMR_T3_TOKEN`; there is no default credential. The shim is the local human app adapter:
+  `HELMR_T3_TOKEN` and requires `HELMR_HOST_TOKEN`; there is no default credential and no
+  silent unauthenticated shim mode. The shim is the local human app adapter:
   every forwarded request is `Principal::Human`, so bot traffic must use direct host TCP with
   a bot token; shim approval forwarding/grant route is present, but per-client bot principals
   through the shim are intentionally out of Minimal PoC scope.
+- Unix-only canonical-path collision test (`poc_canonical_repo_is_lossless_on_unix`) was
+  compiled out on this Windows workstation; Unix runtime behavior is code-reviewed and
+  covered by that `#[cfg(unix)]` test, not executed here.
 - Environment note: default `cargo` (msvc) fails to link here because Git's `link.exe`
   shadows the missing MSVC linker; verification used the installed
   `1.99.1-x86_64-pc-windows-gnu` toolchain.
