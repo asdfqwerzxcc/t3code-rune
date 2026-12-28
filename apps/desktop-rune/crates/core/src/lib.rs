@@ -257,6 +257,24 @@ impl App {
         self.tell_everyone(tx, event);
     }
 
+    /// Headers for one request to an environment's HTTP server: the app signer when present,
+    /// otherwise that environment's bearer token.
+    pub fn server_headers(
+        &self,
+        environment: &str,
+        method: &str,
+        url: &str,
+    ) -> Vec<(&'static str, String)> {
+        match self.sign {
+            Some(sign) => sign(self, environment, method, url),
+            None => self
+                .environments
+                .get(environment)
+                .map(|server| vec![("authorization", format!("Bearer {}", server.access_token))])
+                .unwrap_or_default(),
+        }
+    }
+
     /// Calls a server method; `reply` runs on the UI thread. An absent environment is a disconnect.
     pub fn call(
         &self,

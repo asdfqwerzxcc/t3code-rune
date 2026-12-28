@@ -29,6 +29,7 @@ mod gitlab;
 mod inbound;
 mod projects;
 mod remote_status;
+mod secure_fs;
 mod terminal;
 mod usage_report;
 mod workspace;
@@ -127,6 +128,10 @@ fn args_request_help(args: &[String]) -> bool {
     args.iter().any(|arg| arg == "-h" || arg == "--help")
 }
 
+fn default_host_addr(env: Option<String>) -> String {
+    env.filter(|value| !value.trim().is_empty()).unwrap_or_else(|| DEFAULT_ADDR.to_string())
+}
+
 fn parse_args() -> Result<Options, String> {
     let raw_args: Vec<String> = std::env::args().skip(1).collect();
     if args_request_help(&raw_args) {
@@ -134,7 +139,7 @@ fn parse_args() -> Result<Options, String> {
         std::process::exit(0);
     }
     let mut opts = Options {
-        addr: std::env::var("HELMR_HOST_ADDR").unwrap_or_else(|_| DEFAULT_ADDR.to_string()),
+        addr: default_host_addr(std::env::var("HELMR_HOST_ADDR").ok()),
         state_dir: std::env::temp_dir().join("helmr-host"),
         cwd: std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")),
         fixture: false,
@@ -358,6 +363,7 @@ impl Thread {
 struct ClientSink {
     id: u64,
     tx: mpsc::Sender<String>,
+    human: Arc<AtomicBool>,
 }
 
 struct OmoProc {
@@ -458,14 +464,14 @@ struct Core {
 }
 
 fn copy_dir_recursive(source: &std::path::Path, target: &std::path::Path) -> std::io::Result<()> {
-    std::fs::create_dir_all(target)?;
+    secure_fs::secure_dir(target)?;
     for entry in std::fs::read_dir(source)? {
         let entry = entry?;
         let destination = target.join(entry.file_name());
         if entry.file_type()?.is_dir() {
             copy_dir_recursive(&entry.path(), &destination)?;
         } else {
-            std::fs::copy(entry.path(), destination)?;
+            secure_fs::copy_private(&entry.path(), &destination)?;
         }
     }
     Ok(())
@@ -476,7 +482,7 @@ fn copy_session_dir(
     target: &std::path::Path,
     session_id: &str,
 ) -> std::io::Result<()> {
-    std::fs::create_dir_all(target)?;
+    secure_fs::secure_dir(target)?;
     let file_suffix = format!("_{session_id}.jsonl");
     let artifacts_suffix = format!("_{session_id}-artifacts");
     for entry in std::fs::read_dir(source)? {
@@ -489,10 +495,21 @@ fn copy_session_dir(
         if entry.file_type()?.is_dir() {
             copy_dir_recursive(&entry.path(), &destination)?;
         } else {
-            std::fs::copy(entry.path(), destination)?;
+            secure_fs::copy_private(&entry.path(), &destination)?;
         }
     }
     Ok(())
+}
+
+fn log_field(raw: &str) -> String {
+    let clean: String = raw.chars().filter(|ch| !ch.is_control()).take(120).collect();
+    if clean.is_empty() { "-".to_string() } else { clean }
+}
+
+fn event_log_line(value: &Value, bytes: usize) -> String {
+    let kind = log_field(value.get("type").and_then(Value::as_str).unwrap_or("unknown"));
+    let thread = log_field(value.get("threadId").and_then(Value::as_str).unwrap_or("-"));
+    format!("helmr-host: event type={kind} thread={thread} bytes={bytes}")
 }
 
 fn session_storage_key(thread_id: &str) -> String {
@@ -513,12 +530,17 @@ fn session_storage_key(thread_id: &str) -> String {
     format!("{key}-{:x}", std::hash::Hasher::finish(&hash))
 }
 
+fn is_supported_runtime_mode(mode: &str) -> bool {
+    matches!(mode, "approval-required" | "auto-accept-edits" | "auto" | "full-access")
+}
+
 fn preset_for_runtime_mode(mode: &str) -> &'static str {
     match mode {
         "approval-required" => "ask",
         "auto-accept-edits" => "accept-edits",
         "auto" => "auto",
-        _ => "full-access",
+        "full-access" => "full-access",
+        _ => "ask",
     }
 }
 
@@ -527,7 +549,8 @@ fn runtime_mode_for_preset(preset: &str) -> &'static str {
         "ask" | "read-only" | "workspace" => "approval-required",
         "accept-edits" => "auto-accept-edits",
         "auto" => "auto",
-        _ => "full-access",
+        "full-access" => "full-access",
+        _ => "approval-required",
     }
 }
 
@@ -575,6 +598,32 @@ fn collapse_ws(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+fn minimal_hello() -> Value {
+    json!({ "type": "hello", "host": "helmr-host", "authRequired": true })
+}
+
+fn normalized_raster_mime(mime: &str) -> Option<&'static str> {
+    match mime.trim().to_ascii_lowercase().as_str() {
+        "image/png" => Some("image/png"),
+        "image/jpeg" | "image/jpg" => Some("image/jpeg"),
+        "image/gif" => Some("image/gif"),
+        "image/webp" => Some("image/webp"),
+        "image/bmp" | "image/x-ms-bmp" => Some("image/bmp"),
+        _ => None,
+    }
+}
+
+fn raster_magic_matches(mime: &str, bytes: &[u8]) -> bool {
+    match mime {
+        "image/png" => bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]),
+        "image/jpeg" => bytes.starts_with(&[0xFF, 0xD8, 0xFF]),
+        "image/gif" => bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a"),
+        "image/webp" => bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP",
+        "image/bmp" => bytes.starts_with(b"BM"),
+        _ => false,
+    }
+}
+
 /// Returns a stable unused message id. A caller-supplied id is kept as is when free; collisions
 /// and missing ids get a deterministic suffix.
 fn next_unique_message_id(messages: &[Message], wanted: Option<String>) -> String {
@@ -604,6 +653,9 @@ fn write_json_line<W: Write>(w: &mut W, value: &Value) -> std::io::Result<()> {
 
 impl Core {
     fn new(opts: Options) -> Self {
+        if let Err(error) = secure_fs::secure_tree(&opts.state_dir) {
+            eprintln!("helmr-host: could not restrict state dir permissions: {error}");
+        }
         let opts_provider = opts.provider.clone();
         let opts_model = opts.model.clone();
         let project_name = opts
@@ -651,7 +703,7 @@ impl Core {
             next_input_id: 1,
             host_provider: opts_provider,
             host_model: opts_model,
-            host_runtime_mode: "full-access".into(),
+            host_runtime_mode: "approval-required".into(),
             host_permission_preset: None,
             provider_catalog: None,
             omo_provider: String::new(),
@@ -1593,7 +1645,11 @@ impl Core {
         if let Some(mode) =
             value.get("runtimeMode").and_then(Value::as_str).filter(|v| !v.is_empty())
         {
-            self.host_runtime_mode = mode.to_string();
+            self.host_runtime_mode = if is_supported_runtime_mode(mode) {
+                mode.to_string()
+            } else {
+                "approval-required".to_string()
+            };
         }
         // The runtime mode is the source of truth; permissionPreset in the file is only a
         // record. An explicit --permission-preset remains a process-level force override so the
@@ -1619,14 +1675,14 @@ impl Core {
             "permissionPreset": self.current_permission_preset(),
             "defaultThreadEnvMode": self.default_thread_env_mode,
         });
-        if let Err(error) = std::fs::create_dir_all(&self.opts.state_dir) {
+        if let Err(error) = secure_fs::secure_dir(&self.opts.state_dir) {
             eprintln!("helmr-host: cannot create state dir for settings: {error}");
             return;
         }
         let path = self.settings_path();
         match serde_json::to_vec_pretty(&value) {
             Ok(bytes) => {
-                if let Err(error) = std::fs::write(&path, bytes) {
+                if let Err(error) = secure_fs::write_private(&path, &bytes) {
                     eprintln!("helmr-host: cannot write {}: {error}", path.display());
                 }
             }
@@ -1846,7 +1902,7 @@ impl Core {
     }
 
     fn persist_review_history(&self) {
-        if let Err(error) = std::fs::create_dir_all(&self.opts.state_dir) {
+        if let Err(error) = secure_fs::secure_dir(&self.opts.state_dir) {
             eprintln!("helmr-host: cannot create state dir: {error}");
             return;
         }
@@ -1860,7 +1916,7 @@ impl Core {
                 return;
             }
         };
-        if let Err(error) = std::fs::write(&tmp, bytes) {
+        if let Err(error) = secure_fs::write_private(&tmp, &bytes) {
             eprintln!("helmr-host: cannot write {}: {error}", tmp.display());
             return;
         }
@@ -1910,7 +1966,7 @@ impl Core {
     }
 
     fn persist(&self) {
-        if let Err(error) = std::fs::create_dir_all(&self.opts.state_dir) {
+        if let Err(error) = secure_fs::secure_dir(&self.opts.state_dir) {
             eprintln!("helmr-host: cannot create state dir: {error}");
             return;
         }
@@ -1923,7 +1979,7 @@ impl Core {
                 return;
             }
         };
-        if let Err(error) = std::fs::write(&tmp, bytes) {
+        if let Err(error) = secure_fs::write_private(&tmp, &bytes) {
             eprintln!("helmr-host: cannot write {}: {error}", tmp.display());
             return;
         }
@@ -1986,8 +2042,13 @@ impl Core {
             Ok(line) => line,
             Err(_) => return,
         };
-        eprintln!("helmr-host: event {line}");
-        self.clients.retain(|client| client.tx.send(line.clone()).is_ok());
+        eprintln!("{}", event_log_line(value, line.len()));
+        self.clients.retain(|client| {
+            if !client.human.load(Ordering::SeqCst) {
+                return true;
+            }
+            client.tx.send(line.clone()).is_ok()
+        });
     }
 
     fn broadcast_event(&mut self, thread_id: &str, event: Value) {
@@ -2353,22 +2414,30 @@ impl Core {
         self.opts.omo_agent_dir.clone().unwrap_or_else(|| self.opts.state_dir.join("omo-agent"))
     }
 
-    fn prepare_omo_agent_dir(&mut self) -> Result<PathBuf, String> {
-        let dir = self.omo_agent_dir();
-        std::fs::create_dir_all(&dir).map_err(|error| {
-            format!("cannot create isolated OmO agent dir {}: {error}", dir.display())
-        })?;
-        if self.omo_agent_prepared {
-            return Ok(dir);
-        }
-        let source = std::env::var_os("HELMR_OMO_SOURCE_AGENT_DIR")
+    fn omo_agent_source(&self) -> Option<PathBuf> {
+        std::env::var_os("HELMR_OMO_SOURCE_AGENT_DIR")
             .map(PathBuf::from)
             .or_else(|| std::env::var_os("OMO_CODING_AGENT_DIR").map(PathBuf::from))
             .or_else(|| std::env::var_os("SENPI_CODING_AGENT_DIR").map(PathBuf::from))
             .or_else(|| {
                 std::env::var_os("USERPROFILE")
                     .map(|home| PathBuf::from(home).join(".omo").join("agent"))
-            });
+            })
+    }
+
+    fn prepare_omo_agent_dir(&mut self) -> Result<PathBuf, String> {
+        let source = self.omo_agent_source();
+        self.prepare_omo_agent_dir_from(source)
+    }
+
+    fn prepare_omo_agent_dir_from(&mut self, source: Option<PathBuf>) -> Result<PathBuf, String> {
+        let dir = self.omo_agent_dir();
+        secure_fs::secure_dir(&dir).map_err(|error| {
+            format!("cannot create isolated OmO agent dir {}: {error}", dir.display())
+        })?;
+        if self.omo_agent_prepared {
+            return Ok(dir);
+        }
         if let Some(source) = source.filter(|source| source.is_dir()) {
             // Only credentials and model catalogs are copied; sessions, projects, logs and state
             // never leave the user's OmO directory.
@@ -2376,7 +2445,7 @@ impl Core {
                 let dst = dir.join(name);
                 let src = source.join(name);
                 if !dst.exists() && src.is_file() {
-                    std::fs::copy(&src, &dst).map_err(|error| {
+                    secure_fs::copy_private(&src, &dst).map_err(|error| {
                         format!("cannot copy {} into isolated dir: {error}", src.display())
                     })?;
                 }
@@ -2392,8 +2461,11 @@ impl Core {
                 "defaultModel": model,
                 "contextFiles": { "agentDirOnly": true },
             });
-            std::fs::write(&settings, serde_json::to_vec_pretty(&json).unwrap_or_default())
-                .map_err(|error| format!("cannot write isolated settings.json: {error}"))?;
+            secure_fs::write_private(
+                &settings,
+                &serde_json::to_vec_pretty(&json).unwrap_or_default(),
+            )
+            .map_err(|error| format!("cannot write isolated settings.json: {error}"))?;
         }
         self.omo_agent_prepared = true;
         Ok(dir)
@@ -2431,7 +2503,7 @@ impl Core {
         }
         let agent_dir = self.prepare_omo_agent_dir()?;
         let session_dir = self.omo_session_dir(thread_id);
-        std::fs::create_dir_all(&session_dir).map_err(|error| {
+        secure_fs::secure_dir(&session_dir).map_err(|error| {
             format!("cannot create OmO session dir {}: {error}", session_dir.display())
         })?;
         self.next_omo_generation += 1;
@@ -2498,7 +2570,7 @@ impl Core {
         let stderr = child.stderr.take().ok_or("OmO stderr was not piped")?;
         std::thread::spawn(move || {
             for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                eprintln!("[omo] {line}");
+                eprintln!("[omo] stderr bytes={}", line.len());
             }
         });
         let auto_shared = feed.shared.clone();
@@ -2544,10 +2616,9 @@ impl Core {
                         }
                         start_next(&auto_shared);
                     }
-                    Err(error) => eprintln!(
-                        "[omo] non-json stdout ({error}): {}",
-                        truncate_chars(trimmed, 200)
-                    ),
+                    Err(error) => {
+                        eprintln!("[omo] non-json stdout ({error}): bytes={}", trimmed.len())
+                    }
                 }
             }
             let mut core = feed.core.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -2602,13 +2673,13 @@ impl Core {
             .and_then(Value::as_str)
             .ok_or_else(|| "missing attachmentId".to_string())?;
         let key = Self::attachment_key(id)?;
-        let mime = payload.get("mimeType").and_then(Value::as_str).unwrap_or("").to_string();
-        if !mime.starts_with("image/") {
+        let raw_mime = payload.get("mimeType").and_then(Value::as_str).unwrap_or("");
+        let Some(mime) = normalized_raster_mime(raw_mime) else {
             return Err(
-                "HelmR passes only image attachments to OmO; the OmO RPC prompt schema has no generic file attachment field."
+                "HelmR passes only raster image attachments (png, jpeg, gif, webp, bmp) to OmO."
                     .into(),
             );
-        }
+        };
         let data = payload
             .get("dataBase64")
             .and_then(Value::as_str)
@@ -2616,6 +2687,9 @@ impl Core {
         let bytes = workspace::base64_decode(data)?;
         if bytes.len() > 10 * 1024 * 1024 {
             return Err("image attachment exceeds the 10 MiB limit".into());
+        }
+        if !raster_magic_matches(mime, &bytes) {
+            return Err("attachment bytes do not match the declared raster image type".into());
         }
         let name = payload
             .get("name")
@@ -2625,9 +2699,9 @@ impl Core {
             .filter(|ch| !ch.is_control())
             .collect::<String>();
         let dir = self.attachment_dir();
-        std::fs::create_dir_all(&dir)
+        secure_fs::secure_dir(&dir)
             .map_err(|error| format!("could not create attachment storage: {error}"))?;
-        std::fs::write(dir.join(format!("{key}.bin")), &bytes)
+        secure_fs::write_private(&dir.join(format!("{key}.bin")), &bytes)
             .map_err(|error| format!("could not store image attachment: {error}"))?;
         let meta = json!({
             "attachmentId": key,
@@ -2635,7 +2709,7 @@ impl Core {
             "mimeType": mime,
             "sizeBytes": bytes.len(),
         });
-        std::fs::write(dir.join(format!("{key}.json")), meta.to_string())
+        secure_fs::write_private(&dir.join(format!("{key}.json")), meta.to_string().as_bytes())
             .map_err(|error| format!("could not store attachment metadata: {error}"))?;
         Ok(json!({
             "ok": true,
@@ -2700,10 +2774,13 @@ impl Core {
                 return Err("an image attachment is missing its id".into());
             };
             let (meta, bytes) = self.attachment_load(id)?;
-            let mime =
-                meta.get("mimeType").and_then(Value::as_str).unwrap_or("image/png").to_string();
-            if !mime.starts_with("image/") {
-                return Err("only image attachments are supported by OmO".into());
+            let Some(mime) =
+                meta.get("mimeType").and_then(Value::as_str).and_then(normalized_raster_mime)
+            else {
+                return Err("only raster image attachments are supported by OmO".into());
+            };
+            if !raster_magic_matches(mime, &bytes) {
+                return Err("attachment bytes do not match the stored raster image type".into());
             }
             total += bytes.len();
             if total > 20 * 1024 * 1024 {
@@ -3171,6 +3248,12 @@ impl Shared {
         runtime_mode: Option<String>,
         attachments: &[Value],
     ) -> Result<(), String> {
+        if let Some(mode) = runtime_mode.as_deref() {
+            let mode = mode.trim();
+            if !mode.is_empty() && !is_supported_runtime_mode(mode) {
+                return Err(format!("unsupported runtimeMode: {mode}"));
+            }
+        }
         let text = text.trim().to_string();
         if text.is_empty() && attachments.is_empty() {
             return Err("the message is empty".into());
@@ -3260,7 +3343,12 @@ impl Shared {
             .or_else(|| core.threads[index].model.clone())
             .unwrap_or_else(|| core.host_model.clone());
         let desired_runtime =
-            nonempty(runtime_mode).or_else(|| core.threads[index].runtime_mode.clone());
+            nonempty(runtime_mode).filter(|mode| is_supported_runtime_mode(mode)).or_else(|| {
+                core.threads[index]
+                    .runtime_mode
+                    .clone()
+                    .filter(|mode| is_supported_runtime_mode(mode))
+            });
         let desired_preset = if let Some(preset) = core.opts.permission_preset.clone() {
             preset
         } else if let Some(mode) = desired_runtime.as_deref() {
@@ -3991,15 +4079,15 @@ fn handle_client(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> 
     let mut writer = stream.try_clone()?;
     let (tx, rx) = mpsc::channel::<String>();
     let out: ClientOut = Arc::new(Mutex::new(Some(tx.clone())));
+    let human = Arc::new(AtomicBool::new(false));
     let client_id = {
         let mut core = shared.lock();
         let client_id = core.next_client_id;
         core.next_client_id += 1;
-        core.clients.push(ClientSink { id: client_id, tx: tx.clone() });
-        let hello = core.hello_message();
-        let _ = tx.send(hello.to_string());
+        core.clients.push(ClientSink { id: client_id, tx: tx.clone(), human: Arc::clone(&human) });
         client_id
     };
+    let _ = tx.send(minimal_hello().to_string());
     drop(tx);
     let write_thread = std::thread::spawn(move || {
         while let Ok(line) = rx.recv() {
@@ -4039,8 +4127,12 @@ fn handle_client(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> 
             } else if !auth_rate.attempt_allowed() {
                 json!({ "type": "authenticated", "ok": false, "error": "too many failed authentication attempts; try again later" })
             } else if let Some(resolved) = resolve_principal(&shared, token) {
-                let role = if resolved.is_human() { "human" } else { "bot" };
+                let is_human = resolved.is_human();
+                let role = if is_human { "human" } else { "bot" };
                 principal = resolved;
+                if is_human {
+                    human.store(true, Ordering::SeqCst);
+                }
                 json!({ "type": "authenticated", "ok": true, "role": role, "actor": principal.actor() })
             } else {
                 auth_rate.note_failure();
@@ -4482,17 +4574,103 @@ fn project_summary(project: &projects::Project) -> Value {
 }
 
 #[cfg(test)]
-fn dispatch(shared: &Arc<Shared>, request: &Value) -> Option<Value> {
-    dispatch_until_as(shared, request, &git_permissions::Principal::Anonymous, None)
-}
-
-#[cfg(test)]
 fn dispatch_as(
     shared: &Arc<Shared>,
     request: &Value,
     principal: &git_permissions::Principal,
 ) -> Option<Value> {
     dispatch_until_as(shared, request, principal, None)
+}
+
+fn bot_allowed(kind: &str) -> bool {
+    matches!(
+        kind,
+        "ping"
+            | "git_status"
+            | "git_list_refs"
+            | "git_branch_commits"
+            | "git_run_action"
+            | "git_stage"
+            | "git_unstage"
+            | "git_init"
+            | "git_approval_grant"
+            | "workspace_write_file"
+            | "create_thread"
+    )
+}
+
+fn principal_allowed(kind: &str, principal: &git_permissions::Principal) -> bool {
+    match principal {
+        git_permissions::Principal::Human => true,
+        git_permissions::Principal::Anonymous => kind == "ping",
+        git_permissions::Principal::Bot(_) => bot_allowed(kind),
+    }
+}
+
+fn permission_denied_response(request: &Value, reason: &str, message: String) -> Value {
+    let mut value = json!({
+        "ok": false,
+        "denied": true,
+        "type": "permission_denied",
+        "phase": "permission",
+        "reason": reason,
+        "message": message,
+    });
+    if let Some(id) = request.get("id") {
+        value["id"] = id.clone();
+    }
+    value
+}
+
+fn error_response(request: &Value, message: String) -> Value {
+    let mut value = json!({ "type": "error", "message": message });
+    if let Some(id) = request.get("id") {
+        value["id"] = id.clone();
+    }
+    value
+}
+
+fn audit_worktree_denial(
+    core: &Core,
+    request: &Value,
+    kind: &str,
+    principal: &git_permissions::Principal,
+) {
+    let project_id = match kind {
+        "delete_thread" => {
+            let thread_id = request.get("threadId").and_then(Value::as_str).unwrap_or("");
+            let Some(index) = core.thread_index(thread_id) else { return };
+            let thread = &core.threads[index];
+            if thread.worktree_path.is_none() {
+                return;
+            }
+            thread.project_id.clone()
+        }
+        "project_delete" => {
+            let project_id = request.get("projectId").and_then(Value::as_str).unwrap_or("");
+            if !core.threads.iter().any(|thread| {
+                thread.project_id.as_deref() == Some(project_id) && thread.worktree_path.is_some()
+            }) {
+                return;
+            }
+            Some(project_id.to_string())
+        }
+        _ => return,
+    };
+    let project_root = core
+        .project_root_for(project_id.as_deref())
+        .map(|(root, _)| root)
+        .unwrap_or_else(|| core.default_project_root());
+    let repo = git_permissions::canonical_repo(&git_support::repo_root(&project_root));
+    let _ = git_permissions::record_audit(
+        &core.opts.state_dir,
+        principal.actor(),
+        "repo.worktree.remove",
+        &repo,
+        None,
+        "denied",
+        Some("human_required"),
+    );
 }
 
 fn dispatch_until_as(
@@ -4503,8 +4681,26 @@ fn dispatch_until_as(
 ) -> Option<Value> {
     let id = request.get("id").cloned();
     let kind = request.get("type").and_then(Value::as_str).unwrap_or("");
+    if kind == "shutdown" && !principal.is_human() {
+        return Some(error_response(request, "shutdown requires the local human owner".into()));
+    }
+    if !principal_allowed(kind, principal) {
+        if matches!(kind, "delete_thread" | "project_delete") {
+            let core = shared.lock();
+            audit_worktree_denial(&core, request, kind, principal);
+        }
+        return Some(permission_denied_response(
+            request,
+            "human_required",
+            format!("{kind} requires the local human owner"),
+        ));
+    }
     let mut response = match kind {
         "ping" => json!({ "type": "pong" }),
+        "hello" => {
+            let core = shared.lock();
+            core.hello_message()
+        }
         "list_threads" => {
             let core = shared.lock();
             json!({
@@ -4634,6 +4830,13 @@ fn dispatch_until_as(
                             "message": message
                         }));
                     }
+                    if !principal.is_human() {
+                        return Some(permission_denied_response(
+                            request,
+                            "human_required",
+                            "project_delete requires the local human owner".into(),
+                        ));
+                    }
                     if core.threads.iter().any(|thread| {
                         thread.project_id.as_deref() == Some(project_id) && thread.running
                     }) {
@@ -4697,6 +4900,14 @@ fn dispatch_until_as(
             let state_dir = shared.lock().opts.state_dir.clone();
             let mut core = shared.lock();
             if let Some(existing) = requested.as_ref().and_then(|id| core.thread_index(id)) {
+                if !principal.is_human() {
+                    return Some(permission_denied_response(
+                        request,
+                        "human_required",
+                        "create_thread with an existing threadId requires the local human owner"
+                            .into(),
+                    ));
+                }
                 let detail = core.thread_detail(existing);
                 return Some(json!({
                     "id": request.get("id").cloned().unwrap_or(Value::Null),
@@ -4720,6 +4931,22 @@ fn dispatch_until_as(
                     .filter(|v| !v.is_empty())
                     .map(str::to_string)
             };
+            if let Some(mode) = opt("runtimeMode") {
+                if !is_supported_runtime_mode(&mode) {
+                    return Some(error_response(
+                        request,
+                        format!("unsupported runtimeMode: {mode}"),
+                    ));
+                }
+                if !principal.is_human() && mode == "full-access" {
+                    return Some(permission_denied_response(
+                        request,
+                        "human_required",
+                        "create_thread with runtimeMode full-access requires the local human owner"
+                            .into(),
+                    ));
+                }
+            }
             let project_id = opt("projectId")
                 .or_else(|| Some(core.default_project_id.clone()))
                 .unwrap_or_default();
@@ -4871,7 +5098,10 @@ fn dispatch_until_as(
                 model: opt("model")
                     .or_else(|| project_defaults.as_ref().and_then(|p| p.default_model.clone())),
                 runtime_mode: opt("runtimeMode").or_else(|| {
-                    project_defaults.as_ref().and_then(|p| p.default_runtime_mode.clone())
+                    project_defaults
+                        .as_ref()
+                        .and_then(|p| p.default_runtime_mode.clone())
+                        .filter(|mode| is_supported_runtime_mode(mode))
                 }),
                 omo_session_id,
                 project_id: Some(project_id),
@@ -5486,10 +5716,7 @@ fn dispatch_until_as(
                 }
             }
             if let Some(mode) = patch.get("defaultRuntimeMode").and_then(Value::as_str) {
-                if matches!(
-                    mode,
-                    "approval-required" | "auto-accept-edits" | "auto" | "full-access"
-                ) {
+                if is_supported_runtime_mode(mode) {
                     core.host_runtime_mode = mode.to_string();
                     changed = true;
                 }
@@ -5574,6 +5801,16 @@ fn dispatch_until_as(
                     "message": format!("unknown thread: {thread_id}"),
                 }));
             };
+            let requested_runtime_mode = request
+                .get("runtimeMode")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|v| !v.is_empty());
+            if let Some(mode) = requested_runtime_mode
+                && !is_supported_runtime_mode(mode)
+            {
+                return Some(error_response(request, format!("unsupported runtimeMode: {mode}")));
+            }
             if let Some(provider) = request
                 .get("provider")
                 .and_then(Value::as_str)
@@ -5590,12 +5827,7 @@ fn dispatch_until_as(
             {
                 core.threads[index].model = Some(model.to_string());
             }
-            if let Some(mode) = request
-                .get("runtimeMode")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|v| !v.is_empty())
-            {
+            if let Some(mode) = requested_runtime_mode {
                 core.threads[index].runtime_mode = Some(mode.to_string());
             }
             core.threads[index].updated_at = now_ms();
@@ -6012,7 +6244,7 @@ fn main() {
         }
     };
     scrub_host_token_env();
-    if let Err(error) = std::fs::create_dir_all(&opts.state_dir) {
+    if let Err(error) = secure_fs::secure_dir(&opts.state_dir) {
         eprintln!("helmr-host: cannot create state dir {}: {error}", opts.state_dir.display());
         std::process::exit(1);
     }
@@ -6052,8 +6284,10 @@ fn main() {
             "pid": std::process::id(),
         });
         let host_file = core.opts.state_dir.join("host.json");
-        let _ =
-            std::fs::write(&host_file, serde_json::to_vec_pretty(&host_info).unwrap_or_default());
+        let _ = secure_fs::write_private(
+            &host_file,
+            &serde_json::to_vec_pretty(&host_info).unwrap_or_default(),
+        );
     }
     let (engine, state_dir) = {
         let core = shared.lock();
@@ -6261,7 +6495,7 @@ mod tests {
         opts.cwd = workspace.clone();
         opts.no_seed_thread = true;
         let shared = Arc::new(Shared::new(opts));
-        let reply = dispatch(
+        let reply = dispatch_as(
             &shared,
             &json!({
                 "type": "update_settings",
@@ -6274,6 +6508,7 @@ mod tests {
                     }
                 }
             }),
+            &git_permissions::Principal::Human,
         )
         .unwrap();
         assert_eq!(
@@ -6289,9 +6524,10 @@ mod tests {
         assert_eq!(project.default_provider.as_deref(), Some("project-provider"));
         assert_eq!(project.default_model.as_deref(), Some("project-model"));
         assert_eq!(project.default_runtime_mode.as_deref(), Some("auto"));
-        let created = dispatch(
+        let created = dispatch_as(
             &shared,
             &json!({"type": "create_thread", "threadId": "thr-defaults", "title": "Defaults"}),
+            &git_permissions::Principal::Human,
         )
         .unwrap();
         assert_eq!(created["thread"]["provider"], "project-provider");
@@ -6303,19 +6539,21 @@ mod tests {
         opts2.cwd = workspace;
         opts2.no_seed_thread = true;
         let reloaded = Arc::new(Shared::new(opts2));
-        let created = dispatch(
+        let created = dispatch_as(
             &reloaded,
             &json!({"type": "create_thread", "threadId": "thr-after-restart", "title": "After"}),
+            &git_permissions::Principal::Human,
         )
         .unwrap();
         assert_eq!(created["thread"]["model"], "project-model");
         assert_eq!(created["thread"]["runtimeMode"], "auto");
-        let cleared = dispatch(
+        let cleared = dispatch_as(
             &reloaded,
             &json!({
                 "type": "update_settings",
                 "patch": {"projectSettingsOverrides": {"helmr-project": null}}
             }),
+            &git_permissions::Principal::Human,
         )
         .unwrap();
         assert!(cleared["projectSettingsOverrides"].get("helmr-project").is_none());
@@ -6336,9 +6574,10 @@ mod tests {
         opts.cwd = workspace.clone();
         opts.no_seed_thread = true;
         let shared = Arc::new(Shared::new(opts));
-        let created = dispatch(
+        let created = dispatch_as(
             &shared,
             &json!({"type": "create_thread", "threadId": "thr-q", "title": "Queue"}),
+            &git_permissions::Principal::Human,
         )
         .unwrap();
         assert_eq!(created["thread"]["id"], "thr-q");
@@ -7116,7 +7355,7 @@ mod tests {
         // A live thread event broadcasts only the changed parent group, never every root, and
         // carries no reply text: per-event payload does not grow with total Dori history.
         let (tx, rx) = mpsc::channel();
-        core.clients.push(ClientSink { id: 999, tx });
+        core.clients.push(ClientSink { id: 999, tx, human: Arc::new(AtomicBool::new(true)) });
         core.broadcast_dori_threads(&["msg-root".to_string()]);
         let line = rx.recv_timeout(Duration::from_secs(1)).expect("thread delta broadcast");
         let event: Value = serde_json::from_str(&line).unwrap();
@@ -7805,9 +8044,12 @@ mod tests {
                 .review_history
                 .contains_key(&review_history_key("thr-reuse", "dialog-reuse"))
         );
-        let deleted =
-            dispatch(&shared, &json!({"id": 1, "type": "delete_thread", "threadId": "thr-reuse"}))
-                .unwrap();
+        let deleted = dispatch_as(
+            &shared,
+            &json!({"id": 1, "type": "delete_thread", "threadId": "thr-reuse"}),
+            &git_permissions::Principal::Human,
+        )
+        .unwrap();
         assert_eq!(deleted["type"], "thread_deleted");
         assert!(shared.lock().review_history.is_empty(), "delete_thread forgets the review");
         let on_disk: HashMap<String, Value> =
@@ -7816,9 +8058,10 @@ mod tests {
         assert!(on_disk.is_empty(), "the deletion is persisted to disk");
 
         // A recreated thread with the same client-supplied id gets no old comments back.
-        let created = dispatch(
+        let created = dispatch_as(
             &shared,
             &json!({"id": 2, "type": "create_thread", "threadId": "thr-reuse", "title": "Again"}),
+            &git_permissions::Principal::Human,
         )
         .unwrap();
         assert_eq!(created["type"], "thread");
@@ -8039,9 +8282,12 @@ mod tests {
     fn forge_list_stats_dispatch_reaches_host_handler() {
         let opts = test_options("forge-list-stats-dispatch");
         let shared = Arc::new(Shared::new(opts));
-        let response =
-            dispatch(&shared, &json!({"id": 7, "type": "github_pr_list_stats", "refs": []}))
-                .unwrap();
+        let response = dispatch_as(
+            &shared,
+            &json!({"id": 7, "type": "github_pr_list_stats", "refs": []}),
+            &git_permissions::Principal::Human,
+        )
+        .unwrap();
         assert_eq!(response["id"], 7);
         assert_eq!(response["ok"], true, "{response}");
         assert_eq!(response["type"], "forge_result", "{response}");
@@ -8116,5 +8362,434 @@ mod tests {
         assert!(parse_bot_tokens("").unwrap().is_empty());
         assert!(parse_bot_tokens("dori-bot=a,local-owner=b").is_err());
         assert!(parse_bot_tokens("dori-bot=a,anonymous=b").is_err());
+    }
+
+    #[cfg(windows)]
+    fn assert_user_only(path: &std::path::Path) {
+        let output = Command::new("icacls").arg(path).output().expect("run icacls");
+        assert!(output.status.success(), "icacls failed for {}: {output:?}", path.display());
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        let ace_lines: Vec<&str> =
+            stdout.lines().map(str::trim).filter(|line| line.contains(":(")).collect();
+        assert_eq!(
+            ace_lines.len(),
+            1,
+            "expected exactly one current-user ACE for {}: {stdout}",
+            path.display()
+        );
+        let line = ace_lines[0];
+        assert!(line.contains("(F)"), "current user needs full access: {stdout}");
+        assert!(!line.contains("(I)"), "inherited ACEs must be removed: {stdout}");
+        let lower = line.to_ascii_lowercase();
+        assert!(
+            !lower.contains("everyone")
+                && !lower.contains("builtin")
+                && !lower.contains("authenticated users")
+                && !lower.contains("nt authority"),
+            "foreign principal in ACL: {stdout}"
+        );
+    }
+
+    #[cfg(unix)]
+    fn assert_user_only(path: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+        let meta = std::fs::metadata(path).unwrap();
+        let mode = meta.permissions().mode() & 0o777;
+        let expected = if meta.is_dir() { 0o700 } else { 0o600 };
+        assert_eq!(mode, expected, "mode for {}", path.display());
+    }
+
+    #[test]
+    fn event_log_line_redacts_payloads() {
+        let value = json!({
+            "type": "user_message",
+            "threadId": "thr-1",
+            "text": "SECRET_PAYLOAD_never_log_me",
+            "event": {"type": "assistant_final", "text": "also secret"}
+        });
+        let line = event_log_line(&value, 4096);
+        assert!(line.contains("type=user_message"), "{line}");
+        assert!(line.contains("thread=thr-1"), "{line}");
+        assert!(line.contains("bytes=4096"), "{line}");
+        assert!(!line.contains("SECRET_PAYLOAD"), "{line}");
+        assert!(!line.contains("also secret"), "{line}");
+        let anonymous_event =
+            event_log_line(&json!({"type": "assistant_final", "text": "hidden"}), 42);
+        assert_eq!(anonymous_event, "helmr-host: event type=assistant_final thread=- bytes=42");
+        let injected = event_log_line(
+            &json!({"type": "event\nforged", "threadId": "thr\r\nhelmr-host: forged"}),
+            7,
+        );
+        assert!(!injected.contains('\n') && !injected.contains('\r'), "{injected}");
+        assert!(injected.contains("thread=thrhelmr-host: forged"), "{injected}");
+    }
+
+    #[test]
+    fn preauth_hello_is_minimal_and_full_hello_requires_auth() {
+        let base = std::env::temp_dir().join(format!(
+            "helmr-host-min-hello-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let workspace = base.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut opts = test_options("min-hello");
+        opts.state_dir = base.join("state");
+        opts.cwd = workspace.clone();
+        opts.no_seed_thread = true;
+        opts.human_token = Some("human-secret".into());
+        opts.bot_tokens = vec![("dori-bot".into(), "bot-secret".into())];
+        let shared = Arc::new(Shared::new(opts));
+        let created = dispatch_as(
+            &shared,
+            &json!({"type": "create_thread", "threadId": "thr-hello", "title": "Hello Thread"}),
+            &git_permissions::Principal::Human,
+        )
+        .unwrap();
+        assert_eq!(created["thread"]["id"], "thr-hello");
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = Arc::clone(&shared);
+        std::thread::spawn(move || serve(server, listener));
+
+        let stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut reader = BufReader::new(stream.try_clone().unwrap());
+        let mut writer = stream;
+        let mut line = String::new();
+        reader.read_line(&mut line).unwrap();
+        let hello: Value = serde_json::from_str(line.trim()).unwrap();
+        assert_eq!(hello["type"], "hello");
+        assert_eq!(hello["authRequired"], true);
+        for key in ["threads", "projects", "project", "provider", "model", "runtimeMode"] {
+            assert!(hello.get(key).is_none(), "pre-auth hello leaked {key}: {hello}");
+        }
+        let workspace_text = workspace.canonicalize().unwrap().display().to_string();
+        assert!(!line.contains(&workspace_text), "pre-auth hello leaked workspace: {line}");
+        assert!(!line.contains("Hello Thread"), "pre-auth hello leaked thread: {line}");
+
+        let mut rpc = |request: Value| -> Value {
+            let mut out = request.to_string();
+            out.push('\n');
+            writer.write_all(out.as_bytes()).unwrap();
+            writer.flush().unwrap();
+            loop {
+                let mut response = String::new();
+                reader.read_line(&mut response).unwrap();
+                let value: Value = serde_json::from_str(response.trim()).unwrap();
+                if value.get("id") == request.get("id") {
+                    return value;
+                }
+            }
+        };
+        let anonymous_hello = rpc(json!({"id": 1, "type": "hello"}));
+        assert_eq!(anonymous_hello["denied"], true, "{anonymous_hello}");
+        assert_eq!(anonymous_hello["reason"], "human_required", "{anonymous_hello}");
+        assert!(anonymous_hello.get("threads").is_none());
+        assert!(anonymous_hello.get("projects").is_none());
+        let auth = rpc(json!({"id": 2, "type": "authenticate", "token": "human-secret"}));
+        assert_eq!(auth["ok"], true, "{auth}");
+        let full = rpc(json!({"id": 3, "type": "hello"}));
+        assert_eq!(full["type"], "hello", "{full}");
+        assert_eq!(full["project"]["root"], workspace_text, "{full}");
+        assert!(
+            full["threads"].as_array().unwrap().iter().any(|thread| thread["id"] == "thr-hello"),
+            "full hello after auth must include threads: {full}"
+        );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unauthenticated_connection_receives_no_broadcasts_until_authenticated() {
+        let base = std::env::temp_dir().join(format!(
+            "helmr-host-unauth-broadcast-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let workspace = base.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut opts = test_options("unauth-broadcast");
+        opts.state_dir = base.join("state");
+        opts.cwd = workspace;
+        opts.no_seed_thread = true;
+        opts.human_token = Some("human-secret".into());
+        let shared = Arc::new(Shared::new(opts));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = Arc::clone(&shared);
+        std::thread::spawn(move || serve(server, listener));
+
+        let stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut hello = String::new();
+        reader.read_line(&mut hello).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(hello.trim()).unwrap()["type"], "hello");
+        reader.get_ref().set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+
+        let created = dispatch_as(
+            &shared,
+            &json!({"type": "create_thread", "threadId": "thr-secret", "title": "Secret thread"}),
+            &git_permissions::Principal::Human,
+        )
+        .unwrap();
+        assert_eq!(created["type"], "thread", "{created}");
+        let mut leaked = String::new();
+        let read = reader.read_line(&mut leaked);
+        assert!(
+            read.is_err() || read.unwrap() == 0,
+            "unauthenticated client received broadcast: {leaked:?}"
+        );
+        assert!(!leaked.contains("thr-secret"), "{leaked}");
+
+        reader.get_ref().set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut auth_line =
+            json!({"id": 1, "type": "authenticate", "token": "human-secret"}).to_string();
+        auth_line.push('\n');
+        writer.write_all(auth_line.as_bytes()).unwrap();
+        writer.flush().unwrap();
+        loop {
+            let mut response = String::new();
+            reader.read_line(&mut response).unwrap();
+            let value: Value = serde_json::from_str(response.trim()).unwrap();
+            if value.get("id") == Some(&json!(1)) {
+                assert_eq!(value["ok"], true, "{value}");
+                break;
+            }
+        }
+        let created = dispatch_as(
+            &shared,
+            &json!({"type": "create_thread", "threadId": "thr-after", "title": "After"}),
+            &git_permissions::Principal::Human,
+        )
+        .unwrap();
+        assert_eq!(created["type"], "thread", "{created}");
+        let mut observed = String::new();
+        loop {
+            observed.clear();
+            reader.read_line(&mut observed).unwrap();
+            if observed.contains("threads_changed") {
+                break;
+            }
+        }
+        assert!(observed.contains("threads_changed"), "{observed}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bot_connection_receives_no_broadcasts_after_authentication() {
+        let base = std::env::temp_dir().join(format!(
+            "helmr-host-bot-broadcast-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let workspace = base.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut opts = test_options("bot-broadcast");
+        opts.state_dir = base.join("state");
+        opts.cwd = workspace;
+        opts.no_seed_thread = true;
+        opts.human_token = Some("human-secret".into());
+        opts.bot_tokens = vec![("dori-bot".into(), "bot-secret".into())];
+        let shared = Arc::new(Shared::new(opts));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = Arc::clone(&shared);
+        std::thread::spawn(move || serve(server, listener));
+
+        let stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut hello = String::new();
+        reader.read_line(&mut hello).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(hello.trim()).unwrap()["type"], "hello");
+
+        let mut auth_line =
+            json!({"id": 1, "type": "authenticate", "token": "bot-secret"}).to_string();
+        auth_line.push('\n');
+        writer.write_all(auth_line.as_bytes()).unwrap();
+        writer.flush().unwrap();
+        loop {
+            let mut response = String::new();
+            reader.read_line(&mut response).unwrap();
+            let value: Value = serde_json::from_str(response.trim()).unwrap();
+            if value.get("id") == Some(&json!(1)) {
+                assert_eq!(value["ok"], true, "{value}");
+                assert_eq!(value["role"], "bot", "{value}");
+                break;
+            }
+        }
+
+        let created = dispatch_as(
+            &shared,
+            &json!({"type": "create_thread", "threadId": "thr-secret", "title": "TOP_SECRET_THREAD"}),
+            &git_permissions::Principal::Human,
+        )
+        .unwrap();
+        assert_eq!(created["type"], "thread", "{created}");
+        shared.lock().broadcast_event(
+            "thr-secret",
+            json!({"type": "user_message", "text": "TOP_SECRET_MESSAGE_BODY"}),
+        );
+
+        reader.get_ref().set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+        let mut leaked = String::new();
+        let read = reader.read_line(&mut leaked);
+        assert!(read.is_err() || read.unwrap() == 0, "bot client received broadcast: {leaked:?}");
+        assert!(!leaked.contains("TOP_SECRET"), "{leaked}");
+
+        reader.get_ref().set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut ping = json!({"id": 2, "type": "ping"}).to_string();
+        ping.push('\n');
+        writer.write_all(ping.as_bytes()).unwrap();
+        writer.flush().unwrap();
+        let mut pong = String::new();
+        reader.read_line(&mut pong).unwrap();
+        let value: Value = serde_json::from_str(pong.trim()).unwrap();
+        assert_eq!(value["type"], "pong", "{value}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn secure_tree_tightens_existing_state_dir_contents() {
+        let base = std::env::temp_dir().join(format!(
+            "helmr-host-secure-tree-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let nested = base.join("nested");
+        std::fs::create_dir_all(&nested).unwrap();
+        let file = nested.join("secret.json");
+        std::fs::write(&file, "{}").unwrap();
+        secure_fs::secure_tree(&base).unwrap();
+        assert_user_only(&base);
+        assert_user_only(&nested);
+        assert_user_only(&file);
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn state_files_device_key_and_auth_copy_are_user_only() {
+        let base = std::env::temp_dir().join(format!(
+            "helmr-host-secure-state-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let workspace = base.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut opts = test_options("secure-state");
+        opts.state_dir = base.join("state");
+        opts.cwd = workspace;
+        opts.no_seed_thread = true;
+        opts.dori_home = base.join("dori-home");
+        let shared = Arc::new(Shared::new(opts));
+        let state_dir = base.join("state");
+        assert_user_only(&state_dir);
+
+        let created = dispatch_as(
+            &shared,
+            &json!({"type": "create_thread", "threadId": "thr-sec", "title": "Sec"}),
+            &git_permissions::Principal::Human,
+        )
+        .unwrap();
+        assert_eq!(created["thread"]["id"], "thr-sec");
+        let added = dispatch_as(
+            &shared,
+            &json!({"type": "inbound_add", "source": "helmr", "text": "hi", "messageId": "m1"}),
+            &git_permissions::Principal::Human,
+        )
+        .unwrap();
+        assert_eq!(added["ok"], true, "{added}");
+        let settings = dispatch_as(
+            &shared,
+            &json!({"type": "update_settings", "patch": {"defaultRuntimeMode": "auto"}}),
+            &git_permissions::Principal::Human,
+        )
+        .unwrap();
+        assert_eq!(settings["type"], "host_settings", "{settings}");
+        let png = [0x89u8, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A];
+        let put = dispatch_as(
+            &shared,
+            &json!({
+                "type": "attachment_put",
+                "attachmentId": "att-test1",
+                "name": "shot.png",
+                "mimeType": "image/png",
+                "dataBase64": workspace::base64_encode(&png)
+            }),
+            &git_permissions::Principal::Human,
+        )
+        .unwrap();
+        assert_eq!(put["ok"], true, "{put}");
+
+        let source_dir = base.join("source-agent");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        std::fs::write(source_dir.join("auth.json"), "{\"fake\":true}").unwrap();
+        std::fs::write(source_dir.join("models.json"), "{}").unwrap();
+        {
+            let mut core = shared.lock();
+            let agent_dir = core.prepare_omo_agent_dir_from(Some(source_dir)).unwrap();
+            assert_eq!(agent_dir, state_dir.join("omo-agent"));
+        }
+
+        for relative in [
+            "threads.json",
+            "bot-inbound.json",
+            "settings.json",
+            "projects.json",
+            "device-identity.json",
+            "helmr-reply.cjs",
+            "attachments/att-test1.bin",
+            "attachments/att-test1.json",
+            "omo-agent/auth.json",
+            "omo-agent/models.json",
+            "omo-agent/settings.json",
+        ] {
+            let path = state_dir.join(relative);
+            assert!(path.is_file(), "missing state file {relative}");
+            assert_user_only(&path);
+        }
+        assert_user_only(&state_dir.join("attachments"));
+        assert_user_only(&state_dir.join("omo-agent"));
+        let identity: Value =
+            serde_json::from_slice(&std::fs::read(state_dir.join("device-identity.json")).unwrap())
+                .unwrap();
+        assert!(
+            identity
+                .get("privateKeyPkcs8")
+                .and_then(Value::as_str)
+                .is_some_and(|key| !key.is_empty()),
+            "device identity must contain its private key: {identity}"
+        );
+
+        let svg = dispatch_as(
+            &shared,
+            &json!({
+                "type": "attachment_put",
+                "attachmentId": "att-svg1",
+                "name": "x.svg",
+                "mimeType": "image/svg+xml",
+                "dataBase64": workspace::base64_encode(b"<svg></svg>")
+            }),
+            &git_permissions::Principal::Human,
+        )
+        .unwrap();
+        assert_eq!(svg["ok"], false, "svg must be refused: {svg}");
+        let bad_magic = dispatch_as(
+            &shared,
+            &json!({
+                "type": "attachment_put",
+                "attachmentId": "att-bad1",
+                "name": "x.png",
+                "mimeType": "image/png",
+                "dataBase64": workspace::base64_encode(&[0xFF, 0xD8, 0xFF, 0xE0])
+            }),
+            &git_permissions::Principal::Human,
+        )
+        .unwrap();
+        assert_eq!(bad_magic["ok"], false, "mismatched magic must be refused: {bad_magic}");
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

@@ -140,16 +140,18 @@ does not implement per-client bot principals.
 
 | Connection principal | Scope | Default | Rule |
 | --- | --- | --- | --- |
-| any (Human/Bot/Anonymous) | `repo.read` | allow | status/diff/log/file contents/refs; bot/anonymous reads audited |
-| `Human` | read | allow | unchanged local UI behavior; reads not audited |
+| `Human` | read | allow | status/diff/log/file contents/refs; unchanged local UI behavior; reads not audited |
+| `Bot(actor)` | `repo.read` (read-only allowlist) | partial | `git_status`, `git_list_refs`, `git_branch_commits` allowed and audited; `git_file_contents` and `git_diff_preview` denied `human_required` |
+| `Anonymous` or missing identity | read | deny | only `ping` allowed; all other reads fail closed with `human_required` |
+| `Bot(actor)` | thread/agent data | deny | `list_threads`, `open_thread`, `hello`, and agent-message RPCs fail `human_required`; host broadcasts go only to authenticated Human clients |
 | `Human` | write (`repo.commit`, `repo.push`, `repo.commit+push`, `repo.branch+commit`, `repo.stage`, `repo.unstage`, `repo.init`, `repo.branch`) | allow | explicit local human action; audited with `approval: "human-direct"` |
 | `Bot(actor)` | write | deny | requires `approvalId` for a one-time human grant; honest `approval_required` refusal, no git mutation |
 | `Bot(actor)` with `approvalId` | write | deny unless valid | grant must exist, be unconsumed, unexpired (10 min), and match actor + actual canonical execution repo + exact scope; consumed under the state lock before execution |
-| `Anonymous` or missing identity | write | deny | no approval can match `anonymous`; `approval_required`, no mutation |
-| `Human` only | `git_approval_grant` | allow | issues `git-appr-N` bound to grantee bot actor + canonical repo + action scope; bot/anonymous always `approval_requires_human` |
+| `Anonymous` or missing identity | write | deny | principal gate returns `human_required` before git policy; no mutation |
+| `Human` only | `git_approval_grant` | allow | issues `git-appr-N` bound to grantee bot actor + canonical repo + action scope; bot refused `approval_requires_human`, anonymous refused `human_required` |
 | `Human` or approved `Bot` (`file_write` scope `file.write`) | `workspace_write_file` | deny for Bot/Anonymous | file writes in the workspace require a human connection or a one-time `file_write` grant; denials and writes audited as `file.write` |
 | `Human` only | `shutdown` | deny for Bot/Anonymous | returns an error (`shutdown requires the local human owner`); host stays alive |
-| `Human` only | worktree removal (`delete_thread` / `project_delete` when any target thread has a worktree) | deny for Bot/Anonymous | returns `approval_required`; human deletion cleans the worktree as before |
+| `Human` only | worktree removal (`delete_thread` / `project_delete` when any target thread has a worktree) | deny for Bot/Anonymous | returns `human_required` and appends a denied `repo.worktree.remove` audit entry; human deletion cleans the worktree as before |
 
 Grantable actions map to scopes: `branch` → `repo.branch`, `commit` → `repo.commit`,
 `commit` + `featureBranch` → `repo.branch+commit`, `commit_push` → `repo.commit+push`,
@@ -166,9 +168,12 @@ subdirectory workspace's grant binds the outer repository that execution uses. I
 `cwd` returns a clear `invalid_cwd` error.
 
 `create_thread` worktree creation is gated under `repo.branch` (anonymous/bot denied without a
-matching one-time approval; human and approved bots succeed). `delete_thread` and
-`project_delete` refuse worktree cleanup for non-human principals, and both denial and
-human cleanup paths append `repo.worktree.remove` audit entries with actor/repo/result/reason.
+matching one-time approval; human and approved bots succeed). For non-human callers,
+`create_thread` with an existing `threadId` is denied `human_required` (no thread detail), and
+`runtimeMode: "full-access"` is denied `human_required`. `delete_thread` and `project_delete`
+are denied for non-human principals; when a target thread has a worktree the gate appends a
+`repo.worktree.remove` audit entry with `result: "denied"` and `reason: "human_required"`, and
+human cleanup appends the `ok`/`clean` audit entry as before.
 `finish_result` records `error` for `workspace_error`, `failure`, or `error` responses so
 failed stage/init/file-read operations are not audited as `ok`.
 
@@ -271,11 +276,12 @@ finishes without warnings (no dead-code `dispatch`).
 
 Case status:
 
-- (a) **PASS** — bot reads allowed under `repo.read`; HEAD unchanged; read audited.
-- (b) **PASS** — unapproved commit/branch/stage/init and spoofed/anonymous writes denied with
-  honest `approval_required` and no mutation; unapproved worktree branch creation denied;
+- (a) **PASS** — bot read-only allowlist (`git_status`/`git_list_refs`/`git_branch_commits`) allowed and audited; `git_file_contents`/`git_diff_preview`, thread history and broadcasts denied for bots/anonymous; HEAD unchanged.
+- (b) **PASS** — bot unapproved commit/branch/stage/init denied `approval_required`; spoofed
+  and anonymous writes denied `human_required` with no mutation; unapproved worktree branch
+  creation denied;
   nested-repo commit under root approval denied `approval_mismatch`; worktree deletion by
-  Bot/Anonymous denied.
+  Bot/Anonymous denied `human_required` and audited.
 - (c) **PASS** — human-only grant; approved commit/stage/branch/nested-grant/subdir-workspace
   actions succeed once; replay `approval_consumed`; wrong action/actor/repo/expired denied
   without consuming; 8-thread concurrent replay exactly 1 success + 7 consumed; bot/anon
@@ -324,18 +330,16 @@ updates the PR body).
 
 ## Limits and notes
 
-- Gated surface (for Bot/Anonymous host-TCP callers): host Git RPCs, `workspace_write_file`
-  (scope `file.write`), thread worktree branch creation, worktree cleanup via
-  `delete_thread`/`project_delete` (non-human principals are refused; human performs cleanup),
-  and `shutdown` (human-only), with audit entries on denial, success, and workspace_error
-  failures. This is the
-  “default read-only” boundary for those operations; it is not a complete host-API sandbox.
-  Remaining ungated mutating RPCs include `update_settings` (runtime mode/model defaults),
-  `terminal_attach`/`terminal_write`/`terminal_resize`/`terminal_close` (terminal process
-  access), `send`/steer/follow-up/queue edits (start agent runs whose own tool permissions
-  apply), thread/project metadata and non-worktree deletion/fork/archive, attachment
-  upload/delete, and paired-device administration. Terminals and direct `git` CLI
-  invocations inside a workspace are not gated (full permission system deferred).
+- Principal gate (non-human host-TCP callers): default-deny with an explicit allowlist.
+  Anonymous may `ping` only. Bots may `ping`, read-only `git_status`/`git_list_refs`/
+  `git_branch_commits`, approval-gated Git and `workspace_write_file` actions, and
+  `create_thread` (new safe-mode threads only). `list_threads`/`open_thread`/`hello`,
+  `git_file_contents`/`git_diff_preview`, terminal/agent/send/decide/queue/attachment/device/
+  inbound/dori RPCs, thread/project metadata mutations and `shutdown` require Human; host
+  broadcasts are delivered only to authenticated Human clients. Git/file actions retain the
+  audit entries on denial, success, and workspace_error failures described above. Terminals
+  and direct `git` CLI invocations inside a workspace are not gated (full permission system
+  deferred).
 - Tokens are delivered to host/shim children through environment variables and scrubbed from
   the host before it spawns any child. Tokens are not on argv, not persisted, and not logged;
   same-user processes with process-memory inspection could still read env before the scrub.

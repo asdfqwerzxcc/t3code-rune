@@ -50,6 +50,7 @@ pub fn photo(
     let name = path.file_name().map(|name| name.to_string_lossy().into_owned());
     let path = path.to_owned();
     let asked = json!({ "type": "image", "name": name, "mimeType": mime, "sizeBytes": size });
+    let auth_environment = environment.clone();
     app.call(environment, "attachments.createUploadUrl", asked, move |app, tx, answer| {
         let place = answer.ok().and_then(|answer: Value| {
             let id: Id = answer["attachmentId"].as_str()?.into();
@@ -58,8 +59,9 @@ pub fn photo(
         let (Some((id, url)), Some(handle)) = (place, app.handle.clone()) else {
             return then(app, tx, None);
         };
+        let headers = app.server_headers(&auth_environment, "POST", &url);
         std::thread::spawn(move || {
-            let sent = send(&url, mime, &path).then_some(id);
+            let sent = send(&url, mime, &path, headers).then_some(id);
             handle.update(move |app: &mut App, tx: &mut Tx| then(app, tx, sent));
         });
     });
@@ -89,9 +91,14 @@ fn not_saved(app: &mut App, tx: &mut Tx, why: String) {
     toast(app, tx, Toast::error(title).description(why));
 }
 
-fn send(url: &str, mime: &str, path: &Path) -> bool {
+fn send(url: &str, mime: &str, path: &Path, headers: Vec<(&'static str, String)>) -> bool {
     let Ok(bytes) = std::fs::read(path) else { return false };
     let agent: ureq::Agent =
         ureq::Agent::config_builder().timeout_global(Some(Duration::from_secs(120))).build().into();
-    agent.post(url).header("Content-Type", mime).send(&bytes[..]).is_ok()
+    let request = headers
+        .into_iter()
+        .fold(agent.post(url).header("Content-Type", mime), |request, (name, value)| {
+            request.header(name, value)
+        });
+    request.send(&bytes[..]).is_ok()
 }

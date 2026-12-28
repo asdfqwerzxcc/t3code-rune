@@ -100,13 +100,13 @@ pub fn load_or_initialize(state_dir: &Path, cwd: &Path) -> Vec<Project> {
 }
 
 pub fn persist(state_dir: &Path, projects: &[Project]) -> Result<(), String> {
-    std::fs::create_dir_all(state_dir)
+    crate::secure_fs::secure_dir(state_dir)
         .map_err(|error| format!("cannot create state dir: {error}"))?;
     let path = state_dir.join("projects.json");
     let tmp = state_dir.join(format!("projects.json.tmp-{}", std::process::id()));
     let bytes = serde_json::to_vec_pretty(projects)
         .map_err(|error| format!("cannot encode projects: {error}"))?;
-    std::fs::write(&tmp, bytes)
+    crate::secure_fs::write_private(&tmp, &bytes)
         .map_err(|error| format!("cannot write {}: {error}", tmp.display()))?;
     if std::fs::rename(&tmp, &path).is_err() {
         let _ = std::fs::remove_file(&path);

@@ -95,7 +95,7 @@ record("workspace_write_file denied for bot, allowed for human", botWriteDenied.
 const subGrant = await human.rpc({ type: "git_approval_grant", grantee: "dori-bot", cwd, action: "stage" });
 const botStageDenied = await bot.rpc({ type: "git_stage", cwd, paths: ["../outside.txt"], approvalId: subGrant.approvalId });
 record("failed stage audits as error", botStageDenied.type === "workspace_error", { reply: botStageDenied });
-const botReadFailed = await bot.rpc({ type: "git_file_contents", cwd, newPath: "missing.txt", sourceKind: "unstaged" });
+const botReadFailed = await bot.rpc({ type: "git_branch_commits", cwd, baseRef: "--output=injected.txt" });
 record("failed read audits as error", botReadFailed.type === "workspace_error", { reply: botReadFailed });
 
 const humanWt = await human.rpc({ type: "create_thread", title: "Audit WT", workspaceStrategy: { type: "worktree", branch: "e2e-audit-wt" } });
@@ -104,9 +104,9 @@ const botDel = await bot.rpc({ type: "delete_thread", threadId: wtId });
 const humanDel = await human.rpc({ type: "delete_thread", threadId: wtId });
 const auditRaw = existsSync(join(state, "git-audit.jsonl")) ? readFileSync(join(state, "git-audit.jsonl"), "utf8") : "";
 const audit = auditRaw.split("\n").filter(Boolean).map((l) => JSON.parse(l));
-const cleanupDenied = audit.some((e) => e.action === "repo.worktree.remove" && e.actor === "dori-bot" && e.result === "denied" && e.reason === "approval_required");
+const cleanupDenied = audit.some((e) => e.action === "repo.worktree.remove" && e.actor === "dori-bot" && e.result === "denied" && e.reason === "human_required");
 const cleanupOk = audit.some((e) => e.action === "repo.worktree.remove" && e.actor === "local-owner" && e.result === "ok" && e.reason === "clean");
-record("worktree cleanup denial and human cleanup audited", botDel.ok === false && botDel.reason === "approval_required" && humanDel.type === "thread_deleted" && !existsSync(wtPath) && cleanupDenied && cleanupOk, { cleanupDenied, cleanupOk });
+record("worktree cleanup denial and human cleanup audited", botDel.ok === false && botDel.reason === "human_required" && humanDel.type === "thread_deleted" && !existsSync(wtPath) && cleanupDenied && cleanupOk, { cleanupDenied, cleanupOk });
 const stageError = audit.some((e) => e.action === "repo.stage" && e.result === "error");
 const readError = audit.some((e) => e.action === "repo.read" && e.result === "error");
 const fileDenied = audit.some((e) => e.action === "file.write" && e.actor === "dori-bot" && e.result === "denied");

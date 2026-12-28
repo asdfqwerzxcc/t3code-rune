@@ -63,10 +63,15 @@ fn download(app: &mut App, thread: ThreadRef, path: String, reply: Option<Value>
     let base = app.environments.get(&thread.environment).map(|it| it.http_base.clone());
     let relative = reply.and_then(|value| Some(value.get("relativeUrl")?.as_str()?.to_owned()));
     let Some(handle) = app.handle.clone() else { return };
+    let url = base.zip(relative).map(|(base, relative)| {
+        format!("{}/{}", base.trim_end_matches('/'), relative.trim_start_matches('/'))
+    });
+    let headers = url
+        .as_ref()
+        .map(|url| app.server_headers(&thread.environment, "GET", url))
+        .unwrap_or_default();
     thread::spawn(move || {
-        let picture = base.zip(relative).and_then(|(base, relative)| {
-            read(&format!("{}/{}", base.trim_end_matches('/'), relative.trim_start_matches('/')))
-        });
+        let picture = url.and_then(|url| read(&url, headers));
         handle.update(move |app: &mut App, _: &mut Tx| {
             let panel = app.get_mut::<Diffs>().panel_mut(&thread);
             if let Some(entry) = panel.entries.iter_mut().find(|entry| entry.path == path) {
@@ -76,9 +81,12 @@ fn download(app: &mut App, thread: ThreadRef, path: String, reply: Option<Value>
     });
 }
 
-fn read(url: &str) -> Option<Picture> {
+fn read(url: &str, headers: Vec<(&'static str, String)>) -> Option<Picture> {
     let mut bytes = Vec::new();
-    let mut reply = ureq::get(url).call().ok()?;
+    let request = headers
+        .into_iter()
+        .fold(ureq::get(url), |request, (name, value)| request.header(name, value));
+    let mut reply = request.call().ok()?;
     reply.body_mut().as_reader().take(MAX_BYTES).read_to_end(&mut bytes).ok()?;
     let limits = ImageLimits::new().with_first_frame_only(true);
     let decoded = block_on(rune::decode_rgba_scaled(bytes, MAX_SIDE, limits));
