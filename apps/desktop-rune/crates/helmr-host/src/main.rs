@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 
 mod device_pair;
 mod forge;
+mod git_permissions;
 mod git_support;
 mod github;
 mod gitlab;
@@ -32,6 +33,9 @@ mod terminal;
 mod usage_report;
 mod workspace;
 mod worktree;
+
+#[cfg(test)]
+mod git_permissions_tests;
 
 const DEFAULT_ADDR: &str = "127.0.0.1:3765";
 const DEFAULT_PROVIDER: &str = "opencode-go";
@@ -56,6 +60,8 @@ struct Options {
     dori_home: PathBuf,
     dori_bin: String,
     dori_bridge_target: Option<String>,
+    human_token: Option<String>,
+    bot_tokens: Vec<(String, String)>,
 }
 
 fn print_help() {
@@ -79,11 +85,54 @@ fn print_help() {
            --dori-home <dir>        Dori state read-only source (default HELMR_DORI_HOME/DORI_HOME/~/.dori)\n\
            --dori-bin <path>        Dori CLI used for the optional outbound bridge (default dori)\n\
            --dori-bridge-target <t> Override target for Dori CLI sends (default: lead when Dori home exists)\n\
-           --help                   Show this help"
+           --help                   Show this help\n\
+         \n\
+         Connection tokens are read from the environment only:\n\
+           HELMR_HOST_HUMAN_TOKEN   Authenticates a connection as the local human owner\n\
+           HELMR_HOST_BOT_TOKENS    Comma-separated <actor>=<token> bot connection tokens"
     );
 }
 
+fn scrub_host_token_env() {
+    unsafe {
+        std::env::remove_var("HELMR_HOST_HUMAN_TOKEN");
+        std::env::remove_var("HELMR_HOST_TOKEN");
+        std::env::remove_var("HELMR_HOST_BOT_TOKENS");
+        std::env::remove_var("HELMR_T3_TOKEN");
+        std::env::remove_var("T3_TOKEN");
+        std::env::remove_var("T3_URL");
+    }
+}
+
+fn parse_bot_token(spec: &str) -> Result<(String, String), String> {
+    let Some((actor, token)) = spec.split_once('=') else {
+        return Err("bot token expects <actor>=<token>".into());
+    };
+    let actor = actor.trim();
+    if actor.is_empty()
+        || token.is_empty()
+        || actor == git_permissions::HUMAN_ACTOR
+        || actor == git_permissions::ANONYMOUS_ACTOR
+    {
+        return Err("bot token needs a non-human actor and a token".into());
+    }
+    Ok((actor.to_string(), token.to_string()))
+}
+
+fn parse_bot_tokens(spec: &str) -> Result<Vec<(String, String)>, String> {
+    spec.split(',').map(str::trim).filter(|item| !item.is_empty()).map(parse_bot_token).collect()
+}
+
+fn args_request_help(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == "-h" || arg == "--help")
+}
+
 fn parse_args() -> Result<Options, String> {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if args_request_help(&raw_args) {
+        print_help();
+        std::process::exit(0);
+    }
     let mut opts = Options {
         addr: std::env::var("HELMR_HOST_ADDR").unwrap_or_else(|_| DEFAULT_ADDR.to_string()),
         state_dir: std::env::temp_dir().join("helmr-host"),
@@ -104,8 +153,16 @@ fn parse_args() -> Result<Options, String> {
         dori_bridge_target: std::env::var("HELMR_DORI_BRIDGE_TARGET")
             .ok()
             .filter(|value| !value.trim().is_empty()),
+        human_token: std::env::var("HELMR_HOST_HUMAN_TOKEN")
+            .ok()
+            .filter(|value| !value.trim().is_empty()),
+        bot_tokens: std::env::var("HELMR_HOST_BOT_TOKENS")
+            .ok()
+            .map(|value| parse_bot_tokens(&value))
+            .transpose()?
+            .unwrap_or_default(),
     };
-    let mut args = std::env::args().skip(1);
+    let mut args = raw_args.into_iter();
     while let Some(arg) = args.next() {
         let mut take = |name: &str| -> Result<String, String> {
             args.next().ok_or_else(|| format!("{name} needs a value"))
@@ -1327,6 +1384,12 @@ impl Core {
             "PI_MODEL",
             "PI_REASONING_LEVEL",
             "OMO_BROWSER_ENGINE",
+            "HELMR_HOST_HUMAN_TOKEN",
+            "HELMR_HOST_TOKEN",
+            "HELMR_HOST_BOT_TOKENS",
+            "HELMR_T3_TOKEN",
+            "T3_TOKEN",
+            "T3_URL",
         ] {
             command.env_remove(name);
         }
@@ -2084,6 +2147,12 @@ impl Core {
             "PI_MODEL",
             "PI_REASONING_LEVEL",
             "OMO_BROWSER_ENGINE",
+            "HELMR_HOST_HUMAN_TOKEN",
+            "HELMR_HOST_TOKEN",
+            "HELMR_HOST_BOT_TOKENS",
+            "HELMR_T3_TOKEN",
+            "T3_TOKEN",
+            "T3_URL",
         ] {
             command.env_remove(name);
         }
@@ -3611,6 +3680,8 @@ fn handle_client(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> 
         }
     });
     let mut shutdown = false;
+    let mut principal = git_permissions::Principal::Anonymous;
+    let mut auth_rate = AuthRate::new();
     let reader = BufReader::new(stream);
     for line in reader.lines() {
         let line = match line {
@@ -3630,6 +3701,26 @@ fn handle_client(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> 
             }
         };
         let kind = request.get("type").and_then(Value::as_str).unwrap_or("");
+        if kind == "authenticate" {
+            let token = request.get("token").and_then(Value::as_str).unwrap_or("");
+            let mut response = if principal != git_permissions::Principal::Anonymous {
+                json!({ "type": "error", "message": "connection is already authenticated" })
+            } else if !auth_rate.attempt_allowed() {
+                json!({ "type": "authenticated", "ok": false, "error": "too many failed authentication attempts; try again later" })
+            } else if let Some(resolved) = resolve_principal(&shared, token) {
+                let role = if resolved.is_human() { "human" } else { "bot" };
+                principal = resolved;
+                json!({ "type": "authenticated", "ok": true, "role": role, "actor": principal.actor() })
+            } else {
+                auth_rate.note_failure();
+                json!({ "type": "authenticated", "ok": false, "error": "invalid token" })
+            };
+            if let Some(id) = request.get("id") {
+                response["id"] = id.clone();
+            }
+            send_client(&out, response.to_string());
+            continue;
+        }
         if is_forge_read(kind) {
             // Forge reads wait on an external CLI; run them beside the connection loop so a slow
             // GitLab call never blocks unrelated RPCs (local git_status, terminals) on this client.
@@ -3640,6 +3731,7 @@ fn handle_client(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> 
             let request = request.clone();
             let full_out = Arc::clone(&out);
             let full_request = request.clone();
+            let request_principal = principal.clone();
             let job: ForgeJob = Box::new(move || {
                 let Some(_permit) = forge_read_permit_until(deadline) else {
                     let mut response = json!({
@@ -3654,7 +3746,9 @@ fn handle_client(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> 
                     send_client(&out, response.to_string());
                     return;
                 };
-                if let Some(response) = dispatch_until(&shared, &request, Some(deadline)) {
+                if let Some(response) =
+                    dispatch_until_as(&shared, &request, &request_principal, Some(deadline))
+                {
                     send_client(&out, response.to_string());
                 }
             });
@@ -3670,10 +3764,10 @@ fn handle_client(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> 
                 }
                 send_client(&full_out, response.to_string());
             }
-        } else if let Some(response) = dispatch(&shared, &request) {
+        } else if let Some(response) = dispatch_until_as(&shared, &request, &principal, None) {
             send_client(&out, response.to_string());
         }
-        if kind == "shutdown" {
+        if kind == "shutdown" && principal.is_human() {
             shutdown = true;
             break;
         }
@@ -3703,6 +3797,144 @@ fn request_root_or_error(shared: &Arc<Shared>, request: &Value) -> Result<PathBu
             "message": message,
         })
     })
+}
+
+fn resolve_principal(shared: &Arc<Shared>, token: &str) -> Option<git_permissions::Principal> {
+    if token.is_empty() {
+        return None;
+    }
+    let core = shared.lock();
+    if let Some(human) = core.opts.human_token.as_deref()
+        && token_matches(human, token)
+    {
+        return Some(git_permissions::Principal::Human);
+    }
+    core.opts
+        .bot_tokens
+        .iter()
+        .find(|(_, bot_token)| token_matches(bot_token, token))
+        .map(|(actor, _)| git_permissions::Principal::Bot(actor.clone()))
+}
+
+fn token_matches(expected: &str, presented: &str) -> bool {
+    if expected.is_empty() || expected.len() != presented.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in expected.bytes().zip(presented.bytes()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+const AUTH_WINDOW: Duration = Duration::from_secs(60);
+const AUTH_MAX_FAILURES: u32 = 10;
+
+struct AuthRate {
+    window_start: Instant,
+    failures: u32,
+}
+
+impl AuthRate {
+    fn new() -> Self {
+        Self { window_start: Instant::now(), failures: 0 }
+    }
+
+    fn attempt_allowed(&mut self) -> bool {
+        if self.window_start.elapsed() >= AUTH_WINDOW {
+            self.window_start = Instant::now();
+            self.failures = 0;
+        }
+        self.failures < AUTH_MAX_FAILURES
+    }
+
+    fn note_failure(&mut self) {
+        if self.window_start.elapsed() >= AUTH_WINDOW {
+            self.window_start = Instant::now();
+            self.failures = 0;
+        }
+        self.failures = self.failures.saturating_add(1);
+    }
+}
+
+struct GitGate {
+    state_dir: PathBuf,
+    principal: git_permissions::Principal,
+    repo: String,
+    cwd: PathBuf,
+    scope: String,
+    approval_id: Option<String>,
+}
+
+fn git_repo_key(kind: &str, request: &Value, cwd: &std::path::Path) -> String {
+    let initializes = kind == "git_init"
+        || (kind == "git_approval_grant"
+            && request.get("action").and_then(Value::as_str) == Some("init"));
+    if initializes {
+        git_permissions::canonical_repo(cwd)
+    } else {
+        git_permissions::canonical_repo(&git_support::repo_root(cwd))
+    }
+}
+
+fn git_gate(
+    shared: &Arc<Shared>,
+    request: &Value,
+    root: &std::path::Path,
+    kind: &str,
+    principal: &git_permissions::Principal,
+) -> Result<GitGate, Value> {
+    let state_dir = shared.lock().opts.state_dir.clone();
+    let cwd = match git_support::workspace_cwd(root, request) {
+        Ok(cwd) => cwd,
+        Err(message) => {
+            let mut response = json!({ "ok": false, "type": "error", "message": message });
+            if let Some(id) = request.get("id") {
+                response["id"] = id.clone();
+            }
+            return Err(response);
+        }
+    };
+    let repo = git_repo_key(kind, request, &cwd);
+    let scope =
+        git_permissions::scope_for_request(kind, request).unwrap_or("repo.write").to_string();
+    let approval_id = git_permissions::authorize(
+        &state_dir,
+        principal,
+        &repo,
+        &scope,
+        request.get("approvalId").and_then(Value::as_str),
+    )
+    .map_err(|mut denial| {
+        if let Some(id) = request.get("id") {
+            denial["id"] = id.clone();
+        }
+        denial
+    })?;
+    Ok(GitGate { state_dir, principal: principal.clone(), repo, cwd, scope, approval_id })
+}
+
+impl GitGate {
+    fn finish_result(&self, response: &mut Value) {
+        let ok = response.get("ok").and_then(Value::as_bool) != Some(false)
+            && !matches!(
+                response.get("type").and_then(Value::as_str),
+                Some("error") | Some("workspace_error") | Some("git_permission_denied")
+            )
+            && response.get("denied").and_then(Value::as_bool) != Some(true)
+            && response.get("failure").is_none()
+            && response.get("error").is_none();
+        if let Err(error) = git_permissions::finish(
+            &self.state_dir,
+            &self.principal,
+            &self.repo,
+            &self.scope,
+            self.approval_id.as_deref(),
+            if ok { "ok" } else { "error" },
+        ) {
+            response["auditError"] = json!(error);
+        }
+    }
 }
 
 /// Review history identity is per thread and dialog: OmO dialog ids are only scoped to their
@@ -3823,6 +4055,7 @@ fn delete_project_now<F>(
     core: &mut Core,
     project_id: &str,
     owned_threads: &[String],
+    principal: &git_permissions::Principal,
     reply: &F,
 ) -> Value
 where
@@ -3846,7 +4079,22 @@ where
                     .project_root_for(removed.project_id.as_deref())
                     .map(|(root, _)| root)
                     .unwrap_or_else(|| core.default_project_root());
-                let result = worktree::cleanup_worktree(&project_root, &core.opts.state_dir, path);
+                let mut result =
+                    worktree::cleanup_worktree(&project_root, &core.opts.state_dir, path);
+                let repo = git_permissions::canonical_repo(&git_support::repo_root(&project_root));
+                let removed_ok = result.get("removed").and_then(Value::as_bool) == Some(true);
+                let reason = result.get("reason").and_then(Value::as_str).map(str::to_string);
+                if let Err(error) = git_permissions::record_audit(
+                    &core.opts.state_dir,
+                    principal.actor(),
+                    "repo.worktree.remove",
+                    &repo,
+                    None,
+                    if removed_ok { "ok" } else { "error" },
+                    reason.as_deref(),
+                ) {
+                    result["auditError"] = json!(error);
+                }
                 eprintln!(
                     "helmr-host: project delete thread={thread_id} worktree cleanup={result}"
                 );
@@ -3902,13 +4150,24 @@ fn project_summary(project: &projects::Project) -> Value {
     summary
 }
 
+#[cfg(test)]
 fn dispatch(shared: &Arc<Shared>, request: &Value) -> Option<Value> {
-    dispatch_until(shared, request, None)
+    dispatch_until_as(shared, request, &git_permissions::Principal::Anonymous, None)
 }
 
-fn dispatch_until(
+#[cfg(test)]
+fn dispatch_as(
     shared: &Arc<Shared>,
     request: &Value,
+    principal: &git_permissions::Principal,
+) -> Option<Value> {
+    dispatch_until_as(shared, request, principal, None)
+}
+
+fn dispatch_until_as(
+    shared: &Arc<Shared>,
+    request: &Value,
+    principal: &git_permissions::Principal,
     deadline: Option<Instant>,
 ) -> Option<Value> {
     let id = request.get("id").cloned();
@@ -4000,6 +4259,50 @@ fn dispatch_until(
                         .filter(|thread| thread.project_id.as_deref() == Some(project_id))
                         .map(|thread| thread.id.clone())
                         .collect();
+                    if !principal.is_human()
+                        && core.threads.iter().any(|thread| {
+                            thread.project_id.as_deref() == Some(project_id)
+                                && thread.worktree_path.is_some()
+                        })
+                    {
+                        let project_root = core
+                            .project_root_for(Some(project_id))
+                            .map(|(root, _)| root)
+                            .unwrap_or_else(|| core.default_project_root());
+                        let repo =
+                            git_permissions::canonical_repo(&git_support::repo_root(&project_root));
+                        let audit = git_permissions::record_audit(
+                            &core.opts.state_dir,
+                            principal.actor(),
+                            "repo.worktree.remove",
+                            &repo,
+                            None,
+                            "denied",
+                            Some("approval_required"),
+                        );
+                        let (reason, message) = match audit {
+                            Ok(()) => (
+                                "approval_required",
+                                "Deleting a project with worktrees requires the local human owner."
+                                    .to_string(),
+                            ),
+                            Err(error) => (
+                                "audit_unavailable",
+                                format!(
+                                    "Deleting a project with worktrees was denied and audit failed: {error}"
+                                ),
+                            ),
+                        };
+                        return Some(json!({
+                            "id": request.get("id").cloned().unwrap_or(Value::Null),
+                            "type": "git_permission_denied",
+                            "ok": false,
+                            "denied": true,
+                            "phase": "permission",
+                            "reason": reason,
+                            "message": message
+                        }));
+                    }
                     if core.threads.iter().any(|thread| {
                         thread.project_id.as_deref() == Some(project_id) && thread.running
                     }) {
@@ -4032,10 +4335,16 @@ fn dispatch_until(
                         if expected_ids != actual_ids {
                             reply(&core, false, None, Some("The project's threads changed since confirmation; refresh and try again.".into()))
                         } else {
-                            delete_project_now(&mut core, project_id, &owned_threads, &reply)
+                            delete_project_now(
+                                &mut core,
+                                project_id,
+                                &owned_threads,
+                                principal,
+                                &reply,
+                            )
                         }
                     } else {
-                        delete_project_now(&mut core, project_id, &owned_threads, &reply)
+                        delete_project_now(&mut core, project_id, &owned_threads, principal, &reply)
                     }
                 }
             }
@@ -4054,6 +4363,7 @@ fn dispatch_until(
                 .map(str::trim)
                 .filter(|id| !id.is_empty())
                 .map(str::to_string);
+            let state_dir = shared.lock().opts.state_dir.clone();
             let mut core = shared.lock();
             if let Some(existing) = requested.as_ref().and_then(|id| core.thread_index(id)) {
                 let detail = core.thread_detail(existing);
@@ -4117,7 +4427,25 @@ fn dispatch_until(
                         "helmr-host: creating worktree project={project_id} base={:?} branch={:?} startFromOrigin={start_from_origin}",
                         base, strategy_branch
                     );
-                    match worktree::create_worktree(
+                    let repo =
+                        git_permissions::canonical_repo(&git_support::repo_root(&project_root));
+                    let scope = git_permissions::scope_for_action("branch", false);
+                    let approval_id = match git_permissions::authorize(
+                        &state_dir,
+                        principal,
+                        &repo,
+                        scope,
+                        request.get("approvalId").and_then(Value::as_str),
+                    ) {
+                        Ok(approval_id) => approval_id,
+                        Err(mut denial) => {
+                            if let Some(id) = request.get("id") {
+                                denial["id"] = id.clone();
+                            }
+                            return Some(denial);
+                        }
+                    };
+                    let created = worktree::create_worktree(
                         &project_root,
                         &core.opts.state_dir,
                         &project_id,
@@ -4126,7 +4454,19 @@ fn dispatch_until(
                         base.as_deref(),
                         strategy_branch.as_deref(),
                         start_from_origin,
+                    );
+                    let outcome = if created.is_ok() { "ok" } else { "error" };
+                    if let Err(error) = git_permissions::finish(
+                        &state_dir,
+                        principal,
+                        &repo,
+                        scope,
+                        approval_id.as_deref(),
+                        outcome,
                     ) {
+                        eprintln!("helmr-host: worktree audit failed: {error}");
+                    }
+                    match created {
                         Ok(record) => {
                             branch = Some(record.branch);
                             worktree_path = Some(record.path);
@@ -4509,13 +4849,47 @@ fn dispatch_until(
                 Ok(root) => root,
                 Err(error) => return Some(error),
             };
+            let state_dir = shared.lock().opts.state_dir.clone();
+            let repo = git_permissions::canonical_repo(&git_support::repo_root(&root));
+            let approval_id = match git_permissions::authorize(
+                &state_dir,
+                principal,
+                &repo,
+                "file.write",
+                request.get("approvalId").and_then(Value::as_str),
+            ) {
+                Ok(approval_id) => approval_id,
+                Err(mut denial) => {
+                    if let Some(id) = request.get("id") {
+                        denial["id"] = id.clone();
+                    }
+                    return Some(denial);
+                }
+            };
             let relative = request.get("relativePath").and_then(Value::as_str).unwrap_or("");
             let contents = request.get("contents").and_then(Value::as_str).unwrap_or("");
             let revisions: Option<Vec<String>> = request
                 .get("ifRevisions")
                 .and_then(Value::as_array)
                 .map(|items| items.iter().filter_map(Value::as_str).map(str::to_string).collect());
-            workspace::write_file(&root, relative, contents, revisions.as_deref())
+            let mut result = workspace::write_file(&root, relative, contents, revisions.as_deref());
+            let ok = result.get("ok").and_then(Value::as_bool) != Some(false)
+                && !matches!(
+                    result.get("type").and_then(Value::as_str),
+                    Some("error") | Some("workspace_error")
+                )
+                && result.get("failure").is_none();
+            if let Err(error) = git_permissions::finish(
+                &state_dir,
+                principal,
+                &repo,
+                "file.write",
+                approval_id.as_deref(),
+                if ok { "ok" } else { "error" },
+            ) {
+                result["auditError"] = json!(error);
+            }
+            result
         }
         "terminal_attach" => {
             let thread_id = request.get("threadId").and_then(Value::as_str).unwrap_or("");
@@ -4592,13 +4966,44 @@ fn dispatch_until(
                 Ok(root) => root,
                 Err(error) => return Some(error),
             };
-            match kind {
+            let gate = match git_gate(shared, request, &root, kind, principal) {
+                Ok(gate) => gate,
+                Err(denial) => return Some(denial),
+            };
+            let mut result = match kind {
                 "git_stage" => git_support::stage_files(&root, request),
                 "git_unstage" => git_support::unstage_files(&root, request),
                 "git_branch_commits" => git_support::branch_commits(&root, request),
                 "git_run_action" => git_support::run_stacked_action(&root, request),
                 _ => git_support::init_repo(&root, request),
-            }
+            };
+            gate.finish_result(&mut result);
+            result
+        }
+        "git_approval_grant" => {
+            let root = match request_root_or_error(shared, request) {
+                Ok(root) => root,
+                Err(error) => return Some(error),
+            };
+            let cwd = match git_support::workspace_cwd(&root, request) {
+                Ok(cwd) => cwd,
+                Err(message) => {
+                    let mut response = json!({
+                        "ok": false,
+                        "type": "git_approval_grant",
+                        "denied": true,
+                        "reason": "invalid_cwd",
+                        "message": message,
+                    });
+                    if let Some(id) = request.get("id") {
+                        response["id"] = id.clone();
+                    }
+                    return Some(response);
+                }
+            };
+            let state_dir = shared.lock().opts.state_dir.clone();
+            let repo = git_repo_key("git_approval_grant", request, &cwd);
+            git_permissions::grant(&state_dir, principal, request, &repo)
         }
         "github_pr_list"
         | "github_pr_list_stats"
@@ -4626,33 +5031,57 @@ fn dispatch_until(
                 Ok(root) => root,
                 Err(error) => return Some(error),
             };
-            match git_support::status_with_remote(&root) {
+            let gate = match git_gate(shared, request, &root, kind, principal) {
+                Ok(gate) => gate,
+                Err(denial) => return Some(denial),
+            };
+            let mut result = match git_support::status_with_remote(&gate.cwd) {
                 Ok((local, remote)) => {
                     json!({ "type": "vcs_status", "local": local, "remote": remote })
                 }
                 Err(message) => json!({ "type": "error", "message": message }),
-            }
+            };
+            gate.finish_result(&mut result);
+            result
         }
         "git_diff_preview" => {
             let root = match request_root_or_error(shared, request) {
                 Ok(root) => root,
                 Err(error) => return Some(error),
             };
-            git_support::diff_preview(&root, request)
+            let gate = match git_gate(shared, request, &root, kind, principal) {
+                Ok(gate) => gate,
+                Err(denial) => return Some(denial),
+            };
+            let mut result = git_support::diff_preview(&gate.cwd, request);
+            gate.finish_result(&mut result);
+            result
         }
         "git_file_contents" => {
             let root = match request_root_or_error(shared, request) {
                 Ok(root) => root,
                 Err(error) => return Some(error),
             };
-            git_support::diff_file_contents(&root, request)
+            let gate = match git_gate(shared, request, &root, kind, principal) {
+                Ok(gate) => gate,
+                Err(denial) => return Some(denial),
+            };
+            let mut result = git_support::diff_file_contents(&gate.cwd, request);
+            gate.finish_result(&mut result);
+            result
         }
         "git_list_refs" => {
             let root = match request_root_or_error(shared, request) {
                 Ok(root) => root,
                 Err(error) => return Some(error),
             };
-            worktree::ref_listing(&root, &root)
+            let gate = match git_gate(shared, request, &root, kind, principal) {
+                Ok(gate) => gate,
+                Err(denial) => return Some(denial),
+            };
+            let mut result = worktree::ref_listing(&gate.cwd, &gate.cwd);
+            gate.finish_result(&mut result);
+            result
         }
         "provider_catalog" => shared.lock().catalog_response(),
         "update_settings" => {
@@ -4958,6 +5387,41 @@ fn dispatch_until(
                     "message": format!("unknown thread: {thread_id}"),
                 }));
             };
+            if core.threads[index].worktree_path.is_some() && !principal.is_human() {
+                let project_root = core
+                    .project_root_for(core.threads[index].project_id.as_deref())
+                    .map(|(root, _)| root)
+                    .unwrap_or_else(|| core.default_project_root());
+                let repo = git_permissions::canonical_repo(&git_support::repo_root(&project_root));
+                let audit = git_permissions::record_audit(
+                    &core.opts.state_dir,
+                    principal.actor(),
+                    "repo.worktree.remove",
+                    &repo,
+                    None,
+                    "denied",
+                    Some("approval_required"),
+                );
+                let (reason, message) = match audit {
+                    Ok(()) => (
+                        "approval_required",
+                        "Removing a thread worktree requires the local human owner.".to_string(),
+                    ),
+                    Err(error) => (
+                        "audit_unavailable",
+                        format!("Removing a thread worktree was denied and audit failed: {error}"),
+                    ),
+                };
+                return Some(json!({
+                    "id": request.get("id").cloned().unwrap_or(Value::Null),
+                    "type": "git_permission_denied",
+                    "ok": false,
+                    "denied": true,
+                    "phase": "permission",
+                    "reason": reason,
+                    "message": message
+                }));
+            }
             if core.threads[index].running {
                 json!({ "type": "error", "message": "cannot delete a running thread" })
             } else {
@@ -4977,8 +5441,25 @@ fn dispatch_until(
                             .project_root_for(removed.project_id.as_deref())
                             .map(|(root, _)| root)
                             .unwrap_or_else(|| core.default_project_root());
-                        let result =
+                        let mut result =
                             worktree::cleanup_worktree(&project_root, &core.opts.state_dir, path);
+                        let repo =
+                            git_permissions::canonical_repo(&git_support::repo_root(&project_root));
+                        let removed_ok =
+                            result.get("removed").and_then(Value::as_bool) == Some(true);
+                        let reason =
+                            result.get("reason").and_then(Value::as_str).map(str::to_string);
+                        if let Err(error) = git_permissions::record_audit(
+                            &core.opts.state_dir,
+                            principal.actor(),
+                            "repo.worktree.remove",
+                            &repo,
+                            None,
+                            if removed_ok { "ok" } else { "error" },
+                            reason.as_deref(),
+                        ) {
+                            result["auditError"] = json!(error);
+                        }
                         eprintln!(
                             "helmr-host: thread delete id={thread_id} worktree cleanup={result}"
                         );
@@ -5111,6 +5592,13 @@ fn dispatch_until(
             Err(message) => json!({ "type": "decide_result", "ok": false, "error": message }),
         },
         "shutdown" => {
+            if !principal.is_human() {
+                return Some(json!({
+                    "id": request.get("id").cloned().unwrap_or(Value::Null),
+                    "type": "error",
+                    "message": "shutdown requires the local human owner"
+                }));
+            }
             shared.terminals.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).close_all();
             let mut core = shared.lock();
             core.pairing.shutdown();
@@ -5137,6 +5625,7 @@ fn main() {
             std::process::exit(2);
         }
     };
+    scrub_host_token_env();
     if let Err(error) = std::fs::create_dir_all(&opts.state_dir) {
         eprintln!("helmr-host: cannot create state dir {}: {error}", opts.state_dir.display());
         std::process::exit(1);
@@ -5232,6 +5721,8 @@ mod tests {
                 .join(format!("helmr-host-test-dori-{name}-{}", std::process::id())),
             dori_bin: "dori".into(),
             dori_bridge_target: None,
+            human_token: None,
+            bot_tokens: Vec::new(),
         }
     }
 
@@ -5282,8 +5773,13 @@ mod tests {
                 "message": message
             })
         };
-        let removed =
-            delete_project_now(&mut core, "helmr-project", &["thr-del-1".to_string()], &reply);
+        let removed = delete_project_now(
+            &mut core,
+            "helmr-project",
+            &["thr-del-1".to_string()],
+            &git_permissions::Principal::Human,
+            &reply,
+        );
         assert_eq!(removed["ok"], true);
         assert_eq!(removed["removedThreadIds"], json!(["thr-del-1"]));
         assert!(core.threads.is_empty());
@@ -6538,8 +7034,13 @@ mod tests {
         };
         {
             let mut core = shared.lock();
-            let removed =
-                delete_project_now(&mut core, "helmr-project", &["thr-proj".to_string()], &reply);
+            let removed = delete_project_now(
+                &mut core,
+                "helmr-project",
+                &["thr-proj".to_string()],
+                &git_permissions::Principal::Human,
+                &reply,
+            );
             assert_eq!(removed["ok"], true);
             assert!(
                 core.review_history.is_empty(),
@@ -6734,5 +7235,70 @@ mod tests {
             !response["message"].as_str().unwrap_or("").contains("unknown request type"),
             "{response}"
         );
+    }
+
+    #[test]
+    fn host_credentials_are_removed_from_process_env_before_children_spawn() {
+        unsafe {
+            std::env::set_var("HELMR_HOST_HUMAN_TOKEN", "human-env-secret");
+            std::env::set_var("HELMR_HOST_TOKEN", "host-env-secret");
+            std::env::set_var("HELMR_HOST_BOT_TOKENS", "dori-bot=bot-env-secret");
+            std::env::set_var("HELMR_T3_TOKEN", "shim-env-secret");
+            std::env::set_var("T3_TOKEN", "t3-env-secret");
+            std::env::set_var("T3_URL", "http://127.0.0.1:9");
+        }
+        scrub_host_token_env();
+        assert!(std::env::var_os("HELMR_HOST_HUMAN_TOKEN").is_none());
+        assert!(std::env::var_os("HELMR_HOST_TOKEN").is_none());
+        assert!(std::env::var_os("HELMR_HOST_BOT_TOKENS").is_none());
+        assert!(std::env::var_os("HELMR_T3_TOKEN").is_none());
+        assert!(std::env::var_os("T3_TOKEN").is_none());
+        assert!(std::env::var_os("T3_URL").is_none());
+        let output = if cfg!(windows) {
+            Command::new("cmd").args(["/C", "set"]).output()
+        } else {
+            Command::new("sh").args(["-c", "env"]).output()
+        }
+        .unwrap();
+        let text = String::from_utf8_lossy(&output.stdout);
+        assert!(!text.contains("HELMR_HOST_HUMAN_TOKEN"), "child inherited human token");
+        assert!(!text.contains("HELMR_HOST_TOKEN"), "child inherited host token");
+        assert!(!text.contains("HELMR_HOST_BOT_TOKENS"), "child inherited bot token");
+        assert!(!text.contains("HELMR_T3_TOKEN"), "child inherited shim adapter token");
+        assert!(!text.contains("T3_TOKEN"), "child inherited T3 token");
+        assert!(!text.contains("T3_URL"), "child inherited T3 url");
+        assert!(!text.contains("human-env-secret"));
+        assert!(!text.contains("host-env-secret"));
+        assert!(!text.contains("bot-env-secret"));
+        assert!(!text.contains("shim-env-secret"));
+        assert!(!text.contains("t3-env-secret"));
+    }
+
+    #[test]
+    fn help_args_are_recognized_before_env_validation() {
+        assert!(args_request_help(&["--help".into()]));
+        assert!(args_request_help(&["-h".into()]));
+        assert!(!args_request_help(&["--fixture".into()]));
+    }
+
+    #[test]
+    fn bot_token_parsing_rejects_empty_human_and_anonymous_actors() {
+        for bad in ["", "=", "dori-bot=", "=token", "local-owner=token", "anonymous=token"] {
+            assert!(parse_bot_token(bad).is_err(), "{bad:?} must be rejected");
+        }
+        assert_eq!(
+            parse_bot_token("dori-bot=secret").unwrap(),
+            ("dori-bot".to_string(), "secret".to_string())
+        );
+        assert_eq!(
+            parse_bot_tokens("dori-bot=a, helper=b").unwrap(),
+            vec![
+                ("dori-bot".to_string(), "a".to_string()),
+                ("helper".to_string(), "b".to_string())
+            ]
+        );
+        assert!(parse_bot_tokens("").unwrap().is_empty());
+        assert!(parse_bot_tokens("dori-bot=a,local-owner=b").is_err());
+        assert!(parse_bot_tokens("dori-bot=a,anonymous=b").is_err());
     }
 }

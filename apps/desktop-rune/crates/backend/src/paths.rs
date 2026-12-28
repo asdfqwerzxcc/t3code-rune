@@ -133,7 +133,7 @@ fn resolve(path: &Path) -> PathBuf {
 pub fn clean_env(command: &mut Command) {
     for (name, _) in std::env::vars_os() {
         let text = name.to_string_lossy();
-        if ["T3CODE_", "T3_", "OTEL_"].iter().any(|prefix| text.starts_with(prefix)) {
+        if ["T3CODE_", "T3_", "OTEL_", "HELMR_"].iter().any(|prefix| text.starts_with(prefix)) {
             command.env_remove(&name);
         }
     }
@@ -161,6 +161,30 @@ mod tests {
         assert!(Home::at(real_home()).guarded().is_err());
         assert!(Home::at(real_home().join("userdata/logs/..")).guarded().is_err());
         assert!(Home::at(std::env::temp_dir().join("t3-any")).guarded().is_ok());
+    }
+
+    #[test]
+    fn clean_env_removes_helmr_and_t3_variables() {
+        unsafe {
+            std::env::set_var("HELMR_HOST_BOT_TOKENS", "bot-secret");
+            std::env::set_var("HELMR_HOST_TOKEN", "host-secret");
+            std::env::set_var("T3_TOKEN", "t3-secret");
+        }
+        let mut command = Command::new("unused");
+        clean_env(&mut command);
+        let removed: Vec<String> = command
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(name, _)| name.to_string_lossy().into_owned())
+            .collect();
+        for name in ["HELMR_HOST_BOT_TOKENS", "HELMR_HOST_TOKEN", "T3_TOKEN"] {
+            assert!(removed.iter().any(|entry| entry == name), "{name} not removed: {removed:?}");
+        }
+        unsafe {
+            std::env::remove_var("HELMR_HOST_BOT_TOKENS");
+            std::env::remove_var("HELMR_HOST_TOKEN");
+            std::env::remove_var("T3_TOKEN");
+        }
     }
 
     #[cfg(unix)]

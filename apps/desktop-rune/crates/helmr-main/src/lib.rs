@@ -137,10 +137,10 @@ fn log_pair(state_dir: &Path, name: &str) -> Result<(std::fs::File, std::fs::Fil
 /// T3 main app at the adapter. Call once before the app registers its crates.
 pub fn launch() -> Result<(), String> {
     if let Some((url, _token)) = existing_attach() {
-        // SAFETY: called on the main thread before any app/worker threads read these variables.
         unsafe {
             std::env::set_var("HELMR_ACTIVE", "1");
         }
+        scrub_launcher_env();
         eprintln!("helmr: T3 main UI attached to existing shim {url}");
         return Ok(());
     }
@@ -152,22 +152,27 @@ pub fn launch() -> Result<(), String> {
     std::fs::create_dir_all(&host_dir)
         .map_err(|error| format!("cannot create HelmR host dir {}: {error}", host_dir.display()))?;
 
-    let host_addr = match env_nonempty("HELMR_HOST_ADDR") {
+    let host_addr_override = env_nonempty("HELMR_HOST_ADDR");
+    let host_token =
+        resolve_host_token(host_addr_override.as_deref(), env_nonempty("HELMR_HOST_TOKEN"))?;
+    let host_addr = match host_addr_override {
         Some(addr) => addr,
         None => {
             let host_file = host_dir.join("host.json");
             // A previous run's address file must not be read before the new host writes its own.
             let _ = std::fs::remove_file(&host_file);
-            spawn_host(&state_dir, &host_dir)?;
+            spawn_host(&state_dir, &host_dir, &host_token)?;
             wait_for_host_file(&host_file)?
         }
     };
 
     let shim_addr = env_nonempty("HELMR_SHIM_ADDR")
         .unwrap_or_else(|| format!("127.0.0.1:{}", free_port().unwrap_or(0)));
-    let token = env_nonempty("HELMR_T3_TOKEN")
-        .unwrap_or_else(|| format!("helmr-{:x}-{}", std::process::id(), now_ms()));
-    spawn_shim(&state_dir, &host_addr, &shim_addr, &token)?;
+    let token = match env_nonempty("HELMR_T3_TOKEN") {
+        Some(token) => token,
+        None => random_token()?,
+    };
+    spawn_shim(&state_dir, &host_addr, &shim_addr, &token, &host_token)?;
     wait_for_tcp(&shim_addr)?;
 
     let url = format!("http://{shim_addr}");
@@ -177,11 +182,12 @@ pub fn launch() -> Result<(), String> {
         std::env::set_var("T3_TOKEN", &token);
         std::env::set_var("HELMR_ACTIVE", "1");
     }
+    scrub_launcher_env();
     eprintln!("helmr: T3 main UI attached to {url} (host {host_addr})");
     Ok(())
 }
 
-fn spawn_host(state_dir: &Path, host_dir: &Path) -> Result<(), String> {
+fn spawn_host(state_dir: &Path, host_dir: &Path, host_token: &str) -> Result<(), String> {
     let bin = binary("HELMR_HOST_BIN", "helmr-host");
     let (log, log_err) = log_pair(state_dir, "helmr-host.log")?;
     let spawn_addr = env_nonempty("HELMR_SPAWN_ADDR").unwrap_or_else(|| "127.0.0.1:0".into());
@@ -198,6 +204,7 @@ fn spawn_host(state_dir: &Path, host_dir: &Path) -> Result<(), String> {
         .stdin(Stdio::piped())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log_err));
+    scrub_host_spawn_env(&mut command, host_token);
     if env_truthy("HELMR_FIXTURE") {
         command.arg("--fixture");
     }
@@ -241,6 +248,38 @@ fn spawn_host(state_dir: &Path, host_dir: &Path) -> Result<(), String> {
     Ok(())
 }
 
+fn scrub_launcher_env() {
+    unsafe {
+        for name in [
+            "HELMR_HOST_HUMAN_TOKEN",
+            "HELMR_HOST_TOKEN",
+            "HELMR_HOST_BOT_TOKENS",
+            "HELMR_T3_TOKEN",
+        ] {
+            std::env::remove_var(name);
+        }
+    }
+}
+
+fn scrub_host_spawn_env(command: &mut Command, host_token: &str) {
+    command
+        .env("HELMR_HOST_HUMAN_TOKEN", host_token)
+        .env_remove("HELMR_HOST_TOKEN")
+        .env_remove("HELMR_T3_TOKEN")
+        .env_remove("T3_TOKEN")
+        .env_remove("T3_URL");
+}
+
+fn scrub_shim_spawn_env(command: &mut Command, token: &str, host_token: &str) {
+    command
+        .env("HELMR_T3_TOKEN", token)
+        .env("HELMR_HOST_TOKEN", host_token)
+        .env_remove("HELMR_HOST_HUMAN_TOKEN")
+        .env_remove("HELMR_HOST_BOT_TOKENS")
+        .env_remove("T3_TOKEN")
+        .env_remove("T3_URL");
+}
+
 fn wait_for_host_file(host_file: &Path) -> Result<String, String> {
     let deadline = Instant::now() + Duration::from_secs(12);
     loop {
@@ -263,6 +302,7 @@ fn spawn_shim(
     host_addr: &str,
     shim_addr: &str,
     token: &str,
+    host_token: &str,
 ) -> Result<(), String> {
     let bin = binary("HELMR_SHIM_BIN", "helmr-t3shim");
     let (log, log_err) = log_pair(state_dir, "helmr-t3shim.log")?;
@@ -272,12 +312,11 @@ fn spawn_shim(
         .arg(host_addr)
         .arg("--addr")
         .arg(shim_addr)
-        .arg("--token")
-        .arg(token)
         .arg("--exit-on-stdin-eof")
         .stdin(Stdio::piped())
         .stdout(Stdio::from(log))
         .stderr(Stdio::from(log_err));
+    scrub_shim_spawn_env(&mut command, token, host_token);
     hide_console(&mut command);
     let mut child = command
         .spawn()
@@ -319,6 +358,67 @@ fn now_ms() -> u128 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis()
+}
+
+fn resolve_host_token(attach: Option<&str>, explicit: Option<String>) -> Result<String, String> {
+    let explicit = explicit.map(|value| value.trim().to_string()).filter(|value| !value.is_empty());
+    if attach.is_some() {
+        return explicit.ok_or_else(|| {
+            "HELMR_HOST_ADDR attach requires an explicit HELMR_HOST_TOKEN for the existing host"
+                .to_string()
+        });
+    }
+    match explicit {
+        Some(token) => Ok(token),
+        None => random_token(),
+    }
+}
+
+fn random_token() -> Result<String, String> {
+    random_token_from(fill_random)
+}
+
+fn random_token_from(fill: impl FnOnce(&mut [u8]) -> Result<(), String>) -> Result<String, String> {
+    let mut bytes = [0u8; 32];
+    fill(&mut bytes)?;
+    if bytes.iter().all(|byte| *byte == 0) {
+        return Err("random source returned all-zero bytes".into());
+    }
+    Ok(bytes.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+#[cfg(windows)]
+fn fill_random(bytes: &mut [u8]) -> Result<(), String> {
+    #[link(name = "bcrypt")]
+    unsafe extern "system" {
+        fn BCryptGenRandom(
+            h_algorithm: *mut std::ffi::c_void,
+            pb_buffer: *mut u8,
+            cb_buffer: u32,
+            dw_flags: u32,
+        ) -> i32;
+    }
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 2;
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            bytes.as_mut_ptr(),
+            bytes.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status != 0 {
+        return Err(format!("BCryptGenRandom failed with status {status:#x}"));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn fill_random(bytes: &mut [u8]) -> Result<(), String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open("/dev/urandom")
+        .map_err(|error| format!("cannot open /dev/urandom: {error}"))?;
+    file.read_exact(bytes).map_err(|error| format!("cannot read /dev/urandom: {error}"))
 }
 
 fn stop_children() {
@@ -367,6 +467,82 @@ mod tests {
         for value in ["", "0", "false", "no", "off", "other"] {
             assert!(!truthy_value(value), "{value}");
         }
+    }
+
+    #[test]
+    fn launcher_env_scrubs_helmr_tokens() {
+        unsafe {
+            std::env::set_var("HELMR_HOST_HUMAN_TOKEN", "a");
+            std::env::set_var("HELMR_HOST_TOKEN", "b");
+            std::env::set_var("HELMR_HOST_BOT_TOKENS", "c");
+            std::env::set_var("HELMR_T3_TOKEN", "d");
+        }
+        scrub_launcher_env();
+        for name in [
+            "HELMR_HOST_HUMAN_TOKEN",
+            "HELMR_HOST_TOKEN",
+            "HELMR_HOST_BOT_TOKENS",
+            "HELMR_T3_TOKEN",
+        ] {
+            assert!(std::env::var_os(name).is_none(), "{name} must be scrubbed from app env");
+        }
+    }
+
+    #[test]
+    fn spawn_env_scrubs_unrelated_tokens() {
+        let mut host = Command::new("unused");
+        scrub_host_spawn_env(&mut host, "host-secret");
+        let host_envs: Vec<(String, Option<String>)> = host
+            .get_envs()
+            .map(|(k, v)| {
+                (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))
+            })
+            .collect();
+        assert!(host_envs.iter().any(|(k, v)| k == "HELMR_HOST_HUMAN_TOKEN" && v.is_some()));
+        for name in ["HELMR_HOST_TOKEN", "HELMR_T3_TOKEN", "T3_TOKEN", "T3_URL"] {
+            assert!(
+                host_envs.iter().any(|(k, v)| k == name && v.is_none()),
+                "host spawn must remove {name}: {host_envs:?}"
+            );
+        }
+        let mut shim = Command::new("unused");
+        scrub_shim_spawn_env(&mut shim, "adapter-secret", "host-secret");
+        let shim_envs: Vec<(String, Option<String>)> = shim
+            .get_envs()
+            .map(|(k, v)| {
+                (k.to_string_lossy().into_owned(), v.map(|v| v.to_string_lossy().into_owned()))
+            })
+            .collect();
+        assert!(shim_envs.iter().any(|(k, v)| k == "HELMR_T3_TOKEN" && v.is_some()));
+        assert!(shim_envs.iter().any(|(k, v)| k == "HELMR_HOST_TOKEN" && v.is_some()));
+        for name in ["HELMR_HOST_HUMAN_TOKEN", "HELMR_HOST_BOT_TOKENS", "T3_TOKEN", "T3_URL"] {
+            assert!(
+                shim_envs.iter().any(|(k, v)| k == name && v.is_none()),
+                "shim spawn must remove {name}: {shim_envs:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn attach_requires_an_explicit_host_token() {
+        assert!(resolve_host_token(Some("127.0.0.1:1"), None).is_err());
+        assert!(resolve_host_token(Some("127.0.0.1:1"), Some("  ".into())).is_err());
+        assert_eq!(resolve_host_token(Some("127.0.0.1:1"), Some(" tok ".into())).unwrap(), "tok");
+        let spawned = resolve_host_token(None, None).unwrap();
+        assert_eq!(spawned.len(), 64);
+        assert!(spawned.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
+
+    #[test]
+    fn rng_failure_is_an_error_not_a_zero_token() {
+        assert!(random_token_from(|_| Err("rng failed".into())).is_err());
+        assert!(
+            random_token_from(|bytes| {
+                bytes.fill(0);
+                Ok(())
+            })
+            .is_err()
+        );
     }
 
     #[test]

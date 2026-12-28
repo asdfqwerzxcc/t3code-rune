@@ -29,6 +29,7 @@ struct Opts {
     addr: String,
     host_addr: String,
     token: String,
+    host_token: String,
     exit_on_stdin_eof: bool,
 }
 
@@ -36,35 +37,71 @@ fn print_help() {
     println!(
         "helmr-t3shim — T3-RPC compatible localhost adapter for helmr-host\n\n\
          USAGE:\n  helmr-t3shim --host-addr 127.0.0.1:PORT [--addr 127.0.0.1:PORT] [--token TOKEN] [--exit-on-stdin-eof]\n\n\
-         OPTIONS:\n  --host-addr ADDR       helmr-host TCP JSONL address (required)\n  --addr ADDR            localhost address to serve HTTP + WebSocket (default 127.0.0.1:0)\n  --token TOKEN          bearer/ticket token accepted by the adapter (default helmr-token)\n  --exit-on-stdin-eof    exit when stdin closes (app shutdown)\n  -h, --help             show this help"
+         OPTIONS:\n  --host-addr ADDR       helmr-host TCP JSONL address (required)\n  --addr ADDR            localhost address to serve HTTP + WebSocket (default 127.0.0.1:0)\n  --token TOKEN          bearer/ticket token accepted by the adapter (required; or HELMR_T3_TOKEN)\n  --exit-on-stdin-eof    exit when stdin closes (app shutdown)\n  -h, --help             show this help\n\n\
+         ENV:\n  HELMR_T3_TOKEN         adapter token (required when --token is absent)\n  HELMR_HOST_TOKEN       host connection token (required; human owner role)"
     );
 }
 
-fn parse_args() -> Result<Opts, String> {
+fn resolve_adapter_token(flag: Option<String>, env: Option<String>) -> Result<String, String> {
+    let candidate =
+        flag.or(env).map(|value| value.trim().to_string()).filter(|value| !value.is_empty());
+    candidate
+        .ok_or_else(|| "an adapter token is required via --token or HELMR_T3_TOKEN".to_string())
+}
+
+fn resolve_host_token_env(env: Option<String>) -> Result<String, String> {
+    env.map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .ok_or_else(|| "a host token is required via HELMR_HOST_TOKEN".to_string())
+}
+
+fn args_request_help(args: &[String]) -> bool {
+    args.iter().any(|arg| arg == "-h" || arg == "--help")
+}
+
+fn parse_args_from(
+    raw_args: Vec<String>,
+    t3_env: Option<String>,
+    host_env: Option<String>,
+) -> Result<Opts, String> {
+    let host_token = resolve_host_token_env(host_env)?;
     let mut opts = Opts {
         addr: "127.0.0.1:0".into(),
         host_addr: String::new(),
-        token: "helmr-token".into(),
+        token: String::new(),
+        host_token,
         exit_on_stdin_eof: false,
     };
-    let mut args = std::env::args().skip(1);
+    let mut args = raw_args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
             "--addr" => opts.addr = args.next().ok_or("--addr needs a value")?,
             "--host-addr" => opts.host_addr = args.next().ok_or("--host-addr needs a value")?,
             "--token" => opts.token = args.next().ok_or("--token needs a value")?,
             "--exit-on-stdin-eof" => opts.exit_on_stdin_eof = true,
-            "-h" | "--help" => {
-                print_help();
-                std::process::exit(0);
-            }
+            "-h" | "--help" => return Err("--help".into()),
             other => return Err(format!("unknown argument: {other}")),
         }
     }
     if opts.host_addr.trim().is_empty() {
         return Err("--host-addr is required".into());
     }
+    let flag = if opts.token.trim().is_empty() { None } else { Some(opts.token) };
+    opts.token = resolve_adapter_token(flag, t3_env)?;
     Ok(opts)
+}
+
+fn parse_args() -> Result<Opts, String> {
+    let raw_args: Vec<String> = std::env::args().skip(1).collect();
+    if args_request_help(&raw_args) {
+        print_help();
+        std::process::exit(0);
+    }
+    parse_args_from(
+        raw_args,
+        std::env::var("HELMR_T3_TOKEN").ok(),
+        std::env::var("HELMR_HOST_TOKEN").ok(),
+    )
 }
 
 fn main() {
@@ -111,6 +148,7 @@ fn run(opts: Opts) -> Result<(), String> {
             .spawn(move || host_reader(reader, host, state))
             .map_err(|error| format!("could not start host reader: {error}"))?;
     }
+    authenticate_host(&host, &opts.host_token)?;
 
     let listener = TcpListener::bind(&opts.addr)
         .map_err(|error| format!("could not bind {}: {error}", opts.addr))?;
@@ -188,12 +226,19 @@ impl Host {
         }
         match rx.recv_timeout(Duration::from_secs(25)) {
             Ok(value) => {
-                if value.get("type").and_then(Value::as_str) == Some("error") {
-                    Err(value
+                let kind = value.get("type").and_then(Value::as_str).unwrap_or("");
+                let denied = value.get("denied").and_then(Value::as_bool) == Some(true);
+                if kind == "error" || kind == "git_permission_denied" || denied {
+                    let reason = value.get("reason").and_then(Value::as_str).unwrap_or("");
+                    let message = value
                         .get("message")
                         .and_then(Value::as_str)
-                        .unwrap_or("helmr-host refused the request")
-                        .to_string())
+                        .unwrap_or("helmr-host refused the request");
+                    if reason.is_empty() {
+                        Err(message.to_string())
+                    } else {
+                        Err(format!("{reason}: {message}"))
+                    }
                 } else {
                     Ok(value)
                 }
@@ -280,6 +325,89 @@ fn percent_decode(text: &str) -> String {
         index += 1;
     }
     String::from_utf8_lossy(&out).into_owned()
+}
+
+fn authenticate_host(host: &Host, token: &str) -> Result<(), String> {
+    let reply = host.call(json!({"type": "authenticate", "token": token}))?;
+    let ok = reply.get("type").and_then(Value::as_str) == Some("authenticated")
+        && reply.get("ok").and_then(Value::as_bool) == Some(true);
+    if ok {
+        Ok(())
+    } else {
+        let reason = reply
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("host did not authenticate the shim token");
+        Err(format!("helmr-host rejected the host token: {reason}"))
+    }
+}
+
+fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
+    if left.is_empty() || left.len() != right.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in left.iter().zip(right.iter()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+fn query_param(query: &str, name: &str) -> Option<String> {
+    query.split('&').find_map(|pair| {
+        let (key, value) = pair.split_once('=')?;
+        (key == name).then(|| percent_decode(value))
+    })
+}
+
+fn random_hex(bytes: usize) -> Result<String, String> {
+    random_hex_from(bytes, fill_random)
+}
+
+fn random_hex_from(
+    bytes: usize,
+    fill: impl FnOnce(&mut [u8]) -> Result<(), String>,
+) -> Result<String, String> {
+    let mut buf = vec![0u8; bytes];
+    fill(&mut buf)?;
+    if buf.iter().all(|byte| *byte == 0) {
+        return Err("random source returned all-zero bytes".into());
+    }
+    Ok(buf.iter().map(|byte| format!("{byte:02x}")).collect())
+}
+
+#[cfg(windows)]
+fn fill_random(bytes: &mut [u8]) -> Result<(), String> {
+    #[link(name = "bcrypt")]
+    unsafe extern "system" {
+        fn BCryptGenRandom(
+            h_algorithm: *mut std::ffi::c_void,
+            pb_buffer: *mut u8,
+            cb_buffer: u32,
+            dw_flags: u32,
+        ) -> i32;
+    }
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 2;
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            bytes.as_mut_ptr(),
+            bytes.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status != 0 {
+        return Err(format!("BCryptGenRandom failed with status {status:#x}"));
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn fill_random(bytes: &mut [u8]) -> Result<(), String> {
+    use std::io::Read;
+    let mut file = std::fs::File::open("/dev/urandom")
+        .map_err(|error| format!("cannot open /dev/urandom: {error}"))?;
+    file.read_exact(bytes).map_err(|error| format!("cannot read /dev/urandom: {error}"))
 }
 
 fn find_subsequence(haystack: &[u8], needle: &[u8]) -> Option<usize> {
@@ -417,9 +545,22 @@ fn handle_http(
         }
     }
 
+    let query = target.split_once('?').map(|(_, query)| query).unwrap_or("");
     let upgrade =
         headers.get("upgrade").is_some_and(|value| value.eq_ignore_ascii_case("websocket"));
     if path == "/ws" && upgrade {
+        let ticket = query_param(query, "wsTicket").unwrap_or_default();
+        let ticket_ok = {
+            let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+            match state.tickets.remove(&ticket) {
+                Some(expires_at) => expires_at >= now_ms(),
+                None => false,
+            }
+        };
+        if !ticket_ok {
+            respond_text(&mut stream, "401 Unauthorized", "missing or invalid websocket ticket");
+            return Ok(());
+        }
         let _ = stream.set_read_timeout(None);
         let prefixed = PrefixedStream { prefix: Cursor::new(buf), inner: stream };
         match tungstenite::accept(prefixed) {
@@ -457,15 +598,71 @@ fn handle_http(
             );
         }
         ("POST", "/oauth/token") => {
+            let body_end = total.min(buf.len());
+            let body = String::from_utf8_lossy(&buf[head_end..body_end]);
+            let credential = body
+                .split('&')
+                .find_map(|pair| {
+                    let (key, value) = pair.split_once('=')?;
+                    (key == "subject_token").then(|| percent_decode(value))
+                })
+                .unwrap_or_default();
             let token = state.lock().unwrap_or_else(PoisonError::into_inner).token.clone();
-            respond_json(
-                &mut stream,
-                "200 OK",
-                &json!({ "access_token": token, "token_type": "Bearer", "expires_in": 3600 }),
-            );
+            if constant_time_eq(token.as_bytes(), credential.as_bytes()) {
+                respond_json(
+                    &mut stream,
+                    "200 OK",
+                    &json!({ "access_token": token, "token_type": "Bearer", "expires_in": 3600 }),
+                );
+            } else {
+                respond_json(
+                    &mut stream,
+                    "401 Unauthorized",
+                    &json!({
+                        "error": "invalid_grant",
+                        "reason": "missing_credential",
+                        "message": "The environment credential is invalid."
+                    }),
+                );
+            }
         }
         ("POST", "/api/auth/websocket-ticket") => {
-            respond_json(&mut stream, "200 OK", &json!({ "ticket": "helmr-ticket" }));
+            let token = state.lock().unwrap_or_else(PoisonError::into_inner).token.clone();
+            let authorized = headers
+                .get("authorization")
+                .and_then(|value| {
+                    value.strip_prefix("Bearer ").or_else(|| value.strip_prefix("bearer "))
+                })
+                .is_some_and(|presented| constant_time_eq(token.as_bytes(), presented.as_bytes()));
+            if !authorized {
+                respond_json(
+                    &mut stream,
+                    "401 Unauthorized",
+                    &json!({
+                        "reason": "missing_credential",
+                        "message": "An access token is required."
+                    }),
+                );
+                return Ok(());
+            }
+            let ticket = match random_hex(32) {
+                Ok(ticket) => ticket,
+                Err(error) => {
+                    respond_json(
+                        &mut stream,
+                        "500 Internal Server Error",
+                        &json!({"reason": "rng_unavailable", "message": error}),
+                    );
+                    return Ok(());
+                }
+            };
+            {
+                let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
+                let now = now_ms();
+                state.tickets.retain(|_, expires| *expires > now);
+                state.tickets.insert(ticket.clone(), now + 60_000);
+            }
+            respond_json(&mut stream, "200 OK", &json!({ "ticket": ticket }));
         }
         ("GET", "/.well-known/t3/desktop-readiness") => {
             respond_text(&mut stream, "200 OK", "helmr");
@@ -2688,20 +2885,38 @@ fn handle_request(
                 "type": host_type,
                 "cwd": payload.get("cwd").cloned().unwrap_or(json!("")),
                 "paths": payload.get("paths").cloned().unwrap_or(json!([])),
+                "approvalId": payload.get("approvalId").cloned().unwrap_or(Value::Null),
             });
             match host.call(request) {
-                Ok(reply)
-                    if reply.get("type").and_then(Value::as_str) == Some("workspace_error") =>
-                {
-                    eprintln!("helmr-t3shim: {operation} error={}", reply["failure"]);
-                    host_result(&id, Ok(reply))
-                }
-                Ok(reply) => {
+                Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {
                     refresh_vcs(state, host, payload.get("cwd").and_then(Value::as_str));
                     eprintln!("helmr-t3shim: {operation} ok");
                     vec![exit_success(&id, reply)]
                 }
-                Err(error) => vec![exit_failure(&id, &error)],
+                Ok(reply) => {
+                    let reason = reply
+                        .get("reason")
+                        .and_then(Value::as_str)
+                        .or_else(|| reply.get("failure").and_then(Value::as_str))
+                        .unwrap_or("operation_failed");
+                    let message = reply
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("The Git operation was refused.");
+                    eprintln!("helmr-t3shim: {operation} failed reason={reason} message={message}");
+                    vec![exit_failure_fields(
+                        &id,
+                        &json!({
+                            "failure": reason,
+                            "operation": operation,
+                            "message": message,
+                        }),
+                    )]
+                }
+                Err(error) => {
+                    eprintln!("helmr-t3shim: {operation} failed: {error}");
+                    vec![exit_failure(&id, &error)]
+                }
             }
         }
         "pullRequests.list" => {
@@ -3050,6 +3265,35 @@ fn handle_request(
                 "message": "Creating, editing, closing or commenting on issues is disabled in HelmR mode (read-only source control).",
             }),
         )],
+        "git_approval_grant" | "git.approvalGrant" => {
+            let mut request = payload.clone();
+            request["type"] = json!("git_approval_grant");
+            match host.call(request) {
+                Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {
+                    vec![exit_success(&id, reply)]
+                }
+                Ok(reply) => {
+                    let reason =
+                        reply.get("reason").and_then(Value::as_str).unwrap_or("operation_failed");
+                    let message = reply
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("The approval request was refused.");
+                    eprintln!(
+                        "helmr-t3shim: approval grant failed reason={reason} message={message}"
+                    );
+                    vec![exit_failure_fields(
+                        &id,
+                        &json!({
+                            "failure": reason,
+                            "operation": "approval",
+                            "message": message,
+                        }),
+                    )]
+                }
+                Err(error) => vec![exit_failure(&id, &error)],
+            }
+        }
         "git.runStackedAction" => {
             let action_id =
                 payload.get("actionId").and_then(Value::as_str).unwrap_or("").to_string();
@@ -3062,6 +3306,7 @@ fn handle_request(
                 "featureBranch": payload.get("featureBranch").cloned().unwrap_or(json!(false)),
                 "expectedBranch": payload.get("expectedBranch").cloned().unwrap_or(Value::Null),
                 "filePaths": payload.get("filePaths").cloned().unwrap_or(Value::Null),
+                "approvalId": payload.get("approvalId").cloned().unwrap_or(Value::Null),
             });
             let reply = host.call(request);
             let events = match reply {
@@ -6239,6 +6484,7 @@ struct ShimState {
     pending_terminal: HashMap<String, Vec<Value>>,
     engine: String,
     token: String,
+    tickets: HashMap<String, u64>,
     threads: BTreeMap<String, ThreadState>,
     clients: Vec<ClientEntry>,
     next_client: u64,
@@ -6339,6 +6585,7 @@ impl ShimState {
             pending_terminal: HashMap::new(),
             engine: hello.get("engine").and_then(Value::as_str).unwrap_or("omo").to_string(),
             token: token.to_string(),
+            tickets: HashMap::new(),
             threads: BTreeMap::new(),
             clients: Vec::new(),
             next_client: 1,
@@ -9692,5 +9939,426 @@ mod tests {
         assert_eq!(sent[0]["type"], "github_pr_list_stats");
         assert_eq!(sent[0]["refs"][0]["projectId"], "p1");
         assert_eq!(sent[0]["refs"][0]["number"], 5);
+    }
+
+    fn fake_host(responder: impl Fn(&Value) -> Value + Send + 'static) -> (Arc<Host>, TcpStream) {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("fake host port");
+        let addr = listener.local_addr().expect("address");
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("accept shim connection");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let request: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+                let mut reply = responder(&request);
+                reply["id"] = request["id"].clone();
+                if stream.write_all(format!("{reply}\n").as_bytes()).is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+            }
+        });
+        let client = TcpStream::connect(addr).expect("connect fake host");
+        let host = Arc::new(Host::new(&client).expect("host client"));
+        (host, client)
+    }
+
+    #[test]
+    fn permission_denied_replies_surface_as_failures_for_stage_unstage_init() {
+        let (host, client) = fake_host(|request| {
+            json!({
+                "type": "git_permission_denied",
+                "ok": false,
+                "denied": true,
+                "phase": "permission",
+                "reason": "approval_required",
+                "message": format!("Write action for {} requires explicit one-time human approval", request["type"])
+            })
+        });
+        let hello = json!({
+            "project": { "name": "workspace", "root": "." },
+            "model": "test-model", "engine": "omo", "threads": []
+        });
+        let state = Arc::new(Mutex::new(ShimState::new(&hello, "token")));
+        let reader_state = Arc::clone(&state);
+        let reader_host = Arc::clone(&host);
+        std::thread::spawn(move || {
+            host_reader(
+                BufReader::new(client.try_clone().expect("clone")),
+                reader_host,
+                reader_state,
+            )
+        });
+
+        let direct = host.call(json!({"type": "git_stage"}));
+        assert!(direct.is_err(), "denial must be an error: {direct:?}");
+        assert!(direct.unwrap_err().contains("approval_required"), "reason must be surfaced");
+
+        for (method, operation) in
+            [("vcs.stage", "stage"), ("vcs.unstage", "unstage"), ("vcs.init", "init")]
+        {
+            let frames = handle_request(
+                format!("req-{operation}"),
+                method.into(),
+                json!({"cwd": ".", "paths": ["README.md"]}),
+                1,
+                &state,
+                &host,
+            );
+            assert_eq!(frames[0]["exit"]["_tag"], "Failure", "{method}: {frames:?}");
+            let error = frames[0]["exit"]["cause"][0]["error"].to_string();
+            assert!(
+                error.contains("approval_required") && error.contains("human approval"),
+                "{method} failure must surface reason/message: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn unauthenticated_websocket_cannot_reach_host_and_valid_ticket_upgrades() {
+        let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen = Arc::clone(&captured);
+        let host_listener = TcpListener::bind("127.0.0.1:0").expect("fake host port");
+        let host_addr = host_listener.local_addr().expect("host address");
+        std::thread::spawn(move || {
+            let (mut stream, _) = host_listener.accept().expect("host accepts shim");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let request: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+                seen.lock().unwrap().push(request.clone());
+                let reply = json!({"type": "pong", "id": request["id"].clone()});
+                if stream.write_all(format!("{reply}\n").as_bytes()).is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+            }
+        });
+        let host_client = TcpStream::connect(host_addr).expect("connect fake host");
+        let host = Arc::new(Host::new(&host_client).expect("host client"));
+        let hello = json!({
+            "project": { "name": "workspace", "root": "." },
+            "model": "test-model", "engine": "omo", "threads": []
+        });
+        let state = Arc::new(Mutex::new(ShimState::new(&hello, "shim-token")));
+        std::thread::spawn({
+            let host = Arc::clone(&host);
+            let state = Arc::clone(&state);
+            let reader = host_client.try_clone().expect("clone");
+            move || host_reader(BufReader::new(reader), host, state)
+        });
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("shim test port");
+        let shim_addr = listener.local_addr().expect("shim address");
+        std::thread::spawn(move || {
+            for stream in listener.incoming().flatten() {
+                let state = Arc::clone(&state);
+                let host = Arc::clone(&host);
+                std::thread::spawn(move || {
+                    let _ = handle_http(stream, state, host);
+                });
+            }
+        });
+
+        fn exchange(addr: std::net::SocketAddr, raw: &str) -> String {
+            let mut stream = TcpStream::connect(addr).expect("connect shim");
+            stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+            stream.write_all(raw.as_bytes()).unwrap();
+            stream.flush().unwrap();
+            let mut out = Vec::new();
+            let _ = stream.read_to_end(&mut out);
+            String::from_utf8_lossy(&out).into_owned()
+        }
+
+        let ws_request = |ticket: &str| {
+            format!(
+                "GET /ws?wsTicket={ticket} HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\nSec-WebSocket-Version: 13\r\n\r\n"
+            )
+        };
+        let no_ticket = exchange(shim_addr, &ws_request(""));
+        assert!(no_ticket.starts_with("HTTP/1.1 401"), "{no_ticket}");
+        let bad_ticket = exchange(shim_addr, &ws_request("not-a-ticket"));
+        assert!(bad_ticket.starts_with("HTTP/1.1 401"), "{bad_ticket}");
+        assert!(captured.lock().unwrap().is_empty(), "unauthenticated WS must not reach host");
+
+        let token_form = "grant_type=token-exchange&subject_token=wrong";
+        let bad_login = exchange(
+            shim_addr,
+            &format!(
+                "POST /oauth/token HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                token_form.len(),
+                token_form
+            ),
+        );
+        assert!(bad_login.starts_with("HTTP/1.1 401"), "{bad_login}");
+        let good_form = "grant_type=token-exchange&subject_token=shim-token";
+        let good_login = exchange(
+            shim_addr,
+            &format!(
+                "POST /oauth/token HTTP/1.1\r\nHost: localhost\r\nContent-Length: {}\r\n\r\n{}",
+                good_form.len(),
+                good_form
+            ),
+        );
+        assert!(good_login.starts_with("HTTP/1.1 200"), "{good_login}");
+        assert!(good_login.contains("access_token"), "{good_login}");
+
+        let no_auth_ticket = exchange(
+            shim_addr,
+            "POST /api/auth/websocket-ticket HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert!(no_auth_ticket.starts_with("HTTP/1.1 401"), "{no_auth_ticket}");
+        let ticket_reply = exchange(
+            shim_addr,
+            "POST /api/auth/websocket-ticket HTTP/1.1\r\nHost: localhost\r\nAuthorization: Bearer shim-token\r\nContent-Length: 0\r\n\r\n",
+        );
+        assert!(ticket_reply.starts_with("HTTP/1.1 200"), "{ticket_reply}");
+        let body = ticket_reply.split("\r\n\r\n").nth(1).unwrap_or("");
+        let ticket_value: Value = serde_json::from_str(body).expect("ticket json");
+        let ticket = ticket_value["ticket"].as_str().expect("ticket string");
+        let upgraded = exchange(shim_addr, &ws_request(ticket));
+        assert!(upgraded.starts_with("HTTP/1.1 101"), "{upgraded}");
+        let reused = exchange(shim_addr, &ws_request(ticket));
+        assert!(reused.starts_with("HTTP/1.1 401"), "one-time ticket must be consumed: {reused}");
+        assert!(captured.lock().unwrap().is_empty(), "auth handshake must not call host");
+    }
+
+    #[test]
+    fn shim_requires_adapter_token_and_verifies_host_auth_reply() {
+        assert!(args_request_help(&["--help".into()]));
+        assert!(args_request_help(&["-h".into()]));
+        assert!(!args_request_help(&["--host-addr".into()]));
+        assert!(
+            parse_args_from(vec!["--host-addr".into(), "127.0.0.1:1".into()], None, None).is_err()
+        );
+        let parsed = parse_args_from(
+            vec!["--host-addr".into(), "127.0.0.1:1".into()],
+            Some("adapter".into()),
+            Some("host".into()),
+        )
+        .unwrap();
+        assert_eq!(parsed.host_token, "host");
+        assert_eq!(parsed.token, "adapter");
+        assert!(resolve_host_token_env(None).is_err());
+        assert!(resolve_host_token_env(Some("  ".into())).is_err());
+        assert_eq!(resolve_host_token_env(Some(" host-tok ".into())).unwrap(), "host-tok");
+        assert!(resolve_adapter_token(None, None).is_err());
+        assert!(resolve_adapter_token(Some("  ".into()), Some(String::new())).is_err());
+        assert_eq!(resolve_adapter_token(None, Some(" envtok ".into())).unwrap(), "envtok");
+        assert_eq!(
+            resolve_adapter_token(Some("flagtok".into()), Some("envtok".into())).unwrap(),
+            "flagtok"
+        );
+        assert!(random_hex(32).unwrap().len() == 64);
+        assert!(random_hex_from(32, |_| Err("rng failed".into())).is_err());
+        assert!(
+            random_hex_from(32, |bytes| {
+                bytes.fill(0);
+                Ok(())
+            })
+            .is_err()
+        );
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let hello = json!({
+                "type": "hello",
+                "project": { "name": "w", "root": "." },
+                "model": "m", "engine": "omo", "threads": []
+            });
+            let _ = stream.write_all(format!("{hello}\n").as_bytes());
+            let _ = stream.flush();
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            let request: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+            let reply = json!({
+                "type": "authenticated",
+                "ok": false,
+                "error": "invalid token",
+                "id": request.get("id").cloned().unwrap_or(Value::Null)
+            });
+            let _ = stream.write_all(format!("{reply}\n").as_bytes());
+            let _ = stream.flush();
+        });
+        let opts = Opts {
+            addr: "127.0.0.1:0".into(),
+            host_addr: addr.to_string(),
+            token: "adapter-token".into(),
+            host_token: "wrong-host-token".into(),
+            exit_on_stdin_eof: false,
+        };
+        let error = run(opts).unwrap_err();
+        assert!(error.contains("rejected the host token"), "{error}");
+    }
+
+    #[test]
+    fn shim_authentication_tolerates_interleaved_event_before_reply() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let hello = json!({
+                "type": "hello",
+                "project": { "name": "w", "root": "." },
+                "model": "m", "engine": "omo", "threads": []
+            });
+            let _ = stream.write_all(format!("{hello}\n").as_bytes());
+            let _ = stream.flush();
+            let mut line = String::new();
+            let _ = reader.read_line(&mut line);
+            let request: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+            let event = json!({
+                "type": "projects_updated",
+                "projects": [{"id": "p-new", "title": "New", "workspaceRoot": "."}]
+            });
+            let _ = stream.write_all(format!("{event}\n").as_bytes());
+            let reply = json!({
+                "type": "authenticated",
+                "ok": true,
+                "role": "human",
+                "actor": "local-owner",
+                "id": request.get("id").cloned().unwrap_or(Value::Null)
+            });
+            let _ = stream.write_all(format!("{reply}\n").as_bytes());
+            let _ = stream.flush();
+        });
+        let client = TcpStream::connect(addr).unwrap();
+        let mut reader = BufReader::new(client.try_clone().unwrap());
+        let mut hello_line = String::new();
+        reader.read_line(&mut hello_line).unwrap();
+        let hello: Value = serde_json::from_str(hello_line.trim()).unwrap();
+        let host = Arc::new(Host::new(&client).unwrap());
+        let state = Arc::new(Mutex::new(ShimState::new(&hello, "adapter-token")));
+        let reader_state = Arc::clone(&state);
+        let reader_host = Arc::clone(&host);
+        std::thread::spawn(move || host_reader(reader, reader_host, reader_state));
+        authenticate_host(&host, "good-token").expect("interleaved event must not break auth");
+        let projects = state.lock().unwrap().projects.clone();
+        assert!(
+            projects.iter().any(|p| p.get("id").and_then(Value::as_str) == Some("p-new")),
+            "event before auth reply must be dispatched: {projects:?}"
+        );
+    }
+
+    #[test]
+    fn shim_forwards_approval_ids_and_grant_route() {
+        let seen = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen_reply = Arc::clone(&seen);
+        let (host, client) = fake_host(move |request| {
+            seen_reply.lock().unwrap().push(request.clone());
+            match request.get("type").and_then(Value::as_str).unwrap_or("") {
+                "git_stage" | "git_unstage" | "git_init" => {
+                    json!({"ok": true, "paths": ["README.md"]})
+                }
+                "git_run_action" => json!({
+                    "ok": true,
+                    "commitSha": "abc123",
+                    "branch": null,
+                    "message": "committed",
+                    "pushed": false
+                }),
+                "git_approval_grant" => json!({
+                    "ok": true,
+                    "type": "git_approval_grant",
+                    "approvalId": "git-appr-9",
+                    "actor": "dori-bot",
+                    "action": "repo.commit"
+                }),
+                _ => json!({"ok": true}),
+            }
+        });
+        let hello = json!({
+            "project": { "name": "workspace", "root": "." },
+            "model": "test-model", "engine": "omo", "threads": []
+        });
+        let state = Arc::new(Mutex::new(ShimState::new(&hello, "token")));
+        let reader_state = Arc::clone(&state);
+        let reader_host = Arc::clone(&host);
+        std::thread::spawn(move || {
+            host_reader(
+                BufReader::new(client.try_clone().expect("clone")),
+                reader_host,
+                reader_state,
+            )
+        });
+
+        for (method, host_type) in
+            [("vcs.stage", "git_stage"), ("vcs.unstage", "git_unstage"), ("vcs.init", "git_init")]
+        {
+            let frames = handle_request(
+                format!("req-{host_type}"),
+                method.into(),
+                json!({"cwd": ".", "paths": ["README.md"], "approvalId": "appr-vcs"}),
+                1,
+                &state,
+                &host,
+            );
+            assert_eq!(frames[0]["exit"]["_tag"], "Success", "{method}: {frames:?}");
+            let sent = seen
+                .lock()
+                .unwrap()
+                .iter()
+                .rev()
+                .find(|req| req["type"] == host_type)
+                .cloned()
+                .unwrap();
+            assert_eq!(sent["approvalId"], "appr-vcs");
+        }
+
+        let frames = handle_request(
+            "req-commit".into(),
+            "git.runStackedAction".into(),
+            json!({
+                "actionId": "a1",
+                "action": "commit",
+                "cwd": ".",
+                "commitMessage": "m",
+                "approvalId": "appr-commit"
+            }),
+            1,
+            &state,
+            &host,
+        );
+        let exit = frames.iter().find(|frame| frame["_tag"] == "Exit").cloned().unwrap();
+        assert_eq!(exit["exit"]["_tag"], "Success", "{frames:?}");
+        let sent = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|req| req["type"] == "git_run_action")
+            .cloned()
+            .unwrap();
+        assert_eq!(sent["approvalId"], "appr-commit");
+
+        let frames = handle_request(
+            "req-grant".into(),
+            "git.approvalGrant".into(),
+            json!({"grantee": "dori-bot", "cwd": ".", "action": "commit"}),
+            1,
+            &state,
+            &host,
+        );
+        assert_eq!(frames[0]["exit"]["_tag"], "Success", "{frames:?}");
+        assert_eq!(frames[0]["exit"]["value"]["approvalId"], "git-appr-9");
+        let sent = seen
+            .lock()
+            .unwrap()
+            .iter()
+            .rev()
+            .find(|req| req["type"] == "git_approval_grant")
+            .cloned()
+            .unwrap();
+        assert_eq!(sent["grantee"], "dori-bot");
     }
 }
