@@ -86,18 +86,36 @@ fn is_denied(value: &Value) -> bool {
         || value.get("type").and_then(Value::as_str) == Some("error")
 }
 
-fn grant_commit(shared: &Arc<Shared>, cwd: &str, grantee: &str) -> Value {
+fn grant_action(shared: &Arc<Shared>, cwd: &str, grantee: &str, action: &str) -> Value {
     dispatch_as(
         shared,
         &json!({
             "type": "git_approval_grant",
             "grantee": grantee,
             "cwd": cwd,
-            "action": "commit"
+            "action": action
         }),
         &Principal::Human,
     )
     .unwrap()
+}
+
+fn grant_commit(shared: &Arc<Shared>, cwd: &str, grantee: &str) -> Value {
+    grant_action(shared, cwd, grantee, "commit")
+}
+
+fn branch_exists(repo: &Path, branch: &str) -> bool {
+    git_support::run_git(
+        repo,
+        &["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")],
+        true,
+    )
+    .map(|(ok, _)| ok)
+    .unwrap_or(false)
+}
+
+fn cached_paths(repo: &Path) -> String {
+    git_support::git_ok(repo, &["diff", "--cached", "--name-only"]).unwrap()
 }
 
 #[test]
@@ -937,5 +955,305 @@ fn poc_tcp_connection_authentication_controls_principal() {
     assert_eq!(bot_grant["ok"], false, "{bot_grant}");
     assert_eq!(bot_grant["reason"], "approval_requires_human", "{bot_grant}");
     assert_eq!(head(&repo), after_human);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn poc_worktree_creation_requires_human_or_one_time_branch_approval() {
+    let base = scratch_base("worktree-gate");
+    let repo = init_repo(&base);
+    let shared = poc_host(&repo, &base);
+    let cwd = repo.display().to_string();
+
+    let anon = dispatch_as(
+        &shared,
+        &json!({
+            "type": "create_thread",
+            "title": "Anon worktree",
+            "workspaceStrategy": {"type": "worktree", "branch": "probe-anon-branch"}
+        }),
+        &Principal::Anonymous,
+    )
+    .unwrap();
+    assert_eq!(anon["ok"], false, "{anon}");
+    assert_eq!(anon["reason"], "approval_required", "{anon}");
+    assert!(!branch_exists(&repo, "probe-anon-branch"));
+
+    let bot_reply = dispatch_as(
+        &shared,
+        &json!({
+            "type": "create_thread",
+            "title": "Bot worktree",
+            "workspaceStrategy": {"type": "worktree", "branch": "probe-bot-branch"}
+        }),
+        &bot("dori-bot"),
+    )
+    .unwrap();
+    assert_eq!(bot_reply["ok"], false, "{bot_reply}");
+    assert_eq!(bot_reply["reason"], "approval_required", "{bot_reply}");
+    assert!(!branch_exists(&repo, "probe-bot-branch"));
+
+    let grant = grant_action(&shared, &cwd, "dori-bot", "branch");
+    assert_eq!(grant["ok"], true, "{grant}");
+    let approval_id = grant["approvalId"].as_str().expect("approval id");
+    let approved = dispatch_as(
+        &shared,
+        &json!({
+            "id": 70,
+            "type": "create_thread",
+            "title": "Bot approved worktree",
+            "workspaceStrategy": {"type": "worktree", "branch": "probe-bot-approved"},
+            "approvalId": approval_id
+        }),
+        &bot("dori-bot"),
+    )
+    .unwrap();
+    assert_eq!(approved["type"], "thread", "{approved}");
+    assert!(branch_exists(&repo, "probe-bot-approved"));
+
+    let human = dispatch_as(
+        &shared,
+        &json!({
+            "type": "create_thread",
+            "title": "Human worktree",
+            "workspaceStrategy": {"type": "worktree", "branch": "probe-human-branch"}
+        }),
+        &Principal::Human,
+    )
+    .unwrap();
+    assert_eq!(human["type"], "thread", "{human}");
+    assert!(branch_exists(&repo, "probe-human-branch"));
+
+    let audit = audit_entries(&base.join("state"));
+    assert!(
+        audit.iter().any(|e| e["actor"] == "dori-bot"
+            && e["action"] == "repo.branch"
+            && e["approval"] == approval_id
+            && e["result"] == "ok"),
+        "{audit:?}"
+    );
+    assert!(
+        audit.iter().any(|e| e["actor"] == "dori-bot"
+            && e["action"] == "repo.branch"
+            && e["approval"].is_null()
+            && e["result"] == "denied"),
+        "{audit:?}"
+    );
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn poc_nested_repo_cannot_use_root_repo_approval() {
+    let base = scratch_base("nested-repo");
+    let repo = init_repo(&base);
+    let nested = init_named_repo(&repo.join("nested"));
+    let root_before = head(&repo);
+    let nested_before = head(&nested);
+    fs::write(repo.join("README.md"), "root change\n").unwrap();
+    fs::write(nested.join("README.md"), "nested change\n").unwrap();
+    let shared = poc_host(&repo, &base);
+    let cwd = repo.display().to_string();
+    let nested_cwd = nested.display().to_string();
+    let thread =
+        dispatch(&shared, &json!({"type": "create_thread", "title": "Root thread"})).unwrap();
+    let thread_id = thread["thread"]["id"].as_str().expect("thread id").to_string();
+
+    let grant = grant_commit(&shared, &cwd, "dori-bot");
+    assert_eq!(grant["ok"], true, "{grant}");
+    let approval_id = grant["approvalId"].as_str().expect("approval id").to_string();
+
+    let nested_reply = dispatch_as(
+        &shared,
+        &json!({
+            "type": "git_run_action",
+            "threadId": thread_id,
+            "cwd": nested_cwd,
+            "action": "commit",
+            "commitMessage": "nested repo bypass",
+            "approvalId": approval_id
+        }),
+        &bot("dori-bot"),
+    )
+    .unwrap();
+    assert_eq!(nested_reply["ok"], false, "{nested_reply}");
+    assert_eq!(nested_reply["reason"], "approval_mismatch", "{nested_reply}");
+    assert_eq!(head(&nested), nested_before, "nested repo must not change");
+    assert_eq!(head(&repo), root_before, "root repo must not change");
+
+    let audit = audit_entries(&base.join("state"));
+    let nested_repo = git_permissions::canonical_repo(&nested);
+    assert!(
+        audit.iter().any(|e| e["actor"] == "dori-bot"
+            && e["action"] == "repo.commit"
+            && e["repo"] == nested_repo.as_str()
+            && e["result"] == "denied"
+            && e["reason"] == "approval_mismatch"),
+        "audit must record the actual nested repo: {audit:?}"
+    );
+
+    let root_reply = dispatch_as(
+        &shared,
+        &json!({
+            "type": "git_run_action",
+            "threadId": thread_id,
+            "cwd": cwd,
+            "action": "commit",
+            "commitMessage": "root repo approved",
+            "approvalId": approval_id
+        }),
+        &bot("dori-bot"),
+    )
+    .unwrap();
+    assert_eq!(root_reply["ok"], true, "{root_reply}");
+    assert_ne!(head(&repo), root_before);
+    assert_eq!(head(&nested), nested_before);
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn poc_stage_unstage_init_denied_then_approved_once() {
+    let base = scratch_base("stage-unstage-init");
+    let repo = init_repo(&base);
+    fs::write(repo.join("README.md"), "staged\n").unwrap();
+    let shared = poc_host(&repo, &base);
+    let cwd = repo.display().to_string();
+
+    let stage_denied = dispatch_as(
+        &shared,
+        &json!({"type": "git_stage", "cwd": cwd, "paths": ["README.md"]}),
+        &bot("dori-bot"),
+    )
+    .unwrap();
+    assert_eq!(stage_denied["ok"], false, "{stage_denied}");
+    assert_eq!(stage_denied["reason"], "approval_required", "{stage_denied}");
+    assert!(cached_paths(&repo).is_empty());
+
+    let stage_grant = grant_action(&shared, &cwd, "dori-bot", "stage");
+    assert_eq!(stage_grant["ok"], true, "{stage_grant}");
+    let stage_approval = stage_grant["approvalId"].as_str().expect("approval id");
+    let staged = dispatch_as(
+        &shared,
+        &json!({
+            "type": "git_stage",
+            "cwd": cwd,
+            "paths": ["README.md"],
+            "approvalId": stage_approval
+        }),
+        &bot("dori-bot"),
+    )
+    .unwrap();
+    assert_eq!(staged["ok"], true, "{staged}");
+    assert!(cached_paths(&repo).contains("README.md"));
+
+    let unstage_denied = dispatch_as(
+        &shared,
+        &json!({"type": "git_unstage", "cwd": cwd, "paths": ["README.md"]}),
+        &bot("dori-bot"),
+    )
+    .unwrap();
+    assert_eq!(unstage_denied["ok"], false, "{unstage_denied}");
+    assert_eq!(unstage_denied["reason"], "approval_required", "{unstage_denied}");
+    let unstage_grant = grant_action(&shared, &cwd, "dori-bot", "unstage");
+    assert_eq!(unstage_grant["ok"], true, "{unstage_grant}");
+    let unstage_approval = unstage_grant["approvalId"].as_str().expect("approval id");
+    let unstaged = dispatch_as(
+        &shared,
+        &json!({
+            "type": "git_unstage",
+            "cwd": cwd,
+            "paths": ["README.md"],
+            "approvalId": unstage_approval
+        }),
+        &bot("dori-bot"),
+    )
+    .unwrap();
+    assert_eq!(unstaged["ok"], true, "{unstaged}");
+    assert!(cached_paths(&repo).is_empty());
+
+    let init_dir = base.join("fresh-repo");
+    fs::create_dir_all(&init_dir).unwrap();
+    let created = dispatch(
+        &shared,
+        &json!({
+            "type": "project_create",
+            "title": "Fresh",
+            "workspaceRoot": init_dir.display().to_string()
+        }),
+    )
+    .unwrap();
+    assert_eq!(created["ok"], true, "{created}");
+    let init_cwd = init_dir.display().to_string();
+    let init_denied =
+        dispatch_as(&shared, &json!({"type": "git_init", "cwd": init_cwd}), &bot("dori-bot"))
+            .unwrap();
+    assert_eq!(init_denied["ok"], false, "{init_denied}");
+    assert_eq!(init_denied["reason"], "approval_required", "{init_denied}");
+    assert!(!init_dir.join(".git").exists());
+    let init_grant = grant_action(&shared, &init_cwd, "dori-bot", "init");
+    assert_eq!(init_grant["ok"], true, "{init_grant}");
+    let init_approval = init_grant["approvalId"].as_str().expect("approval id");
+    let initialized = dispatch_as(
+        &shared,
+        &json!({
+            "type": "git_init",
+            "cwd": init_cwd,
+            "approvalId": init_approval
+        }),
+        &bot("dori-bot"),
+    )
+    .unwrap();
+    assert_eq!(initialized["ok"], true, "{initialized}");
+    assert!(init_dir.join(".git").exists());
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn poc_auth_failures_are_rate_limited() {
+    let base = scratch_base("auth-rate-limit");
+    let repo = init_repo(&base);
+    let before = head(&repo);
+    fs::write(repo.join("README.md"), "rate\n").unwrap();
+    let mut opts = poc_options(&repo, &base);
+    opts.human_token = Some("human-secret".into());
+    let shared = Arc::new(Shared::new(opts));
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = Arc::clone(&shared);
+    std::thread::spawn(move || serve(server, listener));
+
+    let mut stream = TcpStream::connect(addr).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut reader = BufReader::new(stream.try_clone().unwrap());
+    let mut hello = String::new();
+    reader.read_line(&mut hello).unwrap();
+    for attempt in 1..=10u64 {
+        let reply = rpc(
+            &mut stream,
+            &mut reader,
+            attempt,
+            json!({"type": "authenticate", "token": format!("wrong-{attempt}")}),
+        );
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(reply["error"], "invalid token", "{reply}");
+    }
+    let blocked =
+        rpc(&mut stream, &mut reader, 11, json!({"type": "authenticate", "token": "human-secret"}));
+    assert_eq!(blocked["ok"], false, "{blocked}");
+    assert!(blocked["error"].as_str().unwrap_or("").contains("too many"), "{blocked}");
+    let write = rpc(
+        &mut stream,
+        &mut reader,
+        12,
+        json!({
+            "type": "git_run_action",
+            "cwd": repo.display().to_string(),
+            "actor": "local-owner",
+            "action": "commit",
+            "commitMessage": "rate limited spoof"
+        }),
+    );
+    assert_eq!(write["ok"], false, "{write}");
+    assert_eq!(write["reason"], "approval_required", "{write}");
+    assert_eq!(head(&repo), before);
     let _ = fs::remove_dir_all(&base);
 }

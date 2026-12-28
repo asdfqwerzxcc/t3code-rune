@@ -933,7 +933,7 @@ pub fn diff_file_contents(root: &Path, payload: &Value) -> Value {
     }
 }
 
-fn workspace_cwd(root: &Path, payload: &Value) -> Result<PathBuf, String> {
+pub(crate) fn workspace_cwd(root: &Path, payload: &Value) -> Result<PathBuf, String> {
     let root_canon = std::fs::canonicalize(root)
         .map_err(|error| format!("The workspace folder cannot be resolved: {error}"))?;
     let cwd = payload.get("cwd").and_then(Value::as_str).unwrap_or("").trim();

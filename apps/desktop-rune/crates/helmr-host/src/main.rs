@@ -85,15 +85,17 @@ fn print_help() {
            --dori-home <dir>        Dori state read-only source (default HELMR_DORI_HOME/DORI_HOME/~/.dori)\n\
            --dori-bin <path>        Dori CLI used for the optional outbound bridge (default dori)\n\
            --dori-bridge-target <t> Override target for Dori CLI sends (default: lead when Dori home exists)\n\
-           --human-token <token>    Connection token that authenticates the local human owner\n\
-           --bot-token <actor>=<t>  Connection token for a named bot actor (repeatable)\n\
-           --help                   Show this help"
+           --help                   Show this help\n\
+         \n\
+         Connection tokens are read from the environment only:\n\
+           HELMR_HOST_HUMAN_TOKEN   Authenticates a connection as the local human owner\n\
+           HELMR_HOST_BOT_TOKENS    Comma-separated <actor>=<token> bot connection tokens"
     );
 }
 
 fn parse_bot_token(spec: &str) -> Result<(String, String), String> {
     let Some((actor, token)) = spec.split_once('=') else {
-        return Err("--bot-token expects <actor>=<token>".into());
+        return Err("bot token expects <actor>=<token>".into());
     };
     let actor = actor.trim();
     if actor.is_empty()
@@ -101,7 +103,7 @@ fn parse_bot_token(spec: &str) -> Result<(String, String), String> {
         || actor == git_permissions::HUMAN_ACTOR
         || actor == git_permissions::ANONYMOUS_ACTOR
     {
-        return Err("--bot-token needs a non-human actor and a token".into());
+        return Err("bot token needs a non-human actor and a token".into());
     }
     Ok((actor.to_string(), token.to_string()))
 }
@@ -160,8 +162,6 @@ fn parse_args() -> Result<Options, String> {
             "--dori-home" => opts.dori_home = PathBuf::from(take("--dori-home")?),
             "--dori-bin" => opts.dori_bin = take("--dori-bin")?,
             "--dori-bridge-target" => opts.dori_bridge_target = Some(take("--dori-bridge-target")?),
-            "--human-token" => opts.human_token = Some(take("--human-token")?),
-            "--bot-token" => opts.bot_tokens.push(parse_bot_token(&take("--bot-token")?)?),
             "--help" | "-h" => {
                 print_help();
                 std::process::exit(0);
@@ -2756,6 +2756,7 @@ impl Core {
 struct Shared {
     core: Arc<Mutex<Core>>,
     terminals: Arc<Mutex<terminal::TerminalManager>>,
+    auth_rate: Arc<Mutex<AuthRate>>,
 }
 
 /// Reference passed to the OmO stdout reader thread.
@@ -2790,7 +2791,29 @@ impl Shared {
                     core.poll_dori_replies();
                 }
             });
-        Self { core, terminals }
+        Self {
+            core,
+            terminals,
+            auth_rate: Arc::new(Mutex::new(AuthRate { window_start: Instant::now(), failures: 0 })),
+        }
+    }
+
+    fn auth_attempt_allowed(&self) -> bool {
+        let mut rate = self.auth_rate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if rate.window_start.elapsed() >= AUTH_WINDOW {
+            rate.window_start = Instant::now();
+            rate.failures = 0;
+        }
+        rate.failures < AUTH_MAX_FAILURES
+    }
+
+    fn note_auth_failure(&self) {
+        let mut rate = self.auth_rate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if rate.window_start.elapsed() >= AUTH_WINDOW {
+            rate.window_start = Instant::now();
+            rate.failures = 0;
+        }
+        rate.failures = rate.failures.saturating_add(1);
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Core> {
@@ -3005,8 +3028,11 @@ impl Shared {
             core.broadcast_event(thread_id, json!({ "type": "run_started" }));
             core.broadcast_threads();
             drop(core);
-            let feed =
-                Shared { core: Arc::clone(&self.core), terminals: Arc::clone(&self.terminals) };
+            let feed = Shared {
+                core: Arc::clone(&self.core),
+                terminals: Arc::clone(&self.terminals),
+                auth_rate: Arc::clone(&self.auth_rate),
+            };
             let thread_id = thread_id.to_string();
             std::thread::spawn(move || fixture_worker(feed, thread_id, seq, stop));
             return Ok(());
@@ -3672,11 +3698,14 @@ fn handle_client(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> 
             let token = request.get("token").and_then(Value::as_str).unwrap_or("");
             let mut response = if principal != git_permissions::Principal::Anonymous {
                 json!({ "type": "error", "message": "connection is already authenticated" })
+            } else if !shared.auth_attempt_allowed() {
+                json!({ "type": "authenticated", "ok": false, "error": "too many failed authentication attempts; try again later" })
             } else if let Some(resolved) = resolve_principal(&shared, token) {
                 let role = if resolved.is_human() { "human" } else { "bot" };
                 principal = resolved;
                 json!({ "type": "authenticated", "ok": true, "role": role, "actor": principal.actor() })
             } else {
+                shared.note_auth_failure();
                 json!({ "type": "authenticated", "ok": false, "error": "invalid token" })
             };
             if let Some(id) = request.get("id") {
@@ -3769,16 +3798,34 @@ fn resolve_principal(shared: &Arc<Shared>, token: &str) -> Option<git_permission
     }
     let core = shared.lock();
     if let Some(human) = core.opts.human_token.as_deref()
-        && !human.is_empty()
-        && human == token
+        && token_matches(human, token)
     {
         return Some(git_permissions::Principal::Human);
     }
     core.opts
         .bot_tokens
         .iter()
-        .find(|(_, bot_token)| !bot_token.is_empty() && bot_token == token)
+        .find(|(_, bot_token)| token_matches(bot_token, token))
         .map(|(actor, _)| git_permissions::Principal::Bot(actor.clone()))
+}
+
+fn token_matches(expected: &str, presented: &str) -> bool {
+    if expected.is_empty() || expected.len() != presented.len() {
+        return false;
+    }
+    let mut diff = 0u8;
+    for (a, b) in expected.bytes().zip(presented.bytes()) {
+        diff |= a ^ b;
+    }
+    diff == 0
+}
+
+const AUTH_WINDOW: Duration = Duration::from_secs(60);
+const AUTH_MAX_FAILURES: u32 = 10;
+
+struct AuthRate {
+    window_start: Instant,
+    failures: u32,
 }
 
 struct GitGate {
@@ -3797,7 +3844,17 @@ fn git_gate(
     principal: &git_permissions::Principal,
 ) -> Result<GitGate, Value> {
     let state_dir = shared.lock().opts.state_dir.clone();
-    let repo = git_permissions::canonical_repo(root);
+    let cwd = match git_support::workspace_cwd(root, request) {
+        Ok(cwd) => cwd,
+        Err(message) => {
+            let mut response = json!({ "ok": false, "type": "error", "message": message });
+            if let Some(id) = request.get("id") {
+                response["id"] = id.clone();
+            }
+            return Err(response);
+        }
+    };
+    let repo = git_permissions::canonical_repo(&git_support::repo_root(&cwd));
     let scope =
         git_permissions::scope_for_request(kind, request).unwrap_or("repo.write").to_string();
     let approval_id = git_permissions::authorize(
@@ -4031,6 +4088,7 @@ fn project_summary(project: &projects::Project) -> Value {
     summary
 }
 
+#[cfg(test)]
 fn dispatch(shared: &Arc<Shared>, request: &Value) -> Option<Value> {
     dispatch_until_as(shared, request, &git_permissions::Principal::Anonymous, None)
 }
@@ -4193,6 +4251,7 @@ fn dispatch_until_as(
                 .map(str::trim)
                 .filter(|id| !id.is_empty())
                 .map(str::to_string);
+            let state_dir = shared.lock().opts.state_dir.clone();
             let mut core = shared.lock();
             if let Some(existing) = requested.as_ref().and_then(|id| core.thread_index(id)) {
                 let detail = core.thread_detail(existing);
@@ -4256,7 +4315,25 @@ fn dispatch_until_as(
                         "helmr-host: creating worktree project={project_id} base={:?} branch={:?} startFromOrigin={start_from_origin}",
                         base, strategy_branch
                     );
-                    match worktree::create_worktree(
+                    let repo =
+                        git_permissions::canonical_repo(&git_support::repo_root(&project_root));
+                    let scope = git_permissions::scope_for_action("branch", false);
+                    let approval_id = match git_permissions::authorize(
+                        &state_dir,
+                        principal,
+                        &repo,
+                        scope,
+                        request.get("approvalId").and_then(Value::as_str),
+                    ) {
+                        Ok(approval_id) => approval_id,
+                        Err(mut denial) => {
+                            if let Some(id) = request.get("id") {
+                                denial["id"] = id.clone();
+                            }
+                            return Some(denial);
+                        }
+                    };
+                    let created = worktree::create_worktree(
                         &project_root,
                         &core.opts.state_dir,
                         &project_id,
@@ -4265,7 +4342,19 @@ fn dispatch_until_as(
                         base.as_deref(),
                         strategy_branch.as_deref(),
                         start_from_origin,
+                    );
+                    let outcome = if created.is_ok() { "ok" } else { "error" };
+                    if let Err(error) = git_permissions::finish(
+                        &state_dir,
+                        principal,
+                        &repo,
+                        scope,
+                        approval_id.as_deref(),
+                        outcome,
                     ) {
+                        eprintln!("helmr-host: worktree audit failed: {error}");
+                    }
+                    match created {
                         Ok(record) => {
                             branch = Some(record.branch);
                             worktree_path = Some(record.path);

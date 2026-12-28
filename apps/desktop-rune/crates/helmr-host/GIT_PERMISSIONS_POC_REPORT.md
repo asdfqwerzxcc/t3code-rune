@@ -4,72 +4,102 @@ Scope: Minimal PoC request (2026-12-27) — cases a–d only, isolated test repo
 HelmR state, no live `~/.dori`. Base: HelmR main `30cf8d2` (PR #10 helmr-glab), lane branch
 `lane/helmr-dori-bot-permissions`. r1–r5 (full permission system) remain deferred follow-up.
 
-Review round: PR #11 gate at `1432a92` (BLOCK, 2 HIGH + 2 MEDIUM, receipt
-`C:/Users/USER/.dori/receipts/asdfqwerzxcc__Helmr_11@1432a926cea5061c82048801ca44b4cc7ccffa7d.review.txt`)
-found caller-asserted actor identity, non-atomic approval consumption, fail-open
-persistence/audit errors, and missing binding/concurrency tests. This revision fixes all four
-within the Minimal PoC scope.
+Review rounds:
+
+- PR #11 gate at `1432a92` (BLOCK, 2 HIGH + 2 MEDIUM): caller-asserted actor, non-atomic
+  approval consumption, fail-open state/audit, missing binding/concurrency tests — fixed in
+  `b5fcd42`.
+- PR #11 second gate at `b5fcd42` (BLOCK, 3 HIGH + 3 MEDIUM + 1 LOW, receipt
+  `C:/Users/USER/.dori/receipts/asdfqwerzxcc__Helmr_11@b5fcd4272da970f1eb19fa695cb79b9876f59dcc.review.txt`):
+  unauthenticated shim `/ws` inherited Human, `create_thread` worktree bypassed the gate,
+  approval bound to root while executing in a nested repo, stage/unstage/init not grantable,
+  shim reported permission denials as RPC success, weak argv token, and a dead-code warning —
+  fixed in this revision.
 
 ## Diff plan
 
-`git_permissions.rs` now derives the actor from a server-side `Principal` (Human / Bot(actor) /
-Anonymous) authenticated per TCP connection by the host (`--human-token` plus repeatable
-`--bot-token <actor>=<token>`); request JSON `actor` is ignored, anonymous/missing identity
-denies writes and grants, and `helmr-main` generates the per-launch human token and passes it
-to both host (`--human-token`) and shim (`--host-token`, sent as a post-hello `authenticate`
-frame). The approval state cycle is serialized by a process-wide mutex plus an OS file lock
-(`File::try_lock` on `<state>/git-approvals.lock`), uses unique temp files with `sync_all` +
-rename, and propagates state/audit errors fail-closed (`state_unavailable` /
-`audit_unavailable`). `git_permissions_tests.rs` adds spoof/anonymous, expiry, actor/repo
-mismatch, invalid grantee/unsupported action, 8-thread concurrent replay, unwritable
-state/audit, and in-process TCP authentication tests, keeping cases a–d.
+`helmr-host` derives the actor from a server-side `Principal` authenticated per TCP connection
+from environment-provided tokens (`HELMR_HOST_HUMAN_TOKEN`, `HELMR_HOST_BOT_TOKENS`; CLI token
+flags removed); it generates no tokens and never logs/persists them. `helmr-main` generates
+CSPRNG tokens (Windows `BCryptGenRandom`, Unix `/dev/urandom`), passes them to host and shim
+via scrubbed environment variables instead of command-line arguments, and `helmr-t3shim`
+authenticates its host socket from `HELMR_HOST_TOKEN`. The shim now enforces its own auth
+boundary: `/oauth/token` validates the launcher credential constant-time, `/api/auth/websocket-ticket`
+requires `Authorization: Bearer <token>` and issues a one-time CSPRNG ticket, and `/ws` requires
+a valid unconsumed `wsTicket`. `git_permissions.rs` maps `branch`/`stage`/`unstage`/`init` to
+grantable scopes; `git_gate` resolves the actual execution repository through
+`workspace_cwd` + `repo_root` and uses that canonical path for approval matching and audit;
+`create_thread` worktree creation is gated with `repo.branch`; the shim treats
+`git_permission_denied`/`denied`/non-`ok` vcs replies as failures; host TCP auth is
+constant-time and rate-limited; and the test-only `dispatch` wrapper is `#[cfg(test)]`.
 
 ## Connection identity and policy
 
-Connections start as `Principal::Anonymous` (audit actor `anonymous`). A client may send one
-`{"type":"authenticate","token":"…"}` frame; the host resolves the token server-side into:
+Host connections start as `Principal::Anonymous` (audit actor `anonymous`). A client may send
+one `{"type":"authenticate","token":"…"}` frame; the host resolves the token server-side
+(constant-time) into:
 
-- `Human` (`local-owner`) — only the connection presenting `--human-token` (env
-  `HELMR_HOST_HUMAN_TOKEN`). A connection cannot re-authenticate or upgrade after its first
-  successful authentication.
-- `Bot(actor)` — only the connection presenting a matching `--bot-token <actor>=<token>` (env
-  `HELMR_HOST_BOT_TOKENS=actor=token,actor=token`).
-- Anything else stays `Anonymous`; `actor` fields inside request payloads are never read.
+- `Human` (`local-owner`) — only the connection presenting `HELMR_HOST_HUMAN_TOKEN`.
+- `Bot(actor)` — only the connection presenting a matching entry in
+  `HELMR_HOST_BOT_TOKENS` (`actor=token,actor=token`).
+- Anything else stays `Anonymous`; request JSON `actor` fields are never read. A connection
+  cannot re-authenticate or upgrade after its first successful authentication. Failed
+  authentication attempts are rate-limited to 10 per 60-second window; after that even a
+  correct token is rejected until the window resets.
+
+Local launcher/shim path: `helmr-main` generates a fresh CSPRNG human token per launch and
+passes it as env `HELMR_HOST_HUMAN_TOKEN` to `helmr-host` and env `HELMR_HOST_TOKEN` to
+`helmr-t3shim` (and generates the shim adapter token similarly, passed as `HELMR_T3_TOKEN`).
+The shim sends the host `authenticate` frame after hello. The shim's WebSocket/HTTP surface is
+not blanket-Human: `/oauth/token` requires the adapter credential (`subject_token`),
+`/api/auth/websocket-ticket` requires `Authorization: Bearer <adapter token>` and returns a
+single-use 64-hex CSPRNG ticket valid 60 s, and `/ws` rejects missing/unknown/reused tickets
+with HTTP 401 before upgrading.
 
 | Connection principal | Scope | Default | Rule |
 | --- | --- | --- | --- |
-| any (Human/Bot/Anonymous) | `repo.read` (status/diff/log/file contents/refs) | allow | allowed; bot/anonymous reads audited |
-| `Human` (`local-owner`) | read | allow | unchanged local UI behavior; reads not audited |
-| `Human` (`local-owner`) | write (`repo.commit`, `repo.push`, `repo.commit+push`, `repo.branch+commit`, `repo.stage`, `repo.unstage`, `repo.init`) | allow | explicit local human action; audited with `approval: "human-direct"` |
+| any (Human/Bot/Anonymous) | `repo.read` | allow | status/diff/log/file contents/refs; bot/anonymous reads audited |
+| `Human` | read | allow | unchanged local UI behavior; reads not audited |
+| `Human` | write (`repo.commit`, `repo.push`, `repo.commit+push`, `repo.branch+commit`, `repo.stage`, `repo.unstage`, `repo.init`, `repo.branch`) | allow | explicit local human action; audited with `approval: "human-direct"` |
 | `Bot(actor)` | write | deny | requires `approvalId` for a one-time human grant; honest `approval_required` refusal, no git mutation |
-| `Bot(actor)` with `approvalId` | write | deny unless valid | grant must exist, be unconsumed, unexpired (10 min), and match actor + canonical repo + exact scope; consumed under the state lock before execution |
+| `Bot(actor)` with `approvalId` | write | deny unless valid | grant must exist, be unconsumed, unexpired (10 min), and match actor + actual canonical execution repo + exact scope; consumed under the state lock before execution |
 | `Anonymous` or missing identity | write | deny | no approval can match `anonymous`; `approval_required`, no mutation |
-| `Human` only | `git_approval_grant` | allow | issues `git-appr-N` bound to grantee bot actor + repo + action scope; bot/anonymous always `approval_requires_human`, even with `"actor":"local-owner"` in the payload |
+| `Human` only | `git_approval_grant` | allow | issues `git-appr-N` bound to grantee bot actor + canonical repo + action scope; bot/anonymous always `approval_requires_human`, even with `"actor":"local-owner"` in the payload |
 
-The local launcher `helmr-main` generates a per-launch host token and passes it to `helmr-host
---human-token` and `helmr-t3shim --host-token`; the shim sends the `authenticate` frame after
-reading the host hello. Tokens are only compared in memory and never written to state, logs,
-audit, or responses. If the host is started without `--human-token`, no human connection can
-exist and every write/grant over the wire fails closed (direct in-process tests simulate an
-authenticated connection through `dispatch_as`).
+Grantable actions map to scopes: `branch` → `repo.branch`, `commit` → `repo.commit`,
+`commit` + `featureBranch` → `repo.branch+commit`, `commit_push` → `repo.commit+push`,
+`commit_push` + `featureBranch` → `repo.branch+commit+push`, `push` → `repo.push`,
+`stage` → `repo.stage`, `unstage` → `repo.unstage`, `init` → `repo.init`.
+
+Repository binding: the gate resolves the actual working directory with
+`git_support::workspace_cwd` and the actual repository with `git_support::repo_root` before
+authorization. The canonical actual repo path is what approvals must match and what audit
+records. A root-repo approval therefore cannot commit a nested repository selected through
+`cwd` (including requests carrying a `threadId` whose workspace root is the outer repo); the
+nested request is denied with `approval_mismatch` and no mutation. `create_thread` with
+`workspaceStrategy.type = "worktree"` creates a Git branch, so it is gated under
+`repo.branch`: anonymous/bot callers are denied `approval_required` without a matching
+one-time approval; human connections and approved bots may create the worktree.
+
+Shim error surfacing: `Host::call` converts `type: "error"`, `type: "git_permission_denied"`,
+and any `denied: true` reply into an error (message prefixed with `reason` when present). The
+shim's `vcs.stage`/`vcs.unstage`/`vcs.init` handler succeeds only on `ok: true`; refusals
+return an RPC Failure carrying `failure`, `operation`, and `message`.
 
 Audit entry fields (one JSON object per line in `<state>/git-audit.jsonl`): `at`, `actor`,
 `action`, `repo`, `approval` (`null`, approval id, or `human-direct`), `result` (`allowed`,
-`denied`, `granted`, `ok`, `error`), optional `reason` (`approval_required`,
-`approval_consumed`, `approval_expired`, `approval_mismatch`, `approval_unknown`,
-`approval_requires_human`, `invalid_grantee`, `unsupported_action`, `state_unavailable`,
-`audit_unavailable`).
+`denied`, `granted`, `ok`, `error`), optional `reason`.
 
 Persistence rules: the full load → check → consume → save → audit cycle runs under a
 process-wide mutex and an exclusive OS file lock (`std::fs::File::try_lock` on
 `<state>/git-approvals.lock`; 5 s wait then fail closed). State is written to a unique temp
 file (`git-approvals.json.<pid>.<counter>.tmp`) with `sync_all` then renamed. `load_state`,
-`save_state`, and `append_audit_locked` all return `Result`; any failure denies the action
-(`state_unavailable` or `audit_unavailable`) and never executes git. A consumed approval is
+`save_state`, and `append_audit_locked` return `Result`; failures deny the action
+(`state_unavailable` or `audit_unavailable`) and never execute git. A consumed approval is
 saved before the audit write; if the audit write then fails, the action is denied and the
 approval stays consumed (fail closed). If audit fails during `grant`, the just-created
-approval is rolled back and the grant returns `audit_unavailable`. `finish` appends the
-post-action `ok`/`error` audit entry and surfaces any failure as `auditError` on the response.
+approval is rolled back. `finish` appends the post-action `ok`/`error` audit entry and
+surfaces failure as `auditError` on the response.
 
 ## Case results
 
@@ -95,141 +125,141 @@ poc_case_d ... panicked: {"ok":true,"commitSha":"c19baf6674733e292b22898eacc0c49
 poc_default_policy_is_read_only_for_bot ... panicked: ... left Null right "approval_required"
 ```
 
-Review reproduction at `1432a92` (receipt above): TCP client sending `"actor":"local-owner"`
-got `ok:true` commit/grant; 24 concurrent push requests with one `approvalId` produced
-`OK_COUNT 17` — the defects this revision fixes.
+First review reproduction at `1432a92`: actor spoof got `ok:true`; 24 concurrent requests with
+one approval got `OK_COUNT 17`. Second review reproduction at `b5fcd42`: unauthenticated shim
+`/ws` upgraded 101 and committed through the shim; anonymous worktree created a branch;
+root approval committed a nested repo; stage/unstage/init had no grant path; shim reported
+denials as success; token was `helmr-host-{pid}-{ms}` on argv; non-test build warned about
+`dispatch`.
 
-### Review-fix verification (current tree)
+### Current verification (this tree)
 
-`cargo +1.99.1-x86_64-pc-windows-gnu test -p helmr-host` → `test result: ok. 184 passed;
-0 failed; 0 ignored` (12 git-permission tests + 172 existing).
+`cargo +1.99.1-x86_64-pc-windows-gnu test -p helmr-host` → `test result: ok. 188 passed;
+0 failed; 0 ignored` (16 git-permission tests + 172 existing).
+
+16 git-permission tests:
 
 ```
-test git_permissions_tests::poc_case_a_read_only_git_allowed_under_read_scope ... ok
-test git_permissions_tests::poc_case_b_write_denied_without_human_approval_and_no_mutation ... ok
-test git_permissions_tests::poc_case_c_one_time_approval_allows_exact_action_once_then_consumed ... ok
-test git_permissions_tests::poc_case_d_audit_log_records_actor_action_approval_result ... ok
-test git_permissions_tests::poc_default_policy_is_read_only_for_bot ... ok
-test git_permissions_tests::poc_spoofed_actor_field_and_anonymous_connection_are_denied ... ok
-test git_permissions_tests::poc_expired_approval_is_denied ... ok
-test git_permissions_tests::poc_actor_and_repo_mismatch_are_denied_without_consuming_approval ... ok
-test git_permissions_tests::poc_invalid_grantee_and_unsupported_action_are_denied ... ok
-test git_permissions_tests::poc_concurrent_replay_allows_exactly_one_action ... ok
-test git_permissions_tests::poc_unwritable_state_and_audit_fail_closed ... ok
-test git_permissions_tests::poc_tcp_connection_authentication_controls_principal ... ok
+poc_case_a_read_only_git_allowed_under_read_scope
+poc_case_b_write_denied_without_human_approval_and_no_mutation
+poc_case_c_one_time_approval_allows_exact_action_once_then_consumed
+poc_case_d_audit_log_records_actor_action_approval_result
+poc_default_policy_is_read_only_for_bot
+poc_spoofed_actor_field_and_anonymous_connection_are_denied
+poc_expired_approval_is_denied
+poc_actor_and_repo_mismatch_are_denied_without_consuming_approval
+poc_invalid_grantee_and_unsupported_action_are_denied
+poc_concurrent_replay_allows_exactly_one_action
+poc_unwritable_state_and_audit_fail_closed
+poc_tcp_connection_authentication_controls_principal
+poc_worktree_creation_requires_human_or_one_time_branch_approval
+poc_nested_repo_cannot_use_root_repo_approval
+poc_stage_unstage_init_denied_then_approved_once
+poc_auth_failures_are_rate_limited
 ```
+
+Other suites: `helmr-t3shim` → `50 passed; 0 failed` (includes
+`permission_denied_replies_surface_as_failures_for_stage_unstage_init` and
+`unauthenticated_websocket_cannot_reach_host_and_valid_ticket_upgrades`); `t3-helmr` →
+`6 passed; 0 failed`. `rustfmt --check` clean on all changed files. Clippy reports no
+warnings in `git_permissions.rs` / `git_permissions_tests.rs`; `cargo build -p helmr-host -p
+helmr-t3shim` finishes without the dead-code `dispatch` warning.
 
 Case status:
 
-- (a) **PASS** — `git_status` / `git_diff_preview` / `git_branch_commits` (git log) allowed
-  for a `dori-bot` connection under `repo.read`; HEAD unchanged; read audited.
-- (b) **PASS** — unapproved `git_run_action` commit for `dori-bot` returned
-  `{"ok":false,"denied":true,"reason":"approval_required","message":"Write action
-  'repo.commit' requires explicit one-time human approval; no approval was provided."}`;
-  HEAD and working tree untouched; denial audited.
-- (c) **PASS** — bot/anonymous self-grant refused (`approval_requires_human`); human
-  `local-owner` connection grant issued `git-appr-1`; wrong action refused without consuming;
-  approved commit succeeded once (new HEAD); replay returned `approval_consumed` with no
-  mutation; approval persisted with `consumed_at`; 8-thread concurrent replay produced exactly
-  1 success and 7 `approval_consumed`, with one allowed audit entry and one new commit.
-- (d) **PASS** — audit log recorded actor/action/approval/result plus repo and timestamp for
-  read, denial, human grant, approved execution, and consumed replay; all entries carry the
-  required fields.
-- Default policy: **PASS (read-only)** — fresh isolated state dir has no approvals; bot read
-  allowed, bot write denied with `approval_required`.
-- Spoof/identity: **PASS** — request `"actor":"local-owner"` from bot or anonymous
-  connections is ignored; write returns `approval_required`, grant returns
-  `approval_requires_human`; TCP test verifies wrong token rejected, human token grants human
-  role, bot token grants only bot role, and a bot connection cannot re-authenticate as human.
-- Binding: **PASS** — expired fixture returns `approval_expired`; actor mismatch and repo
-  mismatch return `approval_mismatch` and leave the approval unconsumed; invalid grantee
-  (`local-owner`, `anonymous`, empty) returns `invalid_grantee`; unsupported action returns
-  `unsupported_action`.
-- Fail closed: **PASS** — state path blocked by a file or corrupt approvals JSON returns
-  `state_unavailable`; audit path made unwritable returns `audit_unavailable`; no mutation
-  occurs in any case; grant rolls back on audit failure.
+- (a) **PASS** — `git_status` / `git_diff_preview` / `git_branch_commits` allowed for a
+  `dori-bot` connection under `repo.read`; HEAD unchanged; read audited.
+- (b) **PASS** — unapproved `git_run_action` commit/branch/stage/etc. denied with honest
+  `approval_required` and no mutation; unapproved worktree branch creation denied with no
+  branch created; spoofed `actor` and anonymous callers denied; nested-repo attempt with a
+  root approval denied `approval_mismatch`.
+- (c) **PASS** — human-only grant issues one-time `git-appr-N`; approved commit/stage/branch
+  succeed once; replay returns `approval_consumed` with no mutation; wrong action, actor,
+  repo, expired grants denied without consuming; 8-thread concurrent replay yields exactly
+  1 success + 7 `approval_consumed`; bot/anonymous self-grant refused.
+- (d) **PASS** — audit records actor/action/repo/approval/result/reason for read, denial,
+  human grant, approved execution, consumed replay, nested-repo denial, and worktree branch
+  approval.
+- Default policy: **PASS (read-only)** — fresh isolated state has no approvals; bot read
+  allowed, bot write denied.
+- Fail closed: **PASS** — blocked state path, corrupt approvals JSON, and unwritable audit
+  path return `state_unavailable` / `audit_unavailable` with no mutation; grant rolls back on
+  audit failure.
+- Shim auth: **PASS** — bogus launcher credential rejected 401; missing bearer ticket 401;
+  missing/bogus/reused `wsTicket` 401 without upgrading; valid one-time ticket upgrades 101;
+  unauthenticated WS never reaches host.
+- Host auth hardening: **PASS** — human/bot tokens CSPRNG-generated and passed by env only;
+  constant-time comparison; 10 failed attempts in 60 s block even the correct token; tokens
+  absent from logs, host output, and all persisted state files.
 
-### End-to-end real `helmr-host` binary flow (isolated repo/state, authenticated connections)
+### End-to-end real `helmr-host` + `helmr-t3shim` flow (isolated repo/state, env tokens)
 
 Spawned the built `helmr-host.exe` with `--fixture --no-seed-thread --cwd <scratch>/repo
---state-dir <scratch>/state --dori-home <scratch>/dori-home --addr 127.0.0.1:0
---human-token <per-launch> --bot-token dori-bot=<per-launch>`, opened separate anonymous,
-bot, and human connections, and ran the flow over TCP. All 18 checks passed:
+--state-dir <scratch>/state --dori-home <scratch>/dori-home --addr 127.0.0.1:0` and env
+`HELMR_HOST_HUMAN_TOKEN` / `HELMR_HOST_BOT_TOKENS`, plus `helmr-t3shim.exe --host-addr <host>
+--addr 127.0.0.1:0` with env `HELMR_T3_TOKEN` / `HELMR_HOST_TOKEN`. Result: **32 PASS, 0 FAIL,
+exit 0**, including:
 
 ```
-host> helmr-host listening on 127.0.0.1:59033 (tcp) engine=fixture state=.../e2e2-.../state
-PASS anonymous wrong token rejected :: {"reply":{"type":"authenticated","ok":false,"error":"invalid token","id":1}}
-PASS anonymous spoof actor commit denied, no mutation :: {"reply":{"ok":false,"type":"git_permission_denied","denied":true,"phase":"permission","reason":"approval_required","message":"Write action 'repo.commit' requires explicit one-time human approval; no approval was provided.","id":2}}
-PASS anonymous spoof actor grant denied :: {"reply":{"ok":false,"type":"git_approval_grant","denied":true,"reason":"approval_requires_human","message":"Only the local human owner can grant a git action approval; a bot cannot self-approve.","id":3}}
-PASS bot token authenticates as dori-bot :: {"reply":{"type":"authenticated","ok":true,"role":"bot","actor":"dori-bot","id":1}}
-PASS bot connection cannot upgrade to human :: {"reply":{"type":"error","message":"connection is already authenticated","id":2}}
-PASS a read git_status allowed under repo.read :: {"type":"vcs_status"}
-PASS a read git_diff_preview allowed under repo.read :: {"type":null}
-PASS a read git log allowed under repo.read :: {"commits":1}
-PASS bot spoof actor commit denied, no mutation :: {"reply":{"ok":false,"type":"git_permission_denied","denied":true,"phase":"permission","reason":"approval_required",...}}
-PASS bot self-grant denied :: {"reply":{"ok":false,"type":"git_approval_grant","denied":true,"reason":"approval_requires_human",...}}
-PASS human token authenticates as local-owner :: {"reply":{"type":"authenticated","ok":true,"role":"human","actor":"local-owner","id":1}}
-PASS c human one-time grant issued :: {"reply":{"ok":true,"type":"git_approval_grant","approvalId":"git-appr-1","actor":"dori-bot","action":"repo.commit",...}}
-PASS c approved exact action succeeds once :: {"reply":{"ok":true,"commitSha":"c0db4ff25d6f514954973176d27151a03caaca5c",...},"headChanged":true}
-PASS c approval consumed after one use :: {"reply":{"ok":false,"type":"git_permission_denied","denied":true,"phase":"permission","reason":"approval_consumed",...},"headUnchanged":true}
-PASS concurrent replay allows exactly one success :: {"okCount":1,"deniedConsumed":7,"replies":["ok","approval_consumed","approval_consumed","approval_consumed","approval_consumed","approval_consumed","approval_consumed","approval_consumed"]}
-PASS d audit records actor/action/approval/result for full flow :: {"entries":24,"fieldsOk":true,"hasRead":true,"hasAnonDenied":true,"hasBotDenied":true,"hasGrant":true,"hasApproved":true,"hasConsumed":true}
-PASS connection tokens never appear in host output :: {"tokenLeaked":false}
-PASS approvals persisted as consumed in isolated state :: {"approvals":2,"consumed":2}
+PASS anonymous spoof actor commit denied, no mutation
+PASS bot token authenticates as dori-bot
+PASS bot connection cannot upgrade to human
+PASS a read git_status / git_diff_preview / git log allowed under repo.read
+PASS bot spoof actor commit denied, no mutation
+PASS bot self-grant denied
+PASS human token authenticates as local-owner
+PASS c human one-time grant issued
+PASS nested repo via threadId denied, no mutation
+PASS nested repo retry still denied
+PASS c approved exact action succeeds once
+PASS c approval consumed after one use
+PASS stage denied without approval
+PASS stage approved once
+PASS anonymous worktree branch creation denied
+PASS approved bot worktree branch creation succeeds
+PASS concurrent replay allows exactly one success :: {"okCount":1,"deniedConsumed":7,...}
+PASS d audit records actor/action/approval/result for full flow :: {"entries":34,...,"hasNestedDenied":true}
+PASS shim /ws without ticket rejected (401)
+PASS shim /oauth/token rejects bad credential
+PASS shim /oauth/token accepts launcher credential
+PASS shim websocket-ticket requires bearer
+PASS shim websocket-ticket issued for bearer
+PASS shim /ws bogus ticket rejected
+PASS shim /ws valid one-time ticket upgrades (101)
+PASS shim websocket ticket is one-time
+PASS shim auth probes caused no repository mutation
+PASS connection tokens never persist or appear in logs
 ```
 
-Audit excerpt from the e2e state (actor/action/approval/result):
-
-```
-{"actor":"anonymous","action":"repo.commit","approval":null,"result":"denied","reason":"approval_required"}
-{"actor":"anonymous","action":"approval.grant","approval":null,"result":"denied","reason":"approval_requires_human"}
-{"actor":"dori-bot","action":"repo.read","approval":null,"result":"allowed"}
-{"actor":"local-owner","action":"repo.commit","approval":"git-appr-1","result":"granted"}
-{"actor":"dori-bot","action":"repo.commit","approval":"git-appr-1","result":"allowed"}
-{"actor":"dori-bot","action":"repo.commit","approval":"git-appr-1","result":"ok"}
-{"actor":"dori-bot","action":"repo.commit","approval":"git-appr-1","result":"denied","reason":"approval_consumed"}
-```
-
-Isolated paths used: `C:\Users\USER\.cache\dori-scratch\helmr-dori-bot-permissions\e2e2-*`
-(repo, state, dori-home). No live `~/.dori` was read or written; scratch artifacts are deleted
-before READY.
-
-## Checks run
-
-- `rustfmt --edition 2024 --check` on `git_permissions.rs`, `git_permissions_tests.rs`,
-  `helmr-host/src/main.rs`, `helmr-t3shim/src/main.rs`, `helmr-main/src/lib.rs`: clean.
-- `cargo +1.99.1-x86_64-pc-windows-gnu test -p helmr-host`: `184 passed; 0 failed`.
-- `cargo +1.99.1-x86_64-pc-windows-gnu clippy -p helmr-host --tests`: no warnings in
-  `git_permissions.rs` or `git_permissions_tests.rs`. `-- -D warnings` still fails on
-  pre-existing clippy warnings elsewhere in the crate (for example `git_support.rs`,
-  `terminal.rs`, `device_pair.rs`, old `main.rs` blocks) that this lane did not touch.
-- `cargo +1.99.1-x86_64-pc-windows-gnu check -p helmr-t3shim -p t3-helmr` and
-  `cargo +1.99.1-x86_64-pc-windows-gnu build -p helmr-host`: compiled (t3shim/helmr-main
-  changes are additive flags plus the shim authenticate frame).
+Isolated paths: `C:\Users\USER\.cache\dori-scratch\helmr-dori-bot-permissions\e2e3-*`
+(repo, nested repo, state, dori-home). No live `~/.dori` was read or written; scratch
+artifacts are deleted before READY.
 
 ## Limits and notes
 
-- Only the host RPC git surface is gated; terminals or direct `git` CLI invocations inside a
-  workspace are not covered (full permission system deferred).
-- Tokens are passed on process command lines/env by the local launcher; same-user local
-  processes could inspect them. This is a PoC capability boundary for the host's TCP surface,
-  not an OS-level isolation boundary. No token is persisted in state or written to logs,
-  audit, or responses. If no `--human-token` is configured, the host has no human connection
-  and writes/grants are denied over the wire.
+- Only the host RPC git surface and thread worktree branch creation are gated; terminals or
+  direct `git` CLI invocations inside a workspace are not covered (full permission system
+  deferred).
+- Tokens are passed through child process environment variables; same-user local processes
+  with process-inspection rights could still inspect environment/command lines of their own
+  processes (argv no longer carries tokens; CSPRNG entropy is 256 bits; host auth is
+  constant-time and rate-limited). This is a PoC capability boundary for the localhost TCP
+  surface, not OS-level isolation.
 - Bot token provisioning to the Dori bot is not wired yet; the record is silent on how a
-  future Dori/broker obtains `--bot-token` entries. Approval scope is derived from the action
-  (`commit`, `commit_push`, `push`, plus `featureBranch` variants) and is not bound to a file
-  list or commit message; TTL is 10 minutes. The approval is consumed before the git action
-  runs, so a failed approved action still consumes it (conservative default); audit failure
-  after consumption also denies execution.
+  future Dori/broker obtains `HELMR_HOST_BOT_TOKENS` entries. Approval scope is derived from
+  the action (`commit`, `commit_push`, `push`, `stage`, `unstage`, `init`, `branch`, plus
+  `featureBranch` variants); it is not bound to a file list or commit message. TTL is 10
+  minutes; approvals are consumed before execution (failed approved actions still consume).
 - There is no approval UI beyond the `git_approval_grant` RPC; the record is silent on any
   product approval surface for this scope.
 - Audit is append-only JSONL in host state; it is not signed or tamper-evident.
+- `helmr-t3shim`'s WebSocket ticket flow mirrors the real T3 backend (`/oauth/token` →
+  `/api/auth/websocket-ticket` → `/ws?wsTicket=...`). Other shim HTTP/WS endpoints outside
+  this flow were left as they were; only `/ws` and its credential/ticket endpoints are
+  gated in this PoC.
 - `git_branch_commits` is a read action grouped with the git write arm in dispatch (gated as
-  `repo.read`); `git_stage`, `git_unstage`, `git_init` are gated as writes.
-- `helmr-ui` does not send git write RPCs; `helmr-t3shim` now authenticates as the human
-  connection using the launcher-provided `--host-token` so existing local UI commits keep
-  working.
+  `repo.read`); `git_stage`, `git_unstage`, `git_init` are gated as writes and are now
+  grantable actions.
 - Environment note: default `cargo` (msvc) fails to link here because Git's `link.exe`
   shadows the missing MSVC linker; verification used the installed
   `1.99.1-x86_64-pc-windows-gnu` toolchain.

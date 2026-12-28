@@ -152,8 +152,7 @@ pub fn launch() -> Result<(), String> {
     std::fs::create_dir_all(&host_dir)
         .map_err(|error| format!("cannot create HelmR host dir {}: {error}", host_dir.display()))?;
 
-    let host_token = env_nonempty("HELMR_HOST_TOKEN")
-        .unwrap_or_else(|| format!("helmr-host-{:x}-{}", std::process::id(), now_ms()));
+    let host_token = env_nonempty("HELMR_HOST_TOKEN").unwrap_or_else(random_token);
     let host_addr = match env_nonempty("HELMR_HOST_ADDR") {
         Some(addr) => addr,
         None => {
@@ -167,8 +166,7 @@ pub fn launch() -> Result<(), String> {
 
     let shim_addr = env_nonempty("HELMR_SHIM_ADDR")
         .unwrap_or_else(|| format!("127.0.0.1:{}", free_port().unwrap_or(0)));
-    let token = env_nonempty("HELMR_T3_TOKEN")
-        .unwrap_or_else(|| format!("helmr-{:x}-{}", std::process::id(), now_ms()));
+    let token = env_nonempty("HELMR_T3_TOKEN").unwrap_or_else(random_token);
     spawn_shim(&state_dir, &host_addr, &shim_addr, &token, &host_token)?;
     wait_for_tcp(&shim_addr)?;
 
@@ -196,8 +194,8 @@ fn spawn_host(state_dir: &Path, host_dir: &Path, host_token: &str) -> Result<(),
         .arg(host_dir)
         .arg("--cwd")
         .arg(&cwd)
-        .arg("--human-token")
-        .arg(host_token)
+        .env("HELMR_HOST_HUMAN_TOKEN", host_token)
+        .env_remove("HELMR_HOST_TOKEN")
         .arg("--exit-on-stdin-eof")
         .stdin(Stdio::piped())
         .stdout(Stdio::from(log))
@@ -277,10 +275,9 @@ fn spawn_shim(
         .arg(host_addr)
         .arg("--addr")
         .arg(shim_addr)
-        .arg("--token")
-        .arg(token)
-        .arg("--host-token")
-        .arg(host_token)
+        .env("HELMR_T3_TOKEN", token)
+        .env("HELMR_HOST_TOKEN", host_token)
+        .env_remove("HELMR_HOST_HUMAN_TOKEN")
         .arg("--exit-on-stdin-eof")
         .stdin(Stdio::piped())
         .stdout(Stdio::from(log))
@@ -326,6 +323,42 @@ fn now_ms() -> u128 {
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap_or_default()
         .as_millis()
+}
+
+fn random_token() -> String {
+    let mut bytes = [0u8; 32];
+    fill_random(&mut bytes);
+    bytes.iter().map(|byte| format!("{byte:02x}")).collect()
+}
+
+#[cfg(windows)]
+fn fill_random(bytes: &mut [u8]) {
+    #[link(name = "bcrypt")]
+    unsafe extern "system" {
+        fn BCryptGenRandom(
+            h_algorithm: *mut std::ffi::c_void,
+            pb_buffer: *mut u8,
+            cb_buffer: u32,
+            dw_flags: u32,
+        ) -> i32;
+    }
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 2;
+    unsafe {
+        let _ = BCryptGenRandom(
+            std::ptr::null_mut(),
+            bytes.as_mut_ptr(),
+            bytes.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        );
+    }
+}
+
+#[cfg(unix)]
+fn fill_random(bytes: &mut [u8]) {
+    use std::io::Read;
+    if let Ok(mut file) = std::fs::File::open("/dev/urandom") {
+        let _ = file.read_exact(bytes);
+    }
 }
 
 fn stop_children() {

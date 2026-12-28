@@ -62,11 +62,15 @@ pub fn canonical_repo(root: &Path) -> String {
 
 pub fn scope_for_action(action: &str, feature_branch: bool) -> &'static str {
     match action {
+        "branch" => "repo.branch",
         "commit" if feature_branch => "repo.branch+commit",
         "commit" => "repo.commit",
         "commit_push" if feature_branch => "repo.branch+commit+push",
         "commit_push" => "repo.commit+push",
         "push" => "repo.push",
+        "stage" => "repo.stage",
+        "unstage" => "repo.unstage",
+        "init" => "repo.init",
         _ => "repo.write",
     }
 }
