@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Write};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -43,6 +43,7 @@ const MAX_TTL_SECS: u64 = 300;
 const DEFAULT_DISCOVERY_PORT: u16 = 47821;
 const MAX_ATTEMPTS: u32 = 5;
 const LOCKOUT_MS: u64 = 30_000;
+const MAX_PAIR_WORKERS: usize = 4;
 const RECONNECT_GRACE_MS: u64 = 5_000;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -1371,19 +1372,69 @@ impl DevicePairing {
                         continue;
                     }
                     let Some(id) = value.get("deviceId").and_then(Value::as_str) else { continue };
-                    if id == self.inner.identity.id || !seen.insert(id.to_string()) {
+                    if id == self.inner.identity.id || seen.contains(id) {
                         continue;
                     }
                     let Some(address) = value.get("address").and_then(Value::as_str) else {
                         continue;
                     };
+                    let Ok(parsed) = address.parse::<SocketAddr>() else { continue };
+                    if !matches!(parsed.ip(), IpAddr::V4(v4) if is_lan_ipv4(v4))
+                        || parsed.ip() != source.ip()
+                    {
+                        continue;
+                    }
+                    let Some(public_key) = value.get("publicKey").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let Some(fingerprint) = value.get("fingerprint").and_then(Value::as_str) else {
+                        continue;
+                    };
+                    let Some(name) = value.get("name").and_then(Value::as_str) else { continue };
+                    let Ok(public_bytes) = hex_decode(public_key) else { continue };
+                    if public_bytes.len() != 65
+                        || fingerprint_pubkey(public_key)
+                            .map(|fp| fp != fingerprint)
+                            .unwrap_or(true)
+                    {
+                        continue;
+                    }
+                    let session_port =
+                        value.get("sessionPort").and_then(Value::as_u64).unwrap_or(0);
+                    let ttl_remaining =
+                        value.get("ttlRemainingMs").and_then(Value::as_u64).unwrap_or(0);
+                    let version = value.get("version").and_then(Value::as_str).unwrap_or("");
+                    let signature = value.get("signature").and_then(Value::as_str).unwrap_or("");
+                    let session_port_text = session_port.to_string();
+                    let ttl_text = ttl_remaining.to_string();
+                    if session_port == 0
+                        || !verify_signed_message(
+                            &public_bytes,
+                            "helmr-lan-discovery-announce-v1",
+                            &[
+                                nonce.as_str(),
+                                id,
+                                name,
+                                fingerprint,
+                                address,
+                                &session_port_text,
+                                &ttl_text,
+                                version,
+                            ],
+                            signature,
+                        )
+                    {
+                        continue;
+                    }
+                    let clean_name = sanitize(name, 64);
+                    seen.insert(id.to_string());
                     peers.push(json!({
                         "id": sanitize(id, 80),
-                        "name": near_text(Some(&value), "name", 64).unwrap_or_else(|| "HelmR device".into()),
-                        "fingerprint": near_text(Some(&value), "fingerprint", 80).unwrap_or_default(),
-                        "address": address,
+                        "name": if clean_name.is_empty() { "HelmR device".to_string() } else { clean_name },
+                        "fingerprint": fingerprint,
+                        "address": parsed.to_string(),
                         "defaultRoute": source.ip().to_string(),
-                        "ttlRemainingMs": value.get("ttlRemainingMs").and_then(Value::as_u64).unwrap_or(0),
+                        "ttlRemainingMs": ttl_remaining,
                     }));
                 }
                 Ok(_) => {}
@@ -1600,6 +1651,7 @@ fn accept_loop(
     cancel: Arc<AtomicBool>,
     close: Arc<AtomicBool>,
 ) {
+    let workers = Arc::new(AtomicUsize::new(0));
     let mut discovery_buf = [0u8; 1024];
     loop {
         if close.load(Ordering::SeqCst)
@@ -1642,20 +1694,35 @@ fn accept_loop(
         }
         match listener.accept() {
             Ok((stream, addr)) => {
-                let inner = inner.clone();
-                let inner_conn = inner.clone();
-                let gen_conn = generation;
-                // Handle connections sequentially so one pending approval cannot be raced by another.
-                if let Err(error) = handle_accept_connection(inner_conn, gen_conn, stream, addr) {
-                    let mut state = inner.state();
-                    if let Some(window) = state.accept.as_mut()
-                        && window.generation == generation
-                        && window.status == "waiting"
-                        && window.error.is_none()
-                    {
-                        window.error = Some(error);
-                    }
+                // Handshakes and approvals run on bounded workers so a silent or slow peer can
+                // never stall UDP discovery or the accept loop. Excess connections are dropped.
+                let permitted = workers
+                    .try_update(Ordering::SeqCst, Ordering::SeqCst, |count| {
+                        (count < MAX_PAIR_WORKERS).then_some(count + 1)
+                    })
+                    .is_ok();
+                if !permitted {
+                    drop(stream);
+                    continue;
                 }
+                let inner = inner.clone();
+                let gen_conn = generation;
+                let slot = workers.clone();
+                thread::spawn(move || {
+                    if let Err(error) =
+                        handle_accept_connection(inner.clone(), gen_conn, stream, addr)
+                    {
+                        let mut state = inner.state();
+                        if let Some(window) = state.accept.as_mut()
+                            && window.generation == gen_conn
+                            && window.status == "waiting"
+                            && window.error.is_none()
+                        {
+                            window.error = Some(error);
+                        }
+                    }
+                    slot.fetch_sub(1, Ordering::SeqCst);
+                });
             }
             Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
                 thread::sleep(Duration::from_millis(25));
@@ -1729,18 +1796,41 @@ fn handle_discovery_request(
             inner.identity.session_port.lock().unwrap_or_else(|p| p.into_inner()).unwrap_or(0);
         (window.tcp_addr.to_string(), session_port, remaining)
     };
-    let response = json!({
-        "magic": "helmr-pair-announce-v1",
-        "v": PROTOCOL_VERSION,
-        "nonce": nonce,
-        "deviceId": inner.identity.id,
-        "name": inner.identity.name,
-        "fingerprint": inner.identity.fingerprint,
-        "address": address,
-        "sessionPort": session_port,
-        "ttlRemainingMs": ttl_remaining,
-        "version": env!("CARGO_PKG_VERSION"),
-    });
+    let response = {
+        let session_port_text = session_port.to_string();
+        let ttl_text = ttl_remaining.to_string();
+        let version = env!("CARGO_PKG_VERSION");
+        let Ok(signature) = sign_message(
+            &inner.identity.key_pair,
+            "helmr-lan-discovery-announce-v1",
+            &[
+                nonce,
+                &inner.identity.id,
+                &inner.identity.name,
+                &inner.identity.fingerprint,
+                &address,
+                &session_port_text,
+                &ttl_text,
+                version,
+            ],
+        ) else {
+            return;
+        };
+        json!({
+            "magic": "helmr-pair-announce-v1",
+            "v": PROTOCOL_VERSION,
+            "nonce": nonce,
+            "deviceId": inner.identity.id,
+            "name": inner.identity.name,
+            "fingerprint": inner.identity.fingerprint,
+            "publicKey": inner.identity.public_key_hex,
+            "address": address,
+            "sessionPort": session_port,
+            "ttlRemainingMs": ttl_remaining,
+            "version": version,
+            "signature": signature,
+        })
+    };
     if let Ok(bytes) = serde_json::to_vec(&response) {
         let _ = udp.send_to(&bytes, source);
     }
@@ -1812,7 +1902,7 @@ fn handle_accept_connection(
         return Err("pairing IP is temporarily locked out".into());
     }
     let Some(cancel) = cancel else { return Err("pairing window missing".into()) };
-    let Some(close) = close else { return Err("pairing window missing".into()) };
+    let Some(_close) = close else { return Err("pairing window missing".into()) };
 
     let rng = SystemRandom::new();
     let responder_eph = agreement::EphemeralPrivateKey::generate(&ECDH_P256, &rng)
@@ -1869,13 +1959,10 @@ fn handle_accept_connection(
                 if let Some(window) =
                     state.accept.as_mut().filter(|window| window.generation == generation)
                 {
-                    window.status = "locked".into();
-                    window.code.clear();
                     window.error = Some(
-                        "Too many wrong codes. The pairing window is locked; try again later."
+                        "Too many wrong codes from this address. Other devices can still pair until the code expires."
                             .into(),
                     );
-                    window.close.store(true, Ordering::SeqCst);
                 }
             } else {
                 let attempts =
@@ -1929,7 +2016,6 @@ fn handle_accept_connection(
         window.peer = Some(peer.clone());
         window.error = None;
     }
-    let _ = close;
     let approval_deadline =
         Instant::now() + Duration::from_millis(APPROVAL_TIMEOUT.as_millis() as u64);
     let mut local_approved_sent = false;
@@ -2485,6 +2571,23 @@ fn handle_session_inbound(
     let initiator_eph_bytes = hex_decode(&initiator_eph)?;
     let shared = ecdh_shared(responder_eph, &initiator_eph_bytes)?;
     let (_init_cipher, mut cipher) = session_keys(shared, &transcript_json)?;
+    // Bind the session to the responder's fresh challenge before trusting the hello: only the
+    // holder of the initiator ephemeral key can answer with a valid encrypted confirmation, so
+    // a replayed session_hello cannot overwrite the paired address or claim the session slot.
+    let confirm_frame = match conn.read_frame(MAX_ENC_FRAME, Instant::now() + HANDSHAKE_TIMEOUT)? {
+        FrameEvent::Frame(line) => serde_json::from_slice::<Value>(&line)
+            .map_err(|_| "invalid encrypted frame".to_string())?,
+        FrameEvent::Timeout => return Err("session confirmation timed out".into()),
+        FrameEvent::Closed => return Err("session confirmation closed".into()),
+    };
+    let confirm = cipher
+        .receive(&confirm_frame)
+        .map_err(|error| format!("session confirmation failed: {error}"))?;
+    if confirm.get("t").and_then(Value::as_str) != Some("session_confirm")
+        || confirm.get("challenge").and_then(Value::as_str) != Some(responder_nonce.as_str())
+    {
+        return Err("session confirmation invalid".into());
+    }
     let peer_address = format!("{}:{initiator_port}", peer_addr.ip());
     {
         let mut state = inner.state();
@@ -2581,6 +2684,9 @@ fn connect_session(inner: &Arc<Inner>, device: &PairedRecord) -> Result<(), Stri
     let responder_eph_bytes = hex_decode(&responder_eph)?;
     let shared = ecdh_shared(initiator_eph, &responder_eph_bytes)?;
     let (mut cipher, _resp_cipher) = session_keys(shared, &transcript_json)?;
+    // Prove possession of the fresh initiator ephemeral key by answering the responder's
+    // challenge before the session runs (the responder requires this confirmation).
+    cipher.send(&mut conn, &json!({ "t": "session_confirm", "challenge": responder_nonce }))?;
     run_session(inner.clone(), device.clone(), device.address.clone(), &mut conn, &mut cipher)
 }
 
@@ -2889,6 +2995,42 @@ mod tests {
         service.devices_list()["devices"].as_array().cloned().unwrap_or_default()
     }
 
+    fn signed_discovery_announce(
+        key_pair: &EcdsaKeyPair,
+        public_key_hex: &str,
+        fingerprint: &str,
+        nonce: &str,
+        device_id: &str,
+        name: &str,
+        address: &str,
+        session_port: u16,
+        ttl_remaining_ms: u64,
+        version: &str,
+    ) -> Value {
+        let session_port_text = session_port.to_string();
+        let ttl_text = ttl_remaining_ms.to_string();
+        let signature = sign_message(
+            key_pair,
+            "helmr-lan-discovery-announce-v1",
+            &[nonce, device_id, name, fingerprint, address, &session_port_text, &ttl_text, version],
+        )
+        .unwrap();
+        json!({
+            "magic": "helmr-pair-announce-v1",
+            "v": PROTOCOL_VERSION,
+            "nonce": nonce,
+            "deviceId": device_id,
+            "name": name,
+            "fingerprint": fingerprint,
+            "publicKey": public_key_hex,
+            "address": address,
+            "sessionPort": session_port,
+            "ttlRemainingMs": ttl_remaining_ms,
+            "version": version,
+            "signature": signature,
+        })
+    }
+
     #[test]
     fn identity_persists_and_fingerprint_is_stable() {
         let dir = temp_dir("identity");
@@ -3032,7 +3174,7 @@ mod tests {
     }
 
     #[test]
-    fn wrong_code_lockout_closes_window_after_five_attempts() {
+    fn wrong_code_lockout_blocks_ip_and_keeps_window_open() {
         let dir_a = temp_dir("lock-a");
         let dir_b = temp_dir("lock-b");
         let accepting = DevicePairing::new_with_bind(&dir_a, Some(Ipv4Addr::LOCALHOST));
@@ -3047,11 +3189,27 @@ mod tests {
                 requester_status(&requesting)["status"] == "failed"
             }));
         }
-        assert!(wait_until(Duration::from_secs(3), || {
-            accept_status(&accepting)["status"] == "locked"
+        // The locked IP is still refused, but the pairing window stays open with its code for
+        // other peers instead of being torn down.
+        requesting.connect_to(addr, bad.to_string(), None).unwrap();
+        assert!(wait_until(Duration::from_secs(4), || {
+            requester_status(&requesting)["status"] == "failed"
         }));
-        assert_eq!(accept_status(&accepting)["code"], "");
+        let error = requester_status(&requesting)["error"].as_str().unwrap_or("").to_string();
+        assert!(error.contains("Too many wrong code"), "{error}");
+        let status = accept_status(&accepting);
+        assert_eq!(status["status"], "waiting", "lockout must not close the window: {status}");
+        assert_eq!(status["code"], json!(real_code), "window code must stay live: {status}");
         assert!(devices(&accepting).is_empty() && devices(&requesting).is_empty());
+        let mut attempts = HashMap::new();
+        let locked_ip: IpAddr = "127.0.0.1".parse().unwrap();
+        let other_ip: IpAddr = "127.0.0.2".parse().unwrap();
+        for _ in 0..MAX_ATTEMPTS {
+            Inner::record_failure_locked(&mut attempts, locked_ip, 1_000);
+        }
+        assert!(Inner::is_blocked_locked(&mut attempts, locked_ip, 1_001));
+        assert!(!Inner::is_blocked_locked(&mut attempts, other_ip, 1_001));
+        assert!(!Inner::is_blocked_locked(&mut attempts, locked_ip, 1_000 + LOCKOUT_MS));
         accepting.shutdown();
         requesting.shutdown();
         let _ = std::fs::remove_dir_all(dir_a);
@@ -3197,6 +3355,15 @@ mod tests {
             probe.local_addr().unwrap().port()
         };
         let responder = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 3], port))).unwrap();
+        let (pkcs8, public) = generate_identity_keypair().unwrap();
+        let key_pair = EcdsaKeyPair::from_pkcs8(
+            &signature::ECDSA_P256_SHA256_ASN1_SIGNING,
+            &pkcs8,
+            &SystemRandom::new(),
+        )
+        .unwrap();
+        let public_hex = hex_encode(&public);
+        let fingerprint = format_fingerprint(&fingerprint_bytes(&public));
         let responder_thread = thread::spawn(move || {
             let mut buf = [0u8; 2048];
             let deadline = Instant::now() + Duration::from_secs(3);
@@ -3209,18 +3376,18 @@ mod tests {
                 let Some(nonce) = request.get("nonce").and_then(Value::as_str) else { continue };
                 // Reply after the requester's self-unicast ICMP reset would already have arrived.
                 thread::sleep(Duration::from_millis(250));
-                let announce = json!({
-                    "magic": "helmr-pair-announce-v1",
-                    "v": PROTOCOL_VERSION,
-                    "nonce": nonce,
-                    "deviceId": "dev-remote-peer",
-                    "name": "Remote PC",
-                    "fingerprint": "AAAA BBBB CCCC DDDD",
-                    "address": "192.168.0.14:55555",
-                    "sessionPort": 55556,
-                    "ttlRemainingMs": 10_000,
-                    "version": "test"
-                });
+                let announce = signed_discovery_announce(
+                    &key_pair,
+                    &public_hex,
+                    &fingerprint,
+                    nonce,
+                    "dev-remote-peer",
+                    "Remote PC",
+                    "127.0.0.3:55555",
+                    55556,
+                    10_000,
+                    "test",
+                );
                 let _ = responder.send_to(&serde_json::to_vec(&announce).unwrap(), source);
                 break;
             }
@@ -3235,7 +3402,274 @@ mod tests {
         );
         assert_eq!(peers.len(), 1, "remote announce must be collected: {result}");
         assert_eq!(peers[0]["id"], "dev-remote-peer");
-        assert_eq!(peers[0]["address"], "192.168.0.14:55555");
+        assert_eq!(peers[0]["address"], "127.0.0.3:55555");
+        requester.shutdown();
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn silent_peer_does_not_stall_discovery_or_accept() {
+        let dir_a = temp_dir("silent-a");
+        let dir_b = temp_dir("silent-b");
+        let accepting = DevicePairing::new_with_bind(&dir_a, Some(Ipv4Addr::LOCALHOST));
+        let requesting = DevicePairing::new_with_bind(&dir_b, Some(Ipv4Addr::LOCALHOST));
+        let discover_port = {
+            let probe = UdpSocket::bind("127.0.0.1:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        let started = accepting.start_accept_on(30, Ipv4Addr::LOCALHOST, discover_port).unwrap();
+        let code = started["accept"]["code"].as_str().unwrap().to_string();
+        let accept_addr: SocketAddr =
+            started["accept"]["lanAddress"].as_str().unwrap().parse().unwrap();
+        // A silent peer connects and sends nothing. The old accept loop blocked inside this
+        // handshake for the whole handshake timeout before polling discovery/accept again.
+        let silent = TcpStream::connect(accept_addr).unwrap();
+        thread::sleep(Duration::from_millis(200));
+        let probe = UdpSocket::bind("127.0.0.1:0").unwrap();
+        probe.set_read_timeout(Some(Duration::from_millis(1_200))).unwrap();
+        let nonce = "0102030405060708";
+        let request = json!({
+            "magic": "helmr-pair-discover-v1",
+            "v": PROTOCOL_VERSION,
+            "nonce": nonce,
+            "deviceId": "dev-probe",
+            "name": "Probe",
+        })
+        .to_string();
+        let sent_at = Instant::now();
+        probe
+            .send_to(
+                request.as_bytes(),
+                SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), discover_port),
+            )
+            .unwrap();
+        let mut buf = [0u8; 2048];
+        let (len, _) = probe
+            .recv_from(&mut buf)
+            .expect("discovery must answer while a silent peer is connected");
+        assert!(
+            sent_at.elapsed() < Duration::from_secs(2),
+            "discovery reply took too long: {:?}",
+            sent_at.elapsed()
+        );
+        let announce: Value = serde_json::from_slice(&buf[..len]).unwrap();
+        assert_eq!(announce["magic"], "helmr-pair-announce-v1");
+        assert_eq!(announce["nonce"], nonce);
+        // A real peer must still be accepted and reach pending while the silent socket is held.
+        requesting.connect_to(accept_addr, code, None).unwrap();
+        assert!(
+            wait_until(Duration::from_secs(3), || {
+                accept_status(&accepting)["status"] == "pending"
+                    && requester_status(&requesting)["status"] == "pending"
+            }),
+            "pairing stalled behind silent peer: accept={} requester={}",
+            accept_status(&accepting),
+            requester_status(&requesting)
+        );
+        drop(silent);
+        accepting.shutdown();
+        requesting.shutdown();
+        let _ = std::fs::remove_dir_all(dir_a);
+        let _ = std::fs::remove_dir_all(dir_b);
+    }
+
+    #[test]
+    fn replayed_session_hello_cannot_overwrite_address_or_occupy_slot() {
+        let dir_a = temp_dir("replay-a");
+        let dir_b = temp_dir("replay-b");
+        let accepting = DevicePairing::new_with_bind(&dir_a, Some(Ipv4Addr::LOCALHOST));
+        let requesting = DevicePairing::new_with_bind(&dir_b, Some(Ipv4Addr::LOCALHOST));
+        let started = accepting.start_accept_on(30, Ipv4Addr::LOCALHOST, 0).unwrap();
+        let code = started["accept"]["code"].as_str().unwrap().to_string();
+        let addr: SocketAddr = started["accept"]["lanAddress"].as_str().unwrap().parse().unwrap();
+        requesting.connect_to(addr, code, None).unwrap();
+        assert!(wait_until(Duration::from_secs(4), || {
+            accept_status(&accepting)["status"] == "pending"
+                && requester_status(&requesting)["status"] == "pending"
+        }));
+        accepting.approve();
+        requesting.approve();
+        assert!(wait_until(Duration::from_secs(6), || {
+            accept_status(&accepting)["status"] == "paired"
+                && requester_status(&requesting)["status"] == "paired"
+        }));
+        let b_id = requesting.inner.identity.id.clone();
+        let acceptor_id = accepting.inner.identity.id.clone();
+        let captured_eph =
+            agreement::EphemeralPrivateKey::generate(&ECDH_P256, &SystemRandom::new()).unwrap();
+        let captured_eph_pub = ephemeral_public(&captured_eph).unwrap();
+        let captured_nonce = random_hex(16).unwrap();
+        let captured_port = 45678u16;
+        let captured_port_text = captured_port.to_string();
+        let signature = sign_message(
+            &requesting.inner.identity.key_pair,
+            "helmr-lan-session-hello-v1",
+            &[
+                &b_id,
+                &acceptor_id,
+                &hex_encode(&captured_eph_pub),
+                &captured_nonce,
+                &captured_port_text,
+            ],
+        )
+        .unwrap();
+        let replayed_hello = json!({
+            "v": PROTOCOL_VERSION,
+            "type": "session_hello",
+            "deviceId": b_id,
+            "targetId": acceptor_id,
+            "ephemeral": hex_encode(&captured_eph_pub),
+            "nonce": captured_nonce,
+            "listenPort": captured_port,
+            "signature": signature,
+        });
+        // End the live session so the slot is free, then record the paired address.
+        requesting.shutdown();
+        assert!(wait_until(Duration::from_secs(6), || {
+            let state = accepting.inner.state();
+            state.runtime.get(&b_id).is_none_or(|runtime| runtime.session.is_none())
+        }));
+        let original_address = {
+            let state = accepting.inner.state();
+            state.devices.iter().find(|device| device.id == b_id).unwrap().address.clone()
+        };
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let attacker = TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        let (server_stream, _) = listener.accept().unwrap();
+        attacker.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+        let inner_clone = accepting.inner.clone();
+        let attacker_addr: SocketAddr = SocketAddr::from(([127, 0, 0, 2], 45679));
+        let worker = thread::spawn(move || {
+            handle_session_inbound(inner_clone, server_stream, attacker_addr)
+        });
+        let mut attacker_writer = attacker.try_clone().unwrap();
+        let mut attacker_reader = BufReader::new(attacker);
+        attacker_writer.write_all(&serde_json::to_vec(&replayed_hello).unwrap()).unwrap();
+        attacker_writer.write_all(b"\n").unwrap();
+        attacker_writer.flush().unwrap();
+        let mut challenge_line = String::new();
+        attacker_reader.read_line(&mut challenge_line).unwrap();
+        let challenge: Value = serde_json::from_str(&challenge_line).unwrap();
+        assert_eq!(challenge["type"], "session_challenge", "{challenge}");
+        // The replayer does not hold the initiator ephemeral key, so it cannot answer the
+        // challenge-bound confirmation. It must neither rewrite the paired address nor hold the
+        // session slot while waiting.
+        thread::sleep(Duration::from_millis(600));
+        {
+            let state = accepting.inner.state();
+            let record = state.devices.iter().find(|device| device.id == b_id).unwrap();
+            assert_eq!(
+                record.address, original_address,
+                "replayed session_hello overwrote the paired address"
+            );
+            assert!(
+                state.runtime.get(&b_id).is_none_or(|runtime| runtime.session.is_none()),
+                "replayed session_hello occupied the session slot"
+            );
+        }
+        drop(attacker_writer);
+        drop(attacker_reader);
+        let result = worker.join().unwrap();
+        assert!(result.is_err(), "unconfirmed session hello must be rejected: {result:?}");
+        accepting.shutdown();
+        let _ = std::fs::remove_dir_all(dir_a);
+        let _ = std::fs::remove_dir_all(dir_b);
+    }
+
+    #[test]
+    fn discovery_rejects_unsigned_and_spoofed_announces() {
+        let dir = temp_dir("discover-spoof");
+        let requester = DevicePairing::new_with_bind(&dir, Some(Ipv4Addr::new(127, 0, 0, 2)));
+        let port = {
+            let probe = UdpSocket::bind("0.0.0.0:0").unwrap();
+            probe.local_addr().unwrap().port()
+        };
+        let responder = UdpSocket::bind(SocketAddr::from(([127, 0, 0, 3], port))).unwrap();
+        let (pkcs8, public) = generate_identity_keypair().unwrap();
+        let key_pair = EcdsaKeyPair::from_pkcs8(
+            &signature::ECDSA_P256_SHA256_ASN1_SIGNING,
+            &pkcs8,
+            &SystemRandom::new(),
+        )
+        .unwrap();
+        let public_hex = hex_encode(&public);
+        let fingerprint = format_fingerprint(&fingerprint_bytes(&public));
+        let responder_thread = thread::spawn(move || {
+            let mut buf = [0u8; 2048];
+            let deadline = Instant::now() + Duration::from_secs(3);
+            while Instant::now() < deadline {
+                let Ok((len, source)) = responder.recv_from(&mut buf) else { continue };
+                let Ok(request) = serde_json::from_slice::<Value>(&buf[..len]) else { continue };
+                if request.get("magic").and_then(Value::as_str) != Some("helmr-pair-discover-v1") {
+                    continue;
+                }
+                let Some(nonce) = request.get("nonce").and_then(Value::as_str) else { continue };
+                let unsigned = json!({
+                    "magic": "helmr-pair-announce-v1",
+                    "v": PROTOCOL_VERSION,
+                    "nonce": nonce,
+                    "deviceId": "dev-unsigned",
+                    "name": "Unsigned",
+                    "fingerprint": "AAAA BBBB CCCC DDDD",
+                    "address": "127.0.0.3:55555",
+                    "sessionPort": 55556,
+                    "ttlRemainingMs": 10_000,
+                    "version": "test",
+                });
+                let _ = responder.send_to(&serde_json::to_vec(&unsigned).unwrap(), source);
+                let spoofed = signed_discovery_announce(
+                    &key_pair,
+                    &public_hex,
+                    &fingerprint,
+                    nonce,
+                    "dev-spoof",
+                    "Spoof",
+                    "192.168.9.9:55555",
+                    55556,
+                    10_000,
+                    "test",
+                );
+                let _ = responder.send_to(&serde_json::to_vec(&spoofed).unwrap(), source);
+                let mut tampered = signed_discovery_announce(
+                    &key_pair,
+                    &public_hex,
+                    &fingerprint,
+                    nonce,
+                    "dev-tamper",
+                    "Good Name",
+                    "127.0.0.3:55555",
+                    55556,
+                    10_000,
+                    "test",
+                );
+                tampered["name"] = json!("Evil Name");
+                let _ = responder.send_to(&serde_json::to_vec(&tampered).unwrap(), source);
+                let valid = signed_discovery_announce(
+                    &key_pair,
+                    &public_hex,
+                    &fingerprint,
+                    nonce,
+                    "dev-real",
+                    "Real PC",
+                    "127.0.0.3:55557",
+                    55558,
+                    10_000,
+                    "test",
+                );
+                let _ = responder.send_to(&serde_json::to_vec(&valid).unwrap(), source);
+                break;
+            }
+        });
+        let result = requester.discover_on(Ipv4Addr::new(127, 0, 0, 2), port, 1500);
+        responder_thread.join().unwrap();
+        let peers = result["peers"].as_array().cloned().unwrap_or_default();
+        assert_eq!(
+            peers.len(),
+            1,
+            "only the signed announce with a matching source address is accepted: {result}"
+        );
+        assert_eq!(peers[0]["id"], "dev-real");
+        assert_eq!(peers[0]["address"], "127.0.0.3:55557");
         requester.shutdown();
         let _ = std::fs::remove_dir_all(dir);
     }
