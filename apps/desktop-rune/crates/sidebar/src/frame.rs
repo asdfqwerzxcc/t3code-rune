@@ -56,6 +56,10 @@ pub fn glass_surface(app: &App, cx: &Cx<App>) -> bool {
     )
 }
 
+fn sidebar_surface(canvas: rune::Color, glass: bool) -> rune::Color {
+    if glass { canvas.alpha(0.2) } else { canvas }
+}
+
 fn glass_enabled(
     helmr: bool,
     backdrop: rune::WindowBackdrop,
@@ -68,7 +72,7 @@ fn glass_enabled(
 /// Puts `content` in the pane. `over` floats above everything, placed from the window's corner.
 pub fn view(app: &App, cx: &Cx<App>, content: El, over: Option<El>) -> El {
     let c = &app.colors;
-    let surface = if glass_surface(app, cx) { c.canvas.alpha(0.74) } else { c.canvas };
+    let surface = sidebar_surface(c.canvas, glass_surface(app, cx));
     let frame = &app.get::<Sidebar>().frame;
     let max = (cx.window_width() - CONTENT).max(MIN);
     let width = frame.width.clamp(MIN, max);
@@ -185,5 +189,15 @@ mod tests {
         assert!(!super::glass_enabled(false, WindowBackdrop::Mica, true, false));
         assert!(!super::glass_enabled(true, WindowBackdrop::Mica, true, true));
         assert!(super::glass_enabled(true, WindowBackdrop::Mica, true, false));
+    }
+
+    #[test]
+    fn glass_sidebar_fill_leaves_most_of_the_backdrop_visible() {
+        let canvas = rune::Color::BLACK;
+        let glass = super::sidebar_surface(canvas, true);
+        assert!(glass.a < 0.5, "glass sidebar fill alpha {} hides the backdrop", glass.a);
+        let solid = super::sidebar_surface(canvas, false);
+        assert_eq!(solid, canvas);
+        assert_eq!(solid.a, 1.0);
     }
 }
