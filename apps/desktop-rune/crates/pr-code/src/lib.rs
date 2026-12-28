@@ -24,6 +24,9 @@ mod toolbar;
 mod tree;
 mod viewed;
 
+#[cfg(test)]
+mod withheld_e2e;
+
 use rune::{Cx, El, Tx};
 use t3_core::intent::Connected;
 use t3_core::{App, EnvironmentId};

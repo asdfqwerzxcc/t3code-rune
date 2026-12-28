@@ -18,6 +18,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
+use helmr_host::withheld::{
+    PatchSlice, build_patch_entries, pr_diff_page_reply, raw_diff_section, section_is_binary,
+    withheld_file_reply,
+};
 use serde_json::{Value, json};
 
 use crate::forge;
@@ -2981,122 +2985,6 @@ fn handle_pr_view(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Valu
     payload
 }
 
-fn quote_git_path(path: &str) -> String {
-    let plain = !path.is_empty()
-        && path.chars().all(|c| !c.is_whitespace() && !c.is_control() && c != '"' && c != '\\');
-    if plain {
-        return path.to_string();
-    }
-    let mut quoted = String::with_capacity(path.len() + 2);
-    quoted.push('"');
-    for ch in path.chars() {
-        match ch {
-            '\\' => quoted.push_str("\\\\"),
-            '"' => quoted.push_str("\\\""),
-            '\t' => quoted.push_str("\\t"),
-            '\n' => quoted.push_str("\\n"),
-            '\r' => quoted.push_str("\\r"),
-            _ => quoted.push(ch),
-        }
-    }
-    quoted.push('"');
-    quoted
-}
-
-struct PatchSlice {
-    patch: String,
-    truncated: bool,
-    withheld_paths: Vec<String>,
-}
-
-/// Builds a unified patch from GitLab diff entries. An entry whose hunks GitLab withheld
-/// (`too_large` or `collapsed`) keeps its header with no hunks, which the UI renders as a withheld
-/// file, and marks the slice truncated. Entries that are not objects also mark it truncated.
-fn build_patch_entries(entries: &[Value]) -> PatchSlice {
-    let mut sections: Vec<String> = Vec::new();
-    let mut withheld_paths: Vec<String> = Vec::new();
-    let mut truncated = false;
-    for entry in entries {
-        if !entry.is_object() {
-            truncated = true;
-            continue;
-        }
-        let old_path = as_str(entry, "old_path");
-        let new_path = match entry.get("new_path").and_then(Value::as_str) {
-            Some(path) => path.to_string(),
-            None => old_path.clone(),
-        };
-        let new_file = entry.get("new_file").and_then(Value::as_bool).unwrap_or(false);
-        let deleted = entry.get("deleted_file").and_then(Value::as_bool).unwrap_or(false);
-        let renamed = entry.get("renamed_file").and_then(Value::as_bool).unwrap_or(false);
-        let hunks = entry.get("diff").and_then(Value::as_str).unwrap_or("");
-        let too_large = entry.get("too_large").and_then(Value::as_bool).unwrap_or(false);
-        let collapsed = entry.get("collapsed").and_then(Value::as_bool).unwrap_or(false);
-        let withheld = hunks.is_empty() && (too_large || collapsed);
-        let a_mode = entry.get("a_mode").and_then(Value::as_str).filter(|mode| !mode.is_empty());
-        let b_mode = entry.get("b_mode").and_then(Value::as_str).filter(|mode| !mode.is_empty());
-        let mut header: Vec<String> = Vec::new();
-        header.push(format!(
-            "diff --git {} {}",
-            quote_git_path(&format!("a/{old_path}")),
-            quote_git_path(&format!("b/{new_path}"))
-        ));
-        if new_file {
-            header.push(format!("new file mode {}", b_mode.unwrap_or("100644")));
-        }
-        if deleted {
-            header.push(format!("deleted file mode {}", a_mode.unwrap_or("100644")));
-        }
-        if !new_file
-            && !deleted
-            && let (Some(a_mode), Some(b_mode)) = (a_mode, b_mode)
-            && a_mode != b_mode
-        {
-            header.push(format!("old mode {a_mode}"));
-            header.push(format!("new mode {b_mode}"));
-        }
-        if renamed {
-            // GitLab /diffs supplies no similarity percentage. A pure rename (no hunks) is
-            // exactly 100%; renamed-with-hunks/withheld entries omit the unknown line rather
-            // than fabricating a 0% similarity index.
-            if hunks.is_empty() && !withheld {
-                header.push("similarity index 100%".to_string());
-            }
-            header.push(format!("rename from {}", quote_git_path(&old_path)));
-            header.push(format!("rename to {}", quote_git_path(&new_path)));
-        }
-        header.push(format!(
-            "--- {}",
-            if new_file {
-                "/dev/null".to_string()
-            } else {
-                quote_git_path(&format!("a/{old_path}"))
-            }
-        ));
-        header.push(format!(
-            "+++ {}",
-            if deleted {
-                "/dev/null".to_string()
-            } else {
-                quote_git_path(&format!("b/{new_path}"))
-            }
-        ));
-        if withheld {
-            truncated = true;
-            withheld_paths.push(new_path.clone());
-        }
-        let mut section = header.join("\n");
-        if !hunks.is_empty() {
-            section.push('\n');
-            section.push_str(hunks.trim_end_matches('\n'));
-        }
-        sections.push(section);
-    }
-    let patch =
-        if sections.is_empty() { String::new() } else { format!("{}\n", sections.join("\n")) };
-    PatchSlice { patch, truncated, withheld_paths }
-}
-
 const DIFF_PAGE_SIZE: usize = 30;
 
 /// Accumulates pages of diff entries under a 10-page read window, stopping at page boundaries
@@ -3291,11 +3179,84 @@ fn fetch_target_file_text(
     Ok((commit, text))
 }
 
+/// Reads the real withheld file section from GitLab's raw merge request diff. This preserves
+/// modifications, renames, and deletions rather than synthesizing an all-added file.
+fn fetch_withheld_file_section(
+    ctx: &ForgeCtx,
+    root: &Path,
+    host: &str,
+    encoded: &str,
+    number: u64,
+    path: &str,
+    requested_commit: Option<&str>,
+) -> Result<String, GlabFailure> {
+    if requested_commit.map(str::trim).filter(|commit| !commit.is_empty()).is_some() {
+        return Err(GlabFailure::new(
+            "unsupported-change",
+            "A commit's withheld files cannot be read one at a time.",
+        ));
+    }
+    let raw_path = format!("projects/{encoded}/merge_requests/{number}/raw_diffs");
+    let raw = match ctx.get(root, host, &raw_path) {
+        Ok(raw) => raw,
+        Err(error) if error.reason == "not-found" => {
+            return Err(GlabFailure::new(
+                "unsupported-change",
+                "GitLab's raw merge request diffs are unavailable for this host.",
+            ));
+        }
+        Err(error) => return Err(error),
+    };
+    let text = if raw.trim_start().starts_with('"') {
+        serde_json::from_str::<String>(raw.trim()).unwrap_or(raw)
+    } else {
+        raw
+    };
+    let Some(section) = raw_diff_section(&text, path) else {
+        return Err(GlabFailure::new(
+            "not-found",
+            &format!("GitLab's raw merge request diff does not include {path}."),
+        ));
+    };
+    if section_is_binary(section) {
+        return Err(GlabFailure::new(
+            "unsupported-change",
+            "Binary withheld files cannot be represented as a text patch.",
+        ));
+    }
+    Ok(section.to_string())
+}
+
 fn handle_pr_diff(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Value {
     let (target, number) = match find_target(projects, request, Some(ctx.deadline)) {
         Ok(found) => found,
         Err(error) => return error,
     };
+    let requested_path =
+        request.get("path").and_then(Value::as_str).map(str::trim).filter(|path| !path.is_empty());
+    if let Some(path) = requested_path {
+        let encoded = encode_project_path(&target.remote.project);
+        let requested_commit = request.get("commit").and_then(Value::as_str);
+        let section = match fetch_withheld_file_section(
+            ctx,
+            &target.root,
+            &target.remote.host,
+            &encoded,
+            number,
+            path,
+            requested_commit,
+        ) {
+            Ok(section) => section,
+            Err(error) => return failure_response(error),
+        };
+        return withheld_file_reply(
+            &target.project.id,
+            &target.remote.project,
+            &target.remote.host,
+            path,
+            &section,
+        );
+    }
     let start_page = match request.get("cursor").and_then(Value::as_str).map(str::trim) {
         None | Some("") => 1usize,
         Some(cursor) => match cursor.parse::<usize>() {
@@ -3320,23 +3281,20 @@ fn handle_pr_diff(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Valu
         None => fetch_mr_diff(ctx, &target.root, &target.remote.host, &encoded, number, start_page),
     };
     match result {
-        Ok((slice, next_cursor)) => {
+        Ok((mut slice, next_cursor)) => {
             let size_truncated = slice.patch.len() > MAX_GLAB_PATCH;
-            let patch =
-                if size_truncated { cap_text(&slice.patch, MAX_GLAB_PATCH) } else { slice.patch };
-            let truncated = slice.truncated || size_truncated || next_cursor.is_some();
-            json!({
-                "ok": true,
-                "type": "forge_result",
-                "provider": "gitlab",
-                "projectId": target.project.id,
-                "repository": target.remote.project,
-                "host": target.remote.host,
-                "patch": patch,
-                "truncated": truncated,
-                "withheldPaths": slice.withheld_paths,
-                "nextCursor": next_cursor,
-            })
+            if size_truncated {
+                slice.patch = cap_text(&slice.patch, MAX_GLAB_PATCH);
+            }
+            slice.truncated = slice.truncated || size_truncated || next_cursor.is_some();
+            pr_diff_page_reply(
+                &target.project.id,
+                &target.remote.project,
+                &target.remote.host,
+                slice,
+                next_cursor,
+                commit.is_none(),
+            )
         }
         Err(error) => failure_response(error),
     }
@@ -6581,6 +6539,469 @@ mod tests {
         );
         assert_eq!(reply["ok"], true, "{reply}");
         assert_eq!(reply["data"]["state"], "OPEN");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn withheld_path_diff_serves_real_raw_diff_section_for_modified_file() {
+        let (dir, project) =
+            gitlab_repo("withheld-path", "https://gitlab.example.com/acme/api.git");
+        // Real git output does not quote spaces in diff --git headers and appends a tab to
+        // ---/+++ lines when the path contains whitespace.
+        let raw = concat!(
+            "diff --git a/huge file.txt b/huge file.txt\n",
+            "index 3333333..4444444 100644\n",
+            "--- a/huge file.txt\t\n",
+            "+++ b/huge file.txt\t\n",
+            "@@ -1,2 +1,2 @@\n",
+            "-first line\n",
+            "+second line\n",
+            " unchanged\n",
+            "diff --git a/file.txt b/file.txt\n",
+            "index 1111111..2222222 100644\n",
+            "--- a/file.txt\n",
+            "+++ b/file.txt\n",
+            "@@ -1 +1 @@\n",
+            "-a\n",
+            "+b\n",
+            "diff --git a/other.txt b/other.txt\n",
+            "--- a/other.txt\n",
+            "+++ b/other.txt\n",
+            "@@ -1 +1 @@\n",
+            "-old\n",
+            "+new\n",
+        );
+        let run =
+            move |_root: &Path, _host: &str, req: &GlabRequest| -> Result<String, GlabFailure> {
+                let path = req.path;
+                assert_eq!(
+                    path, "projects/acme%2Fapi/merge_requests/3/raw_diffs",
+                    "path-bearing withheld request must fetch the real raw diff section"
+                );
+                Ok(raw.to_string())
+            };
+        let reply = handle_with(
+            std::slice::from_ref(&project),
+            &json!({
+                "type": "github_pr_diff",
+                "projectId": "p1",
+                "host": "gitlab.example.com",
+                "repository": "acme/api",
+                "number": 3,
+                "path": "huge file.txt"
+            }),
+            &run,
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["provider"], "gitlab");
+        assert_eq!(reply["repository"], "acme/api");
+        assert_eq!(reply["truncated"], false);
+        assert_eq!(reply["withheldPaths"], json!([]));
+        assert_eq!(reply["withheldFilesReadable"], true);
+        assert_eq!(reply["nextCursor"], Value::Null);
+        let patch = reply["patch"].as_str().unwrap();
+        assert!(patch.contains("-first line\n+second line\n unchanged\n"), "{patch}");
+        assert!(patch.contains("diff --git a/huge file.txt b/huge file.txt\n"), "{patch}");
+        assert!(patch.contains("--- a/huge file.txt\t\n+++ b/huge file.txt\t\n"), "{patch}");
+        assert!(!patch.contains("new file mode"), "{patch}");
+        assert!(!patch.contains("--- /dev/null"), "{patch}");
+        assert!(!patch.contains("other.txt"), "only the requested section is returned: {patch}");
+        assert!(
+            !patch.contains("--- a/file.txt\n"),
+            "a whitespace token of the spaced path must not select an earlier file: {patch}"
+        );
+
+        let collision = handle_with(
+            std::slice::from_ref(&project),
+            &json!({
+                "type": "github_pr_diff", "projectId": "p1", "host": "gitlab.example.com",
+                "repository": "acme/api", "number": 3, "path": "file.txt"
+            }),
+            &run,
+        );
+        assert_eq!(collision["ok"], true, "{collision}");
+        let patch = collision["patch"].as_str().unwrap();
+        assert!(patch.contains("--- a/file.txt\n+++ b/file.txt\n"), "{patch}");
+        assert!(patch.contains("-a\n+b\n"), "{patch}");
+        assert!(
+            !patch.contains("huge file.txt"),
+            "the spaced file must not be served for its whitespace token: {patch}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn withheld_raw_diff_serves_spaced_header_only_sections_and_ignores_hunk_binary_words() {
+        let (dir, project) =
+            gitlab_repo("withheld-spaced-headers", "https://gitlab.example.com/acme/api.git");
+        let raw = concat!(
+            "diff --git a/bin space.bin b/bin space.bin\n",
+            "index b1feab4..4f298cb 100644\n",
+            "Binary files a/bin space.bin and b/bin space.bin differ\n",
+            "diff --git a/run file.sh b/run file.sh\n",
+            "old mode 100644\n",
+            "new mode 100755\n",
+            "diff --git a/archive.pack b/archive.pack\n",
+            "index 5555555..6666666 100644\n",
+            "GIT binary patch\n",
+            "literal 0\n",
+            "HcmV?d00001\n",
+            "diff --git a/notes.txt b/notes.txt\n",
+            "--- a/notes.txt\n",
+            "+++ b/notes.txt\n",
+            "@@ -1 +1,2 @@\n",
+            " keep\n",
+            "+Binary files a/notes.txt and b/notes.txt differ\n",
+            "+GIT binary patch\n",
+        );
+        let run = move |_root: &Path,
+                        _host: &str,
+                        _req: &GlabRequest|
+              -> Result<String, GlabFailure> { Ok(raw.to_string()) };
+        let request = |path: &str| {
+            handle_with(
+                std::slice::from_ref(&project),
+                &json!({
+                    "type": "github_pr_diff", "projectId": "p1", "host": "gitlab.example.com",
+                    "repository": "acme/api", "number": 3, "path": path
+                }),
+                &run,
+            )
+        };
+
+        let binary = request("bin space.bin");
+        assert_eq!(binary["ok"], false, "{binary}");
+        assert_eq!(
+            binary["reason"], "unsupported-change",
+            "a spaced binary section is found from its header and rejected explicitly: {binary}"
+        );
+        let patch_binary = request("archive.pack");
+        assert_eq!(patch_binary["ok"], false, "{patch_binary}");
+        assert_eq!(patch_binary["reason"], "unsupported-change", "{patch_binary}");
+
+        let mode_only = request("run file.sh");
+        assert_eq!(mode_only["ok"], true, "{mode_only}");
+        let patch = mode_only["patch"].as_str().unwrap();
+        assert!(patch.contains("old mode 100644\nnew mode 100755\n"), "{patch}");
+        assert!(!patch.contains("bin space.bin"), "{patch}");
+
+        let text = request("notes.txt");
+        assert_eq!(text["ok"], true, "{text}");
+        let patch = text["patch"].as_str().unwrap();
+        assert!(
+            patch.contains("+Binary files a/notes.txt and b/notes.txt differ\n+GIT binary patch\n"),
+            "binary markers inside a hunk are ordinary text: {patch}"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn withheld_path_diff_documents_unavailable_raw_diffs() {
+        let (dir, project) =
+            gitlab_repo("withheld-unavailable", "https://gitlab.example.com/acme/api.git");
+        let run = |_root: &Path, _host: &str, _req: &GlabRequest| -> Result<String, GlabFailure> {
+            Err(classify_glab_failure("404 Not Found", ""))
+        };
+        let reply = handle_with(
+            std::slice::from_ref(&project),
+            &json!({
+                "type": "github_pr_diff", "projectId": "p1", "host": "gitlab.example.com",
+                "repository": "acme/api", "number": 3, "path": "huge file.txt"
+            }),
+            &run,
+        );
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(reply["reason"], "unsupported-change", "{reply}");
+        assert!(reply["message"].as_str().unwrap_or("").contains("unavailable"), "{reply}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn withheld_path_diff_preserves_rename_and_delete_semantics() {
+        let (dir, project) =
+            gitlab_repo("withheld-rename-delete", "https://gitlab.example.com/acme/api.git");
+        let raw = r#"diff --git a/old.txt b/new.txt
+similarity index 66%
+rename from old.txt
+rename to new.txt
+--- a/old.txt
++++ b/new.txt
+@@ -1 +1 @@
+-old line
++new line
+diff --git a/gone.txt b/gone.txt
+deleted file mode 100644
+--- a/gone.txt
++++ /dev/null
+@@ -1,2 +0,0 @@
+-one
+-two
+"#;
+        let run = move |_root: &Path,
+                        _host: &str,
+                        _req: &GlabRequest|
+              -> Result<String, GlabFailure> { Ok(raw.to_string()) };
+        let renamed = handle_with(
+            std::slice::from_ref(&project),
+            &json!({
+                "type": "github_pr_diff", "projectId": "p1", "host": "gitlab.example.com",
+                "repository": "acme/api", "number": 3, "path": "new.txt"
+            }),
+            &run,
+        );
+        assert_eq!(renamed["ok"], true, "{renamed}");
+        let patch = renamed["patch"].as_str().unwrap();
+        assert!(patch.contains("rename from old.txt\nrename to new.txt\n"), "{patch}");
+        assert!(patch.contains("--- a/old.txt\n+++ b/new.txt\n"), "{patch}");
+        assert!(patch.contains("-old line\n+new line\n"), "{patch}");
+        assert!(!patch.contains("new file mode"), "{patch}");
+        assert!(!patch.contains("gone.txt"), "{patch}");
+
+        let deleted = handle_with(
+            std::slice::from_ref(&project),
+            &json!({
+                "type": "github_pr_diff", "projectId": "p1", "host": "gitlab.example.com",
+                "repository": "acme/api", "number": 3, "path": "gone.txt"
+            }),
+            &run,
+        );
+        assert_eq!(deleted["ok"], true, "{deleted}");
+        let patch = deleted["patch"].as_str().unwrap();
+        assert!(patch.contains("deleted file mode 100644\n"), "{patch}");
+        assert!(patch.contains("--- a/gone.txt\n+++ /dev/null\n"), "{patch}");
+        assert!(patch.contains("-one\n-two\n"), "{patch}");
+        assert!(!patch.contains("new file mode"), "{patch}");
+        assert!(!patch.contains("+one"), "{patch}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn withheld_path_diff_rejects_unrepresentable_commit_and_binary_cases() {
+        let (dir, project) =
+            gitlab_repo("withheld-unsupported", "https://gitlab.example.com/acme/api.git");
+        let commit_run =
+            |_root: &Path, _host: &str, _req: &GlabRequest| -> Result<String, GlabFailure> {
+                panic!("commit withheld read must fail before calling raw_diffs");
+            };
+        let commit = handle_with(
+            std::slice::from_ref(&project),
+            &json!({
+                "type": "github_pr_diff", "projectId": "p1", "host": "gitlab.example.com",
+                "repository": "acme/api", "number": 3, "path": "huge file.txt", "commit": "abc123"
+            }),
+            &commit_run,
+        );
+        assert_eq!(commit["ok"], false, "{commit}");
+        assert_eq!(commit["reason"], "unsupported-change", "{commit}");
+        assert!(commit["message"].as_str().unwrap_or("").contains("commit"), "{commit}");
+
+        let raw =
+            "diff --git a/logo.png b/logo.png\nBinary files a/logo.png and b/logo.png differ\n";
+        let binary_run = |_root: &Path,
+                          _host: &str,
+                          _req: &GlabRequest|
+         -> Result<String, GlabFailure> { Ok(raw.to_string()) };
+        let binary = handle_with(
+            std::slice::from_ref(&project),
+            &json!({
+                "type": "github_pr_diff", "projectId": "p1", "host": "gitlab.example.com",
+                "repository": "acme/api", "number": 3, "path": "logo.png"
+            }),
+            &binary_run,
+        );
+        assert_eq!(binary["ok"], false, "{binary}");
+        assert_eq!(binary["reason"], "unsupported-change", "{binary}");
+
+        let missing = handle_with(
+            std::slice::from_ref(&project),
+            &json!({
+                "type": "github_pr_diff", "projectId": "p1", "host": "gitlab.example.com",
+                "repository": "acme/api", "number": 3, "path": "absent.txt"
+            }),
+            &binary_run,
+        );
+        assert_eq!(missing["ok"], false, "{missing}");
+        assert_eq!(missing["reason"], "not-found", "{missing}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn diff_page_advertises_withheld_readability_only_for_merge_request_pages() {
+        let (dir, project) =
+            gitlab_repo("withheld-advertise", "https://gitlab.example.com/acme/api.git");
+        let run = |_root: &Path, _host: &str, req: &GlabRequest| -> Result<String, GlabFailure> {
+            if req.path.starts_with("projects/acme%2Fapi/merge_requests/3/diffs?")
+                || req.path.starts_with("projects/acme%2Fapi/repository/commits/abc1234/diff?")
+            {
+                return Ok("[]".to_string());
+            }
+            Err(GlabFailure::new("not-found", "no fixture"))
+        };
+        let mr_page = handle_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_pr_diff", "projectId": "p1", "number": 3}),
+            &run,
+        );
+        assert_eq!(mr_page["ok"], true, "{mr_page}");
+        assert_eq!(mr_page["withheldFilesReadable"], true);
+        let commit_page = handle_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_pr_diff", "projectId": "p1", "number": 3, "commit": "abc1234"}),
+            &run,
+        );
+        assert_eq!(commit_page["ok"], true, "{commit_page}");
+        assert_eq!(commit_page["withheldFilesReadable"], false);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn withheld_renamed_too_large_page_marks_path_and_serves_renamed_section() {
+        let (dir, project) =
+            gitlab_repo("withheld-renamed-too-large", "https://gitlab.example.com/acme/api.git");
+        let entries = r#"[{"old_path": "old_name.rs", "new_path": "new_name.rs", "new_file": false, "deleted_file": false, "renamed_file": true, "too_large": true, "diff": ""},
+            {"old_path": "collapsed.txt", "new_path": "collapsed.txt", "new_file": false, "deleted_file": false, "renamed_file": false, "collapsed": true, "diff": ""}]"#;
+        let raw = r#"diff --git a/old_name.rs b/new_name.rs
+similarity index 40%
+rename from old_name.rs
+rename to new_name.rs
+--- a/old_name.rs
++++ b/new_name.rs
+@@ -1,2 +1,2 @@
+-let old = 1;
++let new = 1;
+ keep();
+diff --git a/collapsed.txt b/collapsed.txt
+--- a/collapsed.txt
++++ b/collapsed.txt
+@@ -1 +1 @@
+-before
++after
+"#;
+        let run =
+            move |_root: &Path, _host: &str, req: &GlabRequest| -> Result<String, GlabFailure> {
+                let path = req.path;
+                if path.contains("/merge_requests/3/diffs?") {
+                    return Ok(entries.to_string());
+                }
+                if path == "projects/acme%2Fapi/merge_requests/3/raw_diffs" {
+                    return Ok(raw.to_string());
+                }
+                Err(GlabFailure::new("not-found", "no fixture"))
+            };
+        let page = handle_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_pr_diff", "projectId": "p1", "number": 3}),
+            &run,
+        );
+        assert_eq!(page["ok"], true, "{page}");
+        assert_eq!(page["withheldFilesReadable"], true);
+        assert_eq!(page["withheldPaths"], json!(["new_name.rs", "collapsed.txt"]));
+        assert_eq!(page["truncated"], true);
+        let patch = page["patch"].as_str().unwrap();
+        assert!(
+            patch.contains(
+                "diff --git a/old_name.rs b/new_name.rs\nrename from old_name.rs\nrename to new_name.rs\n"
+            ),
+            "{patch}"
+        );
+        assert!(
+            !patch.contains("similarity index 100%"),
+            "a withheld rename must not claim to be a pure rename: {patch}"
+        );
+
+        let renamed = handle_with(
+            std::slice::from_ref(&project),
+            &json!({
+                "type": "github_pr_diff", "projectId": "p1", "number": 3, "path": "new_name.rs"
+            }),
+            &run,
+        );
+        assert_eq!(renamed["ok"], true, "{renamed}");
+        assert_eq!(renamed["withheldFilesReadable"], true);
+        assert_eq!(renamed["withheldPaths"], json!([]));
+        let section = renamed["patch"].as_str().unwrap();
+        assert!(
+            section
+                .contains("similarity index 40%\nrename from old_name.rs\nrename to new_name.rs\n"),
+            "{section}"
+        );
+        assert!(section.contains("--- a/old_name.rs\n+++ b/new_name.rs\n"), "{section}");
+        assert!(section.contains("-let old = 1;\n+let new = 1;\n keep();\n"), "{section}");
+        assert!(!section.contains("new file mode"), "{section}");
+        assert!(!section.contains("--- /dev/null"), "{section}");
+        assert!(!section.contains("collapsed.txt"), "{section}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn withheld_raw_diff_matches_quoted_octal_unicode_paths() {
+        let (dir, project) =
+            gitlab_repo("withheld-unicode", "https://gitlab.example.com/acme/api.git");
+        let raw = r#"diff --git "a/caf\303\251/\346\226\207\344\273\266.txt" "b/caf\303\251/\346\226\207\344\273\266.txt"
+index 1111111..2222222 100644
+--- "a/caf\303\251/\346\226\207\344\273\266.txt"
++++ "b/caf\303\251/\346\226\207\344\273\266.txt"
+@@ -1 +1 @@
+-old text
++new text
+"#;
+        let run = move |_root: &Path,
+                        _host: &str,
+                        _req: &GlabRequest|
+              -> Result<String, GlabFailure> { Ok(raw.to_string()) };
+        let reply = handle_with(
+            std::slice::from_ref(&project),
+            &json!({
+                "type": "github_pr_diff", "projectId": "p1", "host": "gitlab.example.com",
+                "repository": "acme/api", "number": 3, "path": "café/文件.txt"
+            }),
+            &run,
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        let patch = reply["patch"].as_str().unwrap();
+        assert!(patch.contains("-old text\n+new text\n"), "{patch}");
+        assert!(patch.contains("caf\\303\\251"), "the raw quoted path is preserved: {patch}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn withheld_raw_diff_ignores_hunk_lines_that_look_like_file_headers() {
+        let (dir, project) =
+            gitlab_repo("withheld-hunk-headers", "https://gitlab.example.com/acme/api.git");
+        let raw = r#"diff --git a/alpha.txt b/alpha.txt
+--- a/alpha.txt
++++ b/alpha.txt
+@@ -1,2 +1,2 @@
+ keep
+--- fake-target.txt
++++ fake-target.txt
+diff --git a/fake-target.txt b/fake-target.txt
+--- a/fake-target.txt
++++ b/fake-target.txt
+@@ -1 +1 @@
+-old target
++new target
+"#;
+        let run = move |_root: &Path,
+                        _host: &str,
+                        _req: &GlabRequest|
+              -> Result<String, GlabFailure> { Ok(raw.to_string()) };
+        let reply = handle_with(
+            std::slice::from_ref(&project),
+            &json!({
+                "type": "github_pr_diff", "projectId": "p1", "host": "gitlab.example.com",
+                "repository": "acme/api", "number": 3, "path": "fake-target.txt"
+            }),
+            &run,
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        let patch = reply["patch"].as_str().unwrap();
+        assert!(patch.contains("diff --git a/fake-target.txt b/fake-target.txt"), "{patch}");
+        assert!(patch.contains("-old target\n+new target\n"), "{patch}");
+        assert!(
+            !patch.contains("diff --git a/alpha.txt"),
+            "a removed hunk line must not select the alpha section: {patch}"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

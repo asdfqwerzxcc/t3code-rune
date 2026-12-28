@@ -250,6 +250,7 @@ pub struct DiffPage {
     pub next_cursor: Option<String>,
     pub omitted_file_stats: Vec<FileStat>,
     pub withheld_files_readable: Option<bool>,
+    pub withheld_paths: Vec<String>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Deserialize)]

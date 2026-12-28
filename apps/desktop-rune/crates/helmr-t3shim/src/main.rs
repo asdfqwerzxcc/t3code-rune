@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, PoisonError, mpsc};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use helmr_t3shim::diff_page::{build_pr_diff_page, diff_route_request};
 use serde_json::{Value, json};
 use tungstenite::Message;
 
@@ -2157,26 +2158,6 @@ fn build_issues_comments(reply: &Value) -> Value {
         .cloned()
         .unwrap_or(Value::Null);
     json!({ "comments": comments, "nextCursor": next_cursor })
-}
-
-fn diff_route_request(mut payload: Value) -> Value {
-    payload["type"] = json!("github_pr_diff");
-    // Withheld-file expansion is deferred to follow-up backlog helmr-glab-withheld-diff.
-    if let Some(object) = payload.as_object_mut() {
-        object.remove("path");
-    }
-    payload
-}
-
-fn build_pr_diff_page(reply: &Value) -> Value {
-    let next_cursor = reply.get("nextCursor").cloned().unwrap_or(Value::Null);
-    json!({
-        "patch": reply["patch"].as_str().unwrap_or(""),
-        "truncated": reply["truncated"].as_bool().unwrap_or(false),
-        "nextCursor": next_cursor,
-        "omittedFileStats": [],
-        "withheldFilesReadable": false,
-    })
 }
 
 fn handle_request(
@@ -9445,37 +9426,75 @@ mod tests {
     }
 
     #[test]
-    fn diff_pages_do_not_advertise_withheld_file_expansion() {
-        let gitlab = build_pr_diff_page(&json!({
+    fn diff_pages_carry_withheld_paths_and_advertise_only_when_host_serves() {
+        let gitlab_page = build_pr_diff_page(&json!({
             "provider": "gitlab",
-            "patch": "diff --git a/big.bin b/big.bin\n",
+            "patch": "diff --git a/old.rs b/new.rs\n",
             "truncated": true,
-            "withheldPaths": ["big.bin"]
+            "withheldFilesReadable": true,
+            "withheldPaths": ["new.rs", "big.bin"]
         }));
-        assert_eq!(gitlab["withheldFilesReadable"], false);
-        assert_eq!(gitlab["truncated"], true);
-        assert_eq!(gitlab["withheldPaths"], Value::Null);
+        assert_eq!(gitlab_page["withheldFilesReadable"], true);
+        assert_eq!(gitlab_page["truncated"], true);
+        assert_eq!(gitlab_page["withheldPaths"], json!(["new.rs", "big.bin"]));
+        assert_eq!(gitlab_page["omittedFileStats"], json!([]));
+
+        let commit_page = build_pr_diff_page(&json!({
+            "provider": "gitlab",
+            "patch": "diff --git a/a b/a\n",
+            "truncated": false,
+            "withheldFilesReadable": false,
+            "withheldPaths": ["a"]
+        }));
+        assert_eq!(
+            commit_page["withheldFilesReadable"], false,
+            "commit pages cannot expand withheld files"
+        );
+        assert_eq!(commit_page["withheldPaths"], json!(["a"]));
+
+        let unconfirmed = build_pr_diff_page(&json!({
+            "provider": "gitlab",
+            "patch": "diff --git a/a b/a\n",
+            "truncated": false
+        }));
+        assert_eq!(
+            unconfirmed["withheldFilesReadable"], false,
+            "a host that does not confirm readability must not be advertised"
+        );
+        assert_eq!(unconfirmed["withheldPaths"], json!([]));
+
         let github = build_pr_diff_page(&json!({
             "patch": "diff --git a/big.bin b/big.bin\n",
             "truncated": false
         }));
         assert_eq!(github["withheldFilesReadable"], false);
+        assert_eq!(github["withheldPaths"], json!([]));
+    }
 
+    #[test]
+    fn withheld_path_requests_keep_the_path_and_page_returns_the_raw_section() {
         let routed = diff_route_request(json!({
             "projectId": "p1", "host": "gitlab.example.com", "repository": "acme/api",
-            "number": 3, "path": "huge file.txt", "commit": "abc1234"
+            "number": 3, "path": "new_name.rs", "commit": "abc1234"
         }));
         assert_eq!(routed["type"], "github_pr_diff");
+        assert_eq!(routed["path"], "new_name.rs");
         assert_eq!(routed["commit"], "abc1234");
-        assert!(routed.get("path").is_none(), "withheld path expansion is removed: {routed}");
-        let page = build_pr_diff_page(&json!({
+
+        let expanded = build_pr_diff_page(&json!({
             "provider": "gitlab",
-            "patch": "diff --git a/a b/a\n+line\n",
-            "truncated": false, "nextCursor": "2"
+            "patch": "diff --git a/old_name.rs b/new_name.rs\nrename from old_name.rs\nrename to new_name.rs\n--- a/old_name.rs\n+++ b/new_name.rs\n@@ -1 +1 @@\n-old\n+new\n",
+            "truncated": false,
+            "nextCursor": null,
+            "withheldFilesReadable": true,
+            "withheldPaths": []
         }));
-        assert_eq!(page["withheldFilesReadable"], false);
-        assert_eq!(page["nextCursor"], "2");
-        assert!(page["patch"].as_str().is_some_and(|patch| patch.contains("+line")));
+        assert_eq!(expanded["withheldFilesReadable"], true);
+        assert_eq!(expanded["withheldPaths"], json!([]));
+        assert_eq!(expanded["nextCursor"], Value::Null);
+        let patch = expanded["patch"].as_str().unwrap();
+        assert!(patch.contains("rename from old_name.rs\nrename to new_name.rs\n"), "{patch}");
+        assert!(!patch.contains("new file mode"), "{patch}");
     }
 
     #[test]
