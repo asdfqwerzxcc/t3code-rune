@@ -22,6 +22,7 @@ use serde_json::{Value, json};
 
 mod device_pair;
 mod forge;
+mod git_permissions;
 mod git_support;
 mod github;
 mod gitlab;
@@ -32,6 +33,9 @@ mod terminal;
 mod usage_report;
 mod workspace;
 mod worktree;
+
+#[cfg(test)]
+mod git_permissions_tests;
 
 const DEFAULT_ADDR: &str = "127.0.0.1:3765";
 const DEFAULT_PROVIDER: &str = "opencode-go";
@@ -3705,6 +3709,58 @@ fn request_root_or_error(shared: &Arc<Shared>, request: &Value) -> Result<PathBu
     })
 }
 
+struct GitGate {
+    state_dir: PathBuf,
+    actor: String,
+    repo: String,
+    scope: String,
+    approval_id: Option<String>,
+}
+
+fn git_gate(
+    shared: &Arc<Shared>,
+    request: &Value,
+    root: &std::path::Path,
+    kind: &str,
+) -> Result<GitGate, Value> {
+    let state_dir = shared.lock().opts.state_dir.clone();
+    let actor = git_permissions::actor_of(request);
+    let repo = git_permissions::canonical_repo(root);
+    let scope =
+        git_permissions::scope_for_request(kind, request).unwrap_or("repo.write").to_string();
+    let approval_id = git_permissions::authorize(
+        &state_dir,
+        &actor,
+        &repo,
+        &scope,
+        request.get("approvalId").and_then(Value::as_str),
+    )
+    .map_err(|mut denial| {
+        if let Some(id) = request.get("id") {
+            denial["id"] = id.clone();
+        }
+        denial
+    })?;
+    Ok(GitGate { state_dir, actor, repo, scope, approval_id })
+}
+
+impl GitGate {
+    fn finish_result(&self, response: &Value) {
+        let ok = response.get("ok").and_then(Value::as_bool) != Some(false)
+            && response.get("type").and_then(Value::as_str) != Some("error")
+            && response.get("denied").and_then(Value::as_bool) != Some(true);
+        git_permissions::finish(
+            &self.state_dir,
+            &self.actor,
+            &self.repo,
+            &self.scope,
+            self.approval_id.as_deref(),
+            if ok { "ok" } else { "error" },
+            None,
+        );
+    }
+}
+
 /// Review history identity is per thread and dialog: OmO dialog ids are only scoped to their
 /// own session/thread, so two threads can legitimately reuse the same id.
 fn review_history_key(thread_id: &str, dialog_id: &str) -> String {
@@ -4592,13 +4648,28 @@ fn dispatch_until(
                 Ok(root) => root,
                 Err(error) => return Some(error),
             };
-            match kind {
+            let gate = match git_gate(shared, request, &root, kind) {
+                Ok(gate) => gate,
+                Err(denial) => return Some(denial),
+            };
+            let result = match kind {
                 "git_stage" => git_support::stage_files(&root, request),
                 "git_unstage" => git_support::unstage_files(&root, request),
                 "git_branch_commits" => git_support::branch_commits(&root, request),
                 "git_run_action" => git_support::run_stacked_action(&root, request),
                 _ => git_support::init_repo(&root, request),
-            }
+            };
+            gate.finish_result(&result);
+            result
+        }
+        "git_approval_grant" => {
+            let root = match request_root_or_error(shared, request) {
+                Ok(root) => root,
+                Err(error) => return Some(error),
+            };
+            let state_dir = shared.lock().opts.state_dir.clone();
+            let repo = git_permissions::canonical_repo(&root);
+            git_permissions::grant(&state_dir, request, &repo)
         }
         "github_pr_list"
         | "github_pr_list_stats"
@@ -4626,33 +4697,57 @@ fn dispatch_until(
                 Ok(root) => root,
                 Err(error) => return Some(error),
             };
-            match git_support::status_with_remote(&root) {
+            let gate = match git_gate(shared, request, &root, kind) {
+                Ok(gate) => gate,
+                Err(denial) => return Some(denial),
+            };
+            let result = match git_support::status_with_remote(&root) {
                 Ok((local, remote)) => {
                     json!({ "type": "vcs_status", "local": local, "remote": remote })
                 }
                 Err(message) => json!({ "type": "error", "message": message }),
-            }
+            };
+            gate.finish_result(&result);
+            result
         }
         "git_diff_preview" => {
             let root = match request_root_or_error(shared, request) {
                 Ok(root) => root,
                 Err(error) => return Some(error),
             };
-            git_support::diff_preview(&root, request)
+            let gate = match git_gate(shared, request, &root, kind) {
+                Ok(gate) => gate,
+                Err(denial) => return Some(denial),
+            };
+            let result = git_support::diff_preview(&root, request);
+            gate.finish_result(&result);
+            result
         }
         "git_file_contents" => {
             let root = match request_root_or_error(shared, request) {
                 Ok(root) => root,
                 Err(error) => return Some(error),
             };
-            git_support::diff_file_contents(&root, request)
+            let gate = match git_gate(shared, request, &root, kind) {
+                Ok(gate) => gate,
+                Err(denial) => return Some(denial),
+            };
+            let result = git_support::diff_file_contents(&root, request);
+            gate.finish_result(&result);
+            result
         }
         "git_list_refs" => {
             let root = match request_root_or_error(shared, request) {
                 Ok(root) => root,
                 Err(error) => return Some(error),
             };
-            worktree::ref_listing(&root, &root)
+            let gate = match git_gate(shared, request, &root, kind) {
+                Ok(gate) => gate,
+                Err(denial) => return Some(denial),
+            };
+            let result = worktree::ref_listing(&root, &root);
+            gate.finish_result(&result);
+            result
         }
         "provider_catalog" => shared.lock().catalog_response(),
         "update_settings" => {
