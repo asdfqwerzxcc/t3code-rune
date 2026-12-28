@@ -33,7 +33,11 @@ are read-only), per the brief's dropped write-mutation scope.
   `env_token_only_self_managed_host_is_retried_by_name_with_token_kept`). All probe
   attempts are merged, so a current-host-only plain answer does not hide another
   self-managed host that `--all` lists
-  (`probe_merges_hosts_when_plain_lists_only_the_current_host`). One forge deadline
+  (`probe_merges_hosts_when_plain_lists_only_the_current_host`). A not-logged-in
+  answer from one attempt does not mask a timeout/offline failure from another: when no
+  hosts are found the classified error wins (except an old glab rejecting `--all`),
+  so cached hosts survive that partial failure
+  (`not_logged_in_plus_failed_probe_keeps_cache_and_returns_classified_failure`). One forge deadline
   starts before provider resolution so auth-probe time is subtracted from the GitLab
   operation budget
   (`gitlab::tests::auth_probe_time_is_subtracted_from_the_forge_deadline`). An
@@ -105,7 +109,11 @@ are read-only), per the brief's dropped write-mutation scope.
   other author (`authored_involvement_intersects_with_conflicting_author_filter`).
   Exact #N/!N/number queries match only the exact IID and never fall through to
   title/description substring matching
-  (`hash_and_bang_iid_queries_match_locally_without_server_search`).
+  (`hash_and_bang_iid_queries_match_locally_without_server_search`). Paged GitLab diffs
+  stop at page boundaries under the 2 MiB budget; a first page that alone exceeds the
+  budget returns a classified `output-too-large` error with no skipping cursor instead
+  of a truncated prefix
+  (`oversized_first_diff_page_fails_explicitly_without_a_skipping_cursor`).
   MR detail gets line stats from an optional GraphQL `diffStatsSummary` read, never the
   raw `/changes?access_raw_diffs=true` payload; stats failure leaves zero counts and
   detail still succeeds (`mr_detail_does_not_fetch_changes_and_tolerates_stats_failure`).
@@ -153,7 +161,7 @@ Run from `apps/desktop-rune` with `cargo +1.99.1-x86_64-pc-windows-gnu`:
 - `cargo fmt --all -- --check`
 - `cargo clippy --locked -p helmr-host -p helmr-t3shim -p t3-composer-menus --all-targets --no-deps`
 
-Test counts after the fourteenth gate-review fixes: helmr-host 157 passed, helmr-t3shim
+Test counts after the fifteenth gate-review fixes: helmr-host 159 passed, helmr-t3shim
 46 passed; t3-composer-menus 24 passed and t3-pr-code 15 passed in prior runs and were
 unchanged this round.
 

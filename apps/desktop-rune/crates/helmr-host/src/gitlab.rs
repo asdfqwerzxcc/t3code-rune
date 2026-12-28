@@ -351,13 +351,22 @@ fn run_auth_probe(
     })
 }
 
+fn unsupported_all_attempt(args: &[String], error: &GlabFailure) -> bool {
+    if !args.iter().any(|arg| arg == "--all") || error.reason != "operation-failed" {
+        return false;
+    }
+    let message = error.message.to_lowercase();
+    message.contains("unknown flag")
+        || message.contains("unrecognized flag")
+        || message.contains("flag provided but not defined")
+}
+
 fn run_auth_probe_with(
     attempts: &[(Vec<String>, bool)],
     deadline: Option<Instant>,
     mut run: impl FnMut(&[String], bool, Duration) -> Result<(bool, String, String), GlabFailure>,
 ) -> Result<Vec<String>, GlabFailure> {
     let mut last_error: Option<GlabFailure> = None;
-    let mut saw_not_logged_in = false;
     let mut found: Vec<String> = Vec::new();
     for (args, withhold) in attempts {
         let timeout = match deadline {
@@ -384,21 +393,27 @@ fn run_auth_probe_with(
                             }
                         }
                     }
-                    Ok(None) => saw_not_logged_in = true,
-                    Err(error) => last_error = Some(error),
+                    Ok(None) => {}
+                    Err(error) => {
+                        if !unsupported_all_attempt(args, &error) {
+                            last_error = Some(error);
+                        }
+                    }
                 }
             }
-            Err(error) => last_error = Some(error),
+            Err(error) => {
+                if !unsupported_all_attempt(args, &error) {
+                    last_error = Some(error);
+                }
+            }
         }
     }
     if !found.is_empty() {
         Ok(found)
-    } else if saw_not_logged_in {
-        Ok(Vec::new())
+    } else if let Some(error) = last_error {
+        Err(error)
     } else {
-        Err(last_error.unwrap_or_else(|| {
-            GlabFailure::new("operation-failed", "The GitLab CLI auth probe did not answer.")
-        }))
+        Ok(Vec::new())
     }
 }
 
@@ -2766,21 +2781,13 @@ fn accumulate_diff_pages(
         let fits = patch.len() + slice.patch.len() <= MAX_GLAB_PATCH;
         if !fits {
             if patch.is_empty() {
-                // One page larger than the budget: return as much of it as fits, marked truncated.
-                for withheld in slice.withheld_paths {
-                    if !withheld_paths.contains(&withheld) {
-                        withheld_paths.push(withheld);
-                    }
-                }
-                let next =
-                    if raw_count < DIFF_PAGE_SIZE { None } else { Some((page + 1).to_string()) };
-                return Ok((
-                    PatchSlice {
-                        patch: cap_text(&slice.patch, MAX_GLAB_PATCH),
-                        truncated: true,
-                        withheld_paths,
-                    },
-                    next,
+                // A single page cannot be split at entry boundaries without losing the cursor;
+                // fail explicitly instead of returning a prefix whose cursor skips the rest.
+                return Err(GlabFailure::new(
+                    "output-too-large",
+                    &format!(
+                        "GitLab diff page {page} exceeds the {MAX_GLAB_PATCH}-byte patch budget."
+                    ),
                 ));
             }
             // Stop before this page; the cursor points at the first unreturned page.
@@ -6275,6 +6282,87 @@ mod tests {
             items.is_empty(),
             "the server constraint stays viewer-authored and the author filter only narrows it: {reply}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn not_logged_in_plus_failed_probe_keeps_cache_and_returns_classified_failure() {
+        let _auth_guard = AUTH_TEST_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
+        wait_for_background_auth_refresh();
+        *AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+        let seeded = authenticated_hosts_impl(&|| Ok(vec!["code.acme.dev".to_string()]), false);
+        assert_eq!(seeded.hosts, vec!["code.acme.dev".to_string()]);
+
+        let attempts = auth_probe_attempts(false, "");
+        let lookup = authenticated_hosts_impl(
+            &|| {
+                run_auth_probe_with(&attempts, None, |args, _, _| {
+                    if args.iter().any(|arg| arg == "--all") {
+                        Err(GlabFailure::new("timeout", "The GitLab CLI command timed out."))
+                    } else {
+                        Ok((
+                            true,
+                            "You are not logged into any GitLab hosts.".to_string(),
+                            String::new(),
+                        ))
+                    }
+                })
+            },
+            false,
+        );
+        assert_eq!(
+            lookup.hosts,
+            vec!["code.acme.dev".to_string()],
+            "a failed probe must not clear the cached host set"
+        );
+        assert_eq!(
+            lookup.failure.as_ref().map(|failure| failure.reason.as_str()),
+            Some("timeout"),
+            "the classified failure must survive an empty not-logged-in answer"
+        );
+        *AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner) = None;
+
+        // Old glab rejecting --all with plain not-logged-in still means genuinely empty.
+        let hosts = run_auth_probe_with(&attempts, None, |args, _, _| {
+            if args.iter().any(|arg| arg == "--all") {
+                Err(GlabFailure::new("operation-failed", "unknown flag: --all"))
+            } else {
+                Ok((true, "You are not logged into any GitLab hosts.".to_string(), String::new()))
+            }
+        })
+        .unwrap();
+        assert!(hosts.is_empty());
+    }
+
+    #[test]
+    fn oversized_first_diff_page_fails_explicitly_without_a_skipping_cursor() {
+        let (dir, project) =
+            gitlab_repo("diff-oversized-page", "https://gitlab.example.com/acme/api.git");
+        let line = format!("+{}\\n", "y".repeat(5000));
+        let entries: Vec<String> = (1..=30)
+            .map(|at| {
+                format!(
+                    r#"{{"old_path": "huge_{at}.txt", "new_path": "huge_{at}.txt", "new_file": false, "deleted_file": false, "renamed_file": false, "diff": "@@ -1,20 +1,20 @@\n{body}"}}"#,
+                    body = line.repeat(20)
+                )
+            })
+            .collect();
+        let page = format!("[{}]", entries.join(","));
+        let run =
+            move |_root: &Path, _host: &str, req: &GlabRequest| -> Result<String, GlabFailure> {
+                if req.path.contains("&page=1") {
+                    return Ok(page.clone());
+                }
+                Err(GlabFailure::new("not-found", "no fixture"))
+            };
+        let reply = handle_with(
+            std::slice::from_ref(&project),
+            &json!({"type": "github_pr_diff", "projectId": "p1", "number": 3}),
+            &run,
+        );
+        assert_eq!(reply["ok"], false, "{reply}");
+        assert_eq!(reply["reason"], "output-too-large", "{reply}");
+        assert!(reply.get("nextCursor").is_none_or(Value::is_null), "{reply}");
         let _ = std::fs::remove_dir_all(&dir);
     }
 }
