@@ -51,6 +51,8 @@ struct Dialog {
 struct UiState {
     handle: AppHandle<UiState>,
     host_addr: String,
+    token: String,
+    authenticated: bool,
     connected: bool,
     conn_error: Option<String>,
     engine: String,
@@ -90,21 +92,87 @@ fn placeholder_state() -> UiState {
 }
 
 fn main() {
+    if std::env::args().any(|arg| arg == "--check") {
+        match check_host() {
+            Ok(()) => println!("helmr-ui check ok"),
+            Err(error) => {
+                eprintln!("helmr-ui check failed: {error}");
+                std::process::exit(1);
+            }
+        }
+        return;
+    }
     let spec = AppSpec::new("Helmr — OmO on a Rust host", (1180.0, 780.0), placeholder_state, view);
     let app = rune::App::new(spec);
     let handle = app.handle();
     app.init(move || UiState::new(handle)).run();
 }
 
+fn check_host() -> Result<(), String> {
+    let addr = std::env::var("HELMR_HOST_ADDR").unwrap_or_else(|_| "127.0.0.1:3765".into());
+    let token = host_token().ok_or("set HELMR_HOST_HUMAN_TOKEN to check helmr-ui")?;
+    let stream = TcpStream::connect(&addr).map_err(|error| format!("connect {addr}: {error}"))?;
+    stream.set_read_timeout(Some(Duration::from_secs(5))).map_err(|e| e.to_string())?;
+    let mut writer = stream.try_clone().map_err(|e| e.to_string())?;
+    let mut reader = BufReader::new(stream);
+    let mut line = String::new();
+    reader.read_line(&mut line).map_err(|e| e.to_string())?;
+    let hello: Value = serde_json::from_str(line.trim()).map_err(|e| e.to_string())?;
+    if hello.get("type").and_then(Value::as_str) != Some("hello") {
+        return Err(format!("expected hello, got {hello}"));
+    }
+    let mut send = |request: Value| -> Result<Value, String> {
+        let mut line = request.to_string();
+        line.push('\n');
+        writer.write_all(line.as_bytes()).map_err(|e| e.to_string())?;
+        writer.flush().map_err(|e| e.to_string())?;
+        loop {
+            let mut reply = String::new();
+            reader.read_line(&mut reply).map_err(|e| e.to_string())?;
+            if reply.trim().is_empty() {
+                continue;
+            }
+            let value: Value = serde_json::from_str(reply.trim()).map_err(|e| e.to_string())?;
+            if value.get("id") == request.get("id") {
+                return Ok(value);
+            }
+        }
+    };
+    let auth = send(json!({"id": 1, "type": "authenticate", "token": token}))?;
+    if auth.get("ok").and_then(Value::as_bool) != Some(true) {
+        return Err(format!("host rejected authentication: {auth}"));
+    }
+    let full = send(json!({"id": 2, "type": "hello"}))?;
+    if full.get("type").and_then(Value::as_str) != Some("hello")
+        || !full.get("threads").is_some_and(Value::is_array)
+    {
+        return Err(format!("host did not return the full hello: {full}"));
+    }
+    Ok(())
+}
+
+fn host_token() -> Option<String> {
+    std::env::var("HELMR_HOST_HUMAN_TOKEN")
+        .or_else(|_| std::env::var("HELMR_HOST_TOKEN"))
+        .ok()
+        .map(|token| token.trim().to_string())
+        .filter(|token| !token.is_empty())
+}
+
 impl UiState {
     fn new(handle: AppHandle<UiState>) -> Self {
         let host_addr =
             std::env::var("HELMR_HOST_ADDR").unwrap_or_else(|_| "127.0.0.1:3765".into());
+        let token = host_token();
         let state = Self {
             handle: handle.clone(),
             host_addr: host_addr.clone(),
+            token: token.clone().unwrap_or_default(),
+            authenticated: false,
             connected: false,
-            conn_error: None,
+            conn_error: token.is_none().then(|| {
+                "Set HELMR_HOST_HUMAN_TOKEN to authenticate helmr-ui with helmr-host".to_string()
+            }),
             engine: "omo".into(),
             engine_label: "OmO".into(),
             provider: String::new(),
@@ -126,7 +194,9 @@ impl UiState {
             next_id: 1,
             icon: load_icon(),
         };
-        std::thread::spawn(move || connect_loop(host_addr, handle));
+        if token.is_some() {
+            std::thread::spawn(move || connect_loop(host_addr, handle));
+        }
         state
     }
 
@@ -148,9 +218,37 @@ impl UiState {
     }
 
     fn on_host(&mut self, value: Value) {
+        if value.get("denied").and_then(Value::as_bool) == Some(true) {
+            self.error = Some(non_empty(
+                string_field(&value, "message"),
+                "This action requires the local human owner",
+            ));
+            self.running = false;
+            self.stopping = false;
+            self.activity = None;
+            return;
+        }
         let kind = string_field(&value, "type");
         match kind.as_str() {
+            "authenticated" => {
+                if value.get("ok").and_then(Value::as_bool) == Some(true) {
+                    self.authenticated = true;
+                    self.connected = true;
+                    self.conn_error = None;
+                    self.host_send("hello", json!({}));
+                } else {
+                    self.authenticated = false;
+                    self.connected = false;
+                    self.conn_error = Some(non_empty(
+                        string_field(&value, "error"),
+                        "HelmR host rejected authentication",
+                    ));
+                }
+            }
             "hello" => {
+                if !self.authenticated {
+                    return;
+                }
                 self.connected = true;
                 self.conn_error = None;
                 self.engine = string_field(&value, "engine");
@@ -527,11 +625,13 @@ impl UiState {
             return;
         };
         self.writer = Some(Arc::new(Mutex::new(writer)));
-        self.connected = true;
+        self.authenticated = false;
+        self.connected = false;
         self.conn_error = None;
         let handle = self.handle.clone();
         std::thread::spawn(move || read_loop(reader, handle));
-        self.host_send("list_threads", json!({}));
+        let token = self.token.clone();
+        self.host_send("authenticate", json!({ "token": token }));
     }
 }
 

@@ -3211,10 +3211,8 @@ fn handle_request(
                     "attachmentId": attachment_id,
                 })) {
                     Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {
-                        return vec![exit_success(
-                            &id,
-                            json!({ "url": format!("/helmr/attachments/{attachment_id}/content") }),
-                        )];
+                        let url = format!("/helmr/attachments/{attachment_id}/content");
+                        return vec![exit_success(&id, json!({ "url": url, "relativeUrl": url }))];
                     }
                     _ => {
                         return vec![exit_failure_fields(

@@ -196,6 +196,7 @@ fn keep_files(app: &mut App, tx: &mut Tx, mut edit: Edit, index: usize, files_to
             return failed(app, tx, t!(app, "Not connected"));
         };
         let base = server.http_base.trim_end_matches('/').to_owned();
+        let auth_environment = environment.clone();
         app.call(&environment, "attachments.createUploadUrl", request, move |app, tx, reply| {
             let reply = match reply {
                 Ok(reply) => reply,
@@ -207,13 +208,18 @@ fn keep_files(app: &mut App, tx: &mut Tx, mut edit: Edit, index: usize, files_to
                 return failed(app, tx, t!(app, "Upload could not start"));
             };
             let url = format!("{base}{path}");
+            let headers = app.server_headers(&auth_environment, "POST", &url);
             let id = Id::from(id);
             let upload = move || {
-                ureq::post(&url)
+                let request = ureq::post(&url)
                     .config()
                     .timeout_global(Some(Duration::from_secs(300)))
                     .build()
-                    .header("content-type", &mime)
+                    .header("content-type", &mime);
+                let request = headers
+                    .into_iter()
+                    .fold(request, |request, (name, value)| request.header(name, value));
+                request
                     .send(&bytes[..])
                     .map(|_| bytes.len() as u64)
                     .map_err(|error| error.to_string())

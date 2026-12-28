@@ -137,7 +137,6 @@ fn log_pair(state_dir: &Path, name: &str) -> Result<(std::fs::File, std::fs::Fil
     let file = options
         .open(&path)
         .map_err(|error| format!("cannot create {}: {error}", path.display()))?;
-    #[cfg(windows)]
     let _ = secure_fs::secure_file(&path);
     let err = file
         .try_clone()
@@ -640,6 +639,7 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("helmr-secure-main-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         secure_fs::secure_dir(&dir).unwrap();
+        std::fs::write(dir.join("child.log"), "old").unwrap();
         let (mut out, mut err) = log_pair(&dir, "child.log").unwrap();
         use std::io::Write;
         writeln!(out, "stdout").unwrap();

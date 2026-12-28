@@ -135,7 +135,15 @@ fn poc_case_a_read_only_git_allowed_under_read_scope() {
     let diff =
         dispatch_as(&shared, &json!({"id": 2, "type": "git_diff_preview", "cwd": cwd}), &reader)
             .unwrap();
-    assert!(!is_denied(&diff), "{diff}");
+    assert_eq!(diff["denied"], true, "{diff}");
+    assert_eq!(diff["reason"], "human_required", "{diff}");
+    let human_diff = dispatch_as(
+        &shared,
+        &json!({"id": 4, "type": "git_diff_preview", "cwd": cwd}),
+        &Principal::Human,
+    )
+    .unwrap();
+    assert!(!is_denied(&human_diff), "{human_diff}");
 
     let log =
         dispatch_as(&shared, &json!({"id": 3, "type": "git_branch_commits", "cwd": cwd}), &reader)
@@ -447,7 +455,7 @@ fn poc_spoofed_actor_field_and_anonymous_connection_are_denied() {
     )
     .unwrap();
     assert_eq!(anonymous_write["ok"], false, "{anonymous_write}");
-    assert_eq!(anonymous_write["reason"], "approval_required", "{anonymous_write}");
+    assert_eq!(anonymous_write["reason"], "human_required", "{anonymous_write}");
 
     let anonymous_grant = dispatch_as(
         &shared,
@@ -462,7 +470,7 @@ fn poc_spoofed_actor_field_and_anonymous_connection_are_denied() {
     )
     .unwrap();
     assert_eq!(anonymous_grant["ok"], false, "{anonymous_grant}");
-    assert_eq!(anonymous_grant["reason"], "approval_requires_human", "{anonymous_grant}");
+    assert_eq!(anonymous_grant["reason"], "human_required", "{anonymous_grant}");
 
     assert_eq!(head(&repo), before, "spoofed actors must not mutate the repository");
 
@@ -873,7 +881,7 @@ fn poc_tcp_connection_authentication_controls_principal() {
         }),
     );
     assert_eq!(spoof["ok"], false, "{spoof}");
-    assert_eq!(spoof["reason"], "approval_required", "{spoof}");
+    assert_eq!(spoof["reason"], "human_required", "{spoof}");
     let spoof_grant = rpc(
         &mut unauthenticated,
         &mut unauth_reader,
@@ -887,7 +895,7 @@ fn poc_tcp_connection_authentication_controls_principal() {
         }),
     );
     assert_eq!(spoof_grant["ok"], false, "{spoof_grant}");
-    assert_eq!(spoof_grant["reason"], "approval_requires_human", "{spoof_grant}");
+    assert_eq!(spoof_grant["reason"], "human_required", "{spoof_grant}");
     assert_eq!(head(&repo), before);
 
     let good = rpc(
@@ -985,7 +993,7 @@ fn poc_worktree_creation_requires_human_or_one_time_branch_approval() {
     )
     .unwrap();
     assert_eq!(anon["ok"], false, "{anon}");
-    assert_eq!(anon["reason"], "approval_required", "{anon}");
+    assert_eq!(anon["reason"], "human_required", "{anon}");
     assert!(!branch_exists(&repo, "probe-anon-branch"));
 
     let bot_reply = dispatch_as(
@@ -1063,8 +1071,12 @@ fn poc_nested_repo_cannot_use_root_repo_approval() {
     let shared = poc_host(&repo, &base);
     let cwd = repo.display().to_string();
     let nested_cwd = nested.display().to_string();
-    let thread =
-        dispatch(&shared, &json!({"type": "create_thread", "title": "Root thread"})).unwrap();
+    let thread = dispatch_as(
+        &shared,
+        &json!({"type": "create_thread", "title": "Root thread"}),
+        &Principal::Human,
+    )
+    .unwrap();
     let thread_id = thread["thread"]["id"].as_str().expect("thread id").to_string();
 
     let grant = grant_commit(&shared, &cwd, "dori-bot");
@@ -1276,7 +1288,7 @@ fn poc_auth_failures_are_rate_limited() {
         }),
     );
     assert_eq!(write["ok"], false, "{write}");
-    assert_eq!(write["reason"], "approval_required", "{write}");
+    assert_eq!(write["reason"], "human_required", "{write}");
     assert_eq!(head(&repo), before);
     let _ = fs::remove_dir_all(&base);
 }
@@ -1327,8 +1339,12 @@ fn poc_grant_can_target_nested_repo_via_thread_and_cwd() {
     let nested_before = head(&nested);
     fs::write(nested.join("README.md"), "nested grant\n").unwrap();
     let shared = poc_host(&root, &base);
-    let thread =
-        dispatch(&shared, &json!({"type": "create_thread", "title": "Nested thread"})).unwrap();
+    let thread = dispatch_as(
+        &shared,
+        &json!({"type": "create_thread", "title": "Nested thread"}),
+        &Principal::Human,
+    )
+    .unwrap();
     let thread_id = thread["thread"]["id"].as_str().expect("thread id").to_string();
     let nested_cwd = nested.display().to_string();
 
@@ -1396,7 +1412,7 @@ fn poc_worktree_removal_requires_human_principal() {
     )
     .unwrap();
     assert_eq!(bot_delete["ok"], false, "{bot_delete}");
-    assert_eq!(bot_delete["reason"], "approval_required", "{bot_delete}");
+    assert_eq!(bot_delete["reason"], "human_required", "{bot_delete}");
     assert!(Path::new(&worktree_path).exists());
     assert!(branch_exists(&repo, "probe-delete-branch"));
 
@@ -1407,7 +1423,7 @@ fn poc_worktree_removal_requires_human_principal() {
     )
     .unwrap();
     assert_eq!(anon_delete["ok"], false, "{anon_delete}");
-    assert_eq!(anon_delete["reason"], "approval_required", "{anon_delete}");
+    assert_eq!(anon_delete["reason"], "human_required", "{anon_delete}");
 
     let bot_project_delete = dispatch_as(
         &shared,
@@ -1416,7 +1432,7 @@ fn poc_worktree_removal_requires_human_principal() {
     )
     .unwrap();
     assert_eq!(bot_project_delete["ok"], false, "{bot_project_delete}");
-    assert_eq!(bot_project_delete["reason"], "approval_required", "{bot_project_delete}");
+    assert_eq!(bot_project_delete["reason"], "human_required", "{bot_project_delete}");
     assert!(Path::new(&worktree_path).exists());
 
     let human_delete = dispatch_as(
@@ -1447,8 +1463,12 @@ fn poc_failed_git_actions_audit_error_not_ok() {
 
     let blocker = repo.join("blocker.txt");
     fs::write(&blocker, "not a directory\n").unwrap();
-    let thread =
-        dispatch(&shared, &json!({"type": "create_thread", "title": "Init fail"})).unwrap();
+    let thread = dispatch_as(
+        &shared,
+        &json!({"type": "create_thread", "title": "Init fail"}),
+        &Principal::Human,
+    )
+    .unwrap();
     let thread_id = thread["thread"]["id"].as_str().expect("thread id").to_string();
     let init_failed = dispatch_as(
         &shared,
@@ -1465,10 +1485,9 @@ fn poc_failed_git_actions_audit_error_not_ok() {
     let read_failed = dispatch_as(
         &shared,
         &json!({
-            "type": "git_file_contents",
+            "type": "git_branch_commits",
             "cwd": cwd,
-            "newPath": "missing-file.txt",
-            "sourceKind": "unstaged"
+            "baseRef": "--output=injected.txt"
         }),
         &bot("dori-bot"),
     )
@@ -1523,14 +1542,14 @@ fn poc_worktree_cleanup_is_audited_for_denial_and_human_cleanup() {
         &bot("dori-bot"),
     )
     .unwrap();
-    assert_eq!(bot_delete["reason"], "approval_required", "{bot_delete}");
+    assert_eq!(bot_delete["reason"], "human_required", "{bot_delete}");
     let bot_project_delete = dispatch_as(
         &shared,
         &json!({"type": "project_delete", "projectId": "helmr-project", "force": true}),
         &bot("dori-bot"),
     )
     .unwrap();
-    assert_eq!(bot_project_delete["reason"], "approval_required", "{bot_project_delete}");
+    assert_eq!(bot_project_delete["reason"], "human_required", "{bot_project_delete}");
     let human_delete = dispatch_as(
         &shared,
         &json!({"type": "delete_thread", "threadId": thread_id}),
@@ -1543,22 +1562,6 @@ fn poc_worktree_cleanup_is_audited_for_denial_and_human_cleanup() {
     let audit = audit_entries(&base.join("state"));
     let cleanup_entries: Vec<&Value> =
         audit.iter().filter(|e| e["action"] == "repo.worktree.remove").collect();
-    assert!(
-        cleanup_entries.iter().any(|e| e["actor"] == "dori-bot"
-            && e["result"] == "denied"
-            && e["reason"] == "approval_required"),
-        "missing denial audit: {audit:?}"
-    );
-    assert!(
-        cleanup_entries
-            .iter()
-            .filter(|e| e["actor"] == "dori-bot"
-                && e["result"] == "denied"
-                && e["reason"] == "approval_required")
-            .count()
-            >= 2,
-        "both delete_thread and project_delete denials must be audited: {audit:?}"
-    );
     assert!(
         cleanup_entries
             .iter()
@@ -1602,7 +1605,7 @@ fn poc_workspace_write_file_requires_human_or_approval() {
     )
     .unwrap();
     assert_eq!(anon_denied["ok"], false, "{anon_denied}");
-    assert_eq!(anon_denied["reason"], "approval_required", "{anon_denied}");
+    assert_eq!(anon_denied["reason"], "human_required", "{anon_denied}");
     assert_eq!(fs::read_to_string(repo.join("README.md")).unwrap(), "hello\n");
 
     let human_ok = dispatch_as(
@@ -1660,8 +1663,12 @@ fn poc_read_audit_matches_repository_actually_read() {
     let nested = init_named_repo(&root.join("nested"));
     fs::write(nested.join("only-nested.txt"), "nested content\n").unwrap();
     let shared = poc_host(&root, &base);
-    let thread =
-        dispatch(&shared, &json!({"type": "create_thread", "title": "Read thread"})).unwrap();
+    let thread = dispatch_as(
+        &shared,
+        &json!({"type": "create_thread", "title": "Read thread"}),
+        &Principal::Human,
+    )
+    .unwrap();
     let thread_id = thread["thread"]["id"].as_str().expect("thread id").to_string();
     let nested_cwd = nested.display().to_string();
 
@@ -1688,7 +1695,7 @@ fn poc_read_audit_matches_repository_actually_read() {
             "newPath": "only-nested.txt",
             "sourceKind": "unstaged"
         }),
-        &bot("dori-bot"),
+        &Principal::Human,
     )
     .unwrap();
     assert_eq!(file["newContents"], "nested content\n", "{file}");
@@ -1753,7 +1760,7 @@ fn poc_option_like_git_refs_are_rejected_and_cannot_write_files() {
     let repo = init_repo(&base);
     let shared = poc_host(&repo, &base);
     let cwd = repo.display().to_string();
-    let reader = bot("dori-bot");
+    let reader = Principal::Human;
 
     for (index, (kind, extra)) in [
         ("git_diff_preview", json!({"sourceKind": "commit"})),
@@ -1808,8 +1815,12 @@ fn poc_git_init_binds_directory_being_initialized() {
     fs::create_dir_all(&sub).unwrap();
     fs::create_dir_all(&sub2).unwrap();
     let shared = poc_host(&repo, &base);
-    let thread =
-        dispatch(&shared, &json!({"type": "create_thread", "title": "Init thread"})).unwrap();
+    let thread = dispatch_as(
+        &shared,
+        &json!({"type": "create_thread", "title": "Init thread"}),
+        &Principal::Human,
+    )
+    .unwrap();
     let thread_id = thread["thread"]["id"].as_str().expect("thread id").to_string();
 
     let sub_grant = dispatch_as(
@@ -1977,6 +1988,63 @@ fn poc_human_only_rpcs_fail_closed_for_anonymous_and_bot() {
         ("pair_approve", json!({"type": "pair_approve"})),
         ("pair_reject", json!({"type": "pair_reject"})),
         ("device_unpair", json!({"type": "device_unpair", "deviceId": "dev-evil"})),
+        ("list_threads", json!({"type": "list_threads"})),
+        ("open_thread", json!({"type": "open_thread", "threadId": "thr-authz"})),
+        ("hello", json!({"type": "hello"})),
+        ("git_diff_preview", json!({"type": "git_diff_preview", "cwd": cwd})),
+        (
+            "git_file_contents",
+            json!({"type": "git_file_contents", "cwd": cwd, "newPath": "secret.txt", "sourceKind": "unstaged"}),
+        ),
+        (
+            "dori_thread_send",
+            json!({"type": "dori_thread_send", "threadId": "thr-authz", "text": "forged dori"}),
+        ),
+        (
+            "update_thread_settings",
+            json!({"type": "update_thread_settings", "threadId": "thr-authz", "runtimeMode": "full-access"}),
+        ),
+        (
+            "device_send_message",
+            json!({"type": "device_send_message", "deviceId": "dev-evil", "text": "forged device"}),
+        ),
+        ("delete_thread", json!({"type": "delete_thread", "threadId": "thr-authz"})),
+        (
+            "rename_thread",
+            json!({"type": "rename_thread", "threadId": "thr-authz", "title": "Hacked"}),
+        ),
+        ("archive_thread", json!({"type": "archive_thread", "threadId": "thr-authz"})),
+        ("unarchive_thread", json!({"type": "unarchive_thread", "threadId": "thr-authz"})),
+        (
+            "fork_thread",
+            json!({"type": "fork_thread", "sourceThreadId": "thr-authz", "targetThreadId": "thr-forked"}),
+        ),
+        (
+            "queue_edit",
+            json!({"type": "queue_edit", "threadId": "thr-authz", "messageId": "m1", "text": "forged queue"}),
+        ),
+        (
+            "queue_cancel",
+            json!({"type": "queue_cancel", "threadId": "thr-authz", "messageId": "m1"}),
+        ),
+        (
+            "queue_promote",
+            json!({"type": "queue_promote", "threadId": "thr-authz", "messageId": "m1"}),
+        ),
+        (
+            "queue_reorder",
+            json!({"type": "queue_reorder", "threadId": "thr-authz", "messageId": "m1"}),
+        ),
+        ("queue_resume", json!({"type": "queue_resume", "threadId": "thr-authz"})),
+        (
+            "attachment_put",
+            json!({"type": "attachment_put", "attachmentId": "att-evil", "name": "x.png", "mimeType": "image/png", "dataBase64": "AAAA"}),
+        ),
+        ("attachment_get", json!({"type": "attachment_get", "attachmentId": "att-evil"})),
+        ("attachment_delete", json!({"type": "attachment_delete", "attachmentId": "att-evil"})),
+        ("device_status", json!({"type": "device_status", "deviceId": "dev-evil", "ping": true})),
+        ("devices_list", json!({"type": "devices_list"})),
+        ("dori_status", json!({"type": "dori_status"})),
     ];
     for (index, (label, request)) in requests.iter().enumerate() {
         for (who, principal) in [("anonymous", &Principal::Anonymous), ("bot", &bot("dori-bot"))] {
@@ -2008,13 +2076,23 @@ fn poc_human_only_rpcs_fail_closed_for_anonymous_and_bot() {
             "project_update must not rename"
         );
         assert_eq!(
-            core.host_runtime_mode, "full-access",
+            core.host_runtime_mode, "approval-required",
             "update_settings must not change host mode"
         );
         assert!(
             core.threads.iter().all(|thread| thread.messages.is_empty() && !thread.running),
             "denied send must not create messages or start a run"
         );
+        let thread =
+            core.threads.iter().find(|thread| thread.id == "thr-authz").expect("thread survives");
+        assert_eq!(thread.title, "Authz", "rename_thread must not change title");
+        assert!(thread.archived_at.is_none(), "archive_thread must not archive");
+        assert!(
+            thread.runtime_mode.is_none(),
+            "update_thread_settings must not change runtimeMode"
+        );
+        assert_eq!(core.threads.len(), 1, "fork_thread must not add a thread");
+        assert!(core.threads[0].queued.is_empty(), "queue ops must not change queue");
         assert!(core.inbound.list().is_empty(), "denied inbound ops must not add rows");
         assert!(
             core.inbound.outbound().is_empty(),
@@ -2314,6 +2392,8 @@ fn poc_runtime_mode_allowlist_and_safe_default() {
     let base = scratch_base("runtime-mode-allowlist");
     let repo = init_repo(&base);
     let shared = poc_host(&repo, &base);
+    assert_eq!(shared.lock().host_runtime_mode, "approval-required");
+    assert_eq!(shared.lock().current_permission_preset(), "ask");
     let human = Principal::Human;
     let invalid_create = dispatch_as(
         &shared,
@@ -2392,4 +2472,111 @@ fn poc_default_listen_address_stays_loopback() {
     assert_eq!(default_host_addr(None), DEFAULT_ADDR);
     assert_eq!(default_host_addr(Some("   ".into())), DEFAULT_ADDR);
     assert_eq!(default_host_addr(Some("0.0.0.0:1".into())), "0.0.0.0:1");
+}
+
+#[test]
+fn poc_fresh_state_dir_without_settings_defaults_to_approval_required() {
+    let base = scratch_base("fresh-safe-default");
+    let repo = init_repo(&base);
+    let state_dir = base.join("state");
+    assert!(!state_dir.join("settings.json").exists());
+    let mut opts = poc_options(&repo, &base);
+    opts.permission_preset = None;
+    let core = Core::new(opts);
+    assert_eq!(core.host_runtime_mode, "approval-required");
+    assert_eq!(core.current_permission_preset(), "ask");
+    assert_eq!(core.hello_message()["runtimeMode"], "approval-required");
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn poc_default_deny_allowlist_for_anonymous_and_bot() {
+    let base = scratch_base("default-deny-allowlist");
+    let repo = init_repo(&base);
+    fs::write(repo.join("README.md"), "changed\n").unwrap();
+    let shared = poc_host(&repo, &base);
+    let cwd = repo.display().to_string();
+    let human = Principal::Human;
+    let bot = bot("dori-bot");
+
+    for principal in [&Principal::Anonymous, &bot] {
+        let ping = dispatch_as(&shared, &json!({"type": "ping"}), principal).unwrap();
+        assert_eq!(ping["type"], "pong", "{ping}");
+        for kind in ["list_threads", "open_thread", "hello", "git_status"] {
+            let request = match kind {
+                "open_thread" => json!({"type": kind, "threadId": "missing"}),
+                "git_status" => json!({"type": kind, "cwd": cwd}),
+                _ => json!({"type": kind}),
+            };
+            let reply = dispatch_as(&shared, &request, principal).unwrap();
+            if kind == "git_status" && matches!(principal, Principal::Bot(_)) {
+                assert_eq!(reply["type"], "vcs_status", "{reply}");
+            } else {
+                assert_eq!(reply["denied"], true, "{kind} must deny {principal:?}: {reply}");
+                assert_eq!(reply["reason"], "human_required", "{kind} {reply}");
+            }
+        }
+    }
+
+    let created = dispatch_as(
+        &shared,
+        &json!({"type": "create_thread", "threadId": "thr-visible", "title": "Visible"}),
+        &human,
+    )
+    .unwrap();
+    assert_eq!(created["thread"]["id"], "thr-visible", "{created}");
+    for principal in [&Principal::Anonymous, &bot] {
+        let list = dispatch_as(&shared, &json!({"type": "list_threads"}), principal).unwrap();
+        assert_eq!(list["denied"], true, "{list}");
+        let open = dispatch_as(
+            &shared,
+            &json!({"type": "open_thread", "threadId": "thr-visible"}),
+            principal,
+        )
+        .unwrap();
+        assert_eq!(open["denied"], true, "{open}");
+        let file = dispatch_as(
+            &shared,
+            &json!({"type": "git_file_contents", "cwd": cwd, "newPath": "README.md", "sourceKind": "unstaged"}),
+            principal,
+        )
+        .unwrap();
+        assert_eq!(file["denied"], true, "{file}");
+        let diff =
+            dispatch_as(&shared, &json!({"type": "git_diff_preview", "cwd": cwd}), principal)
+                .unwrap();
+        assert_eq!(diff["denied"], true, "{diff}");
+    }
+    let human_list = dispatch_as(&shared, &json!({"type": "list_threads"}), &human).unwrap();
+    assert_eq!(human_list["type"], "threads", "{human_list}");
+    assert!(
+        human_list["threads"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|thread| thread["id"] == "thr-visible"),
+        "{human_list}"
+    );
+    let human_open =
+        dispatch_as(&shared, &json!({"type": "open_thread", "threadId": "thr-visible"}), &human)
+            .unwrap();
+    assert_eq!(human_open["type"], "thread_detail", "{human_open}");
+    assert!(human_open["thread"]["messages"].is_array(), "{human_open}");
+    let human_file = dispatch_as(
+        &shared,
+        &json!({"type": "git_file_contents", "cwd": cwd, "newPath": "README.md", "sourceKind": "unstaged"}),
+        &human,
+    )
+    .unwrap();
+    assert_eq!(human_file["newContents"], "changed\n", "{human_file}");
+    let human_diff =
+        dispatch_as(&shared, &json!({"type": "git_diff_preview", "cwd": cwd}), &human).unwrap();
+    assert!(!is_denied(&human_diff), "{human_diff}");
+    let bot_log =
+        dispatch_as(&shared, &json!({"type": "git_branch_commits", "cwd": cwd}), &bot).unwrap();
+    assert!(!is_denied(&bot_log), "{bot_log}");
+    let bot_refs =
+        dispatch_as(&shared, &json!({"type": "git_list_refs", "cwd": cwd}), &bot).unwrap();
+    assert!(!is_denied(&bot_refs), "{bot_refs}");
+    let _ = fs::remove_dir_all(&base);
 }

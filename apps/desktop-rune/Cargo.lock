@@ -1137,7 +1137,13 @@ dependencies = [
 name = "helmr-t3shim"
 version = "0.1.0"
 dependencies = [
+ "rune",
  "serde_json",
+ "t3-attachments",
+ "t3-core",
+ "t3-prefs",
+ "t3-store",
+ "t3-ui",
  "tungstenite",
 ]
 

@@ -363,6 +363,7 @@ impl Thread {
 struct ClientSink {
     id: u64,
     tx: mpsc::Sender<String>,
+    authenticated: Arc<AtomicBool>,
 }
 
 struct OmoProc {
@@ -697,7 +698,7 @@ impl Core {
             next_input_id: 1,
             host_provider: opts_provider,
             host_model: opts_model,
-            host_runtime_mode: "full-access".into(),
+            host_runtime_mode: "approval-required".into(),
             host_permission_preset: None,
             provider_catalog: None,
             omo_provider: String::new(),
@@ -2037,7 +2038,12 @@ impl Core {
             Err(_) => return,
         };
         eprintln!("{}", event_log_line(value, line.len()));
-        self.clients.retain(|client| client.tx.send(line.clone()).is_ok());
+        self.clients.retain(|client| {
+            if !client.authenticated.load(Ordering::SeqCst) {
+                return true;
+            }
+            client.tx.send(line.clone()).is_ok()
+        });
     }
 
     fn broadcast_event(&mut self, thread_id: &str, event: Value) {
@@ -2403,7 +2409,23 @@ impl Core {
         self.opts.omo_agent_dir.clone().unwrap_or_else(|| self.opts.state_dir.join("omo-agent"))
     }
 
+    fn omo_agent_source(&self) -> Option<PathBuf> {
+        std::env::var_os("HELMR_OMO_SOURCE_AGENT_DIR")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("OMO_CODING_AGENT_DIR").map(PathBuf::from))
+            .or_else(|| std::env::var_os("SENPI_CODING_AGENT_DIR").map(PathBuf::from))
+            .or_else(|| {
+                std::env::var_os("USERPROFILE")
+                    .map(|home| PathBuf::from(home).join(".omo").join("agent"))
+            })
+    }
+
     fn prepare_omo_agent_dir(&mut self) -> Result<PathBuf, String> {
+        let source = self.omo_agent_source();
+        self.prepare_omo_agent_dir_from(source)
+    }
+
+    fn prepare_omo_agent_dir_from(&mut self, source: Option<PathBuf>) -> Result<PathBuf, String> {
         let dir = self.omo_agent_dir();
         secure_fs::secure_dir(&dir).map_err(|error| {
             format!("cannot create isolated OmO agent dir {}: {error}", dir.display())
@@ -2411,14 +2433,6 @@ impl Core {
         if self.omo_agent_prepared {
             return Ok(dir);
         }
-        let source = std::env::var_os("HELMR_OMO_SOURCE_AGENT_DIR")
-            .map(PathBuf::from)
-            .or_else(|| std::env::var_os("OMO_CODING_AGENT_DIR").map(PathBuf::from))
-            .or_else(|| std::env::var_os("SENPI_CODING_AGENT_DIR").map(PathBuf::from))
-            .or_else(|| {
-                std::env::var_os("USERPROFILE")
-                    .map(|home| PathBuf::from(home).join(".omo").join("agent"))
-            });
         if let Some(source) = source.filter(|source| source.is_dir()) {
             // Only credentials and model catalogs are copied; sessions, projects, logs and state
             // never leave the user's OmO directory.
@@ -4060,11 +4074,16 @@ fn handle_client(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> 
     let mut writer = stream.try_clone()?;
     let (tx, rx) = mpsc::channel::<String>();
     let out: ClientOut = Arc::new(Mutex::new(Some(tx.clone())));
+    let authenticated = Arc::new(AtomicBool::new(false));
     let client_id = {
         let mut core = shared.lock();
         let client_id = core.next_client_id;
         core.next_client_id += 1;
-        core.clients.push(ClientSink { id: client_id, tx: tx.clone() });
+        core.clients.push(ClientSink {
+            id: client_id,
+            tx: tx.clone(),
+            authenticated: Arc::clone(&authenticated),
+        });
         client_id
     };
     let _ = tx.send(minimal_hello().to_string());
@@ -4109,6 +4128,7 @@ fn handle_client(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> 
             } else if let Some(resolved) = resolve_principal(&shared, token) {
                 let role = if resolved.is_human() { "human" } else { "bot" };
                 principal = resolved;
+                authenticated.store(true, Ordering::SeqCst);
                 json!({ "type": "authenticated", "ok": true, "role": role, "actor": principal.actor() })
             } else {
                 auth_rate.note_failure();
@@ -4563,41 +4583,29 @@ fn dispatch_as(
     dispatch_until_as(shared, request, principal, None)
 }
 
-fn requires_human_principal(kind: &str) -> bool {
+fn bot_allowed(kind: &str) -> bool {
     matches!(
         kind,
-        "terminal_attach"
-            | "terminal_list"
-            | "terminal_write"
-            | "terminal_resize"
-            | "terminal_close"
-            | "send"
-            | "decide"
-            | "update_settings"
-            | "project_create"
-            | "project_update"
-            | "workspace_list_entries"
-            | "workspace_read_file"
-            | "workspace_search_entries"
-            | "workspace_search_contents"
-            | "dori_chat_send"
-            | "inbound_list"
-            | "inbound_sync_dori"
-            | "inbound_add"
-            | "inbound_seen"
-            | "inbound_ignore"
-            | "inbound_reply"
-            | "inbound_outbox"
-            | "device_outbound"
-            | "pair_status"
-            | "pair_start"
-            | "pair_cancel"
-            | "pair_discover"
-            | "pair_connect"
-            | "pair_approve"
-            | "pair_reject"
-            | "device_unpair"
+        "ping"
+            | "git_status"
+            | "git_list_refs"
+            | "git_branch_commits"
+            | "git_run_action"
+            | "git_stage"
+            | "git_unstage"
+            | "git_init"
+            | "git_approval_grant"
+            | "workspace_write_file"
+            | "create_thread"
     )
+}
+
+fn principal_allowed(kind: &str, principal: &git_permissions::Principal) -> bool {
+    match principal {
+        git_permissions::Principal::Human => true,
+        git_permissions::Principal::Anonymous => kind == "ping",
+        git_permissions::Principal::Bot(_) => bot_allowed(kind),
+    }
 }
 
 fn permission_denied_response(request: &Value, reason: &str, message: String) -> Value {
@@ -4631,14 +4639,10 @@ fn dispatch_until_as(
 ) -> Option<Value> {
     let id = request.get("id").cloned();
     let kind = request.get("type").and_then(Value::as_str).unwrap_or("");
-    if kind == "hello" && matches!(principal, git_permissions::Principal::Anonymous) {
-        return Some(permission_denied_response(
-            request,
-            "authentication_required",
-            "hello requires an authenticated connection".into(),
-        ));
+    if kind == "shutdown" && !principal.is_human() {
+        return Some(error_response(request, "shutdown requires the local human owner".into()));
     }
-    if requires_human_principal(kind) && !principal.is_human() {
+    if !principal_allowed(kind, principal) {
         return Some(permission_denied_response(
             request,
             "human_required",
@@ -6458,9 +6462,10 @@ mod tests {
         assert_eq!(project.default_provider.as_deref(), Some("project-provider"));
         assert_eq!(project.default_model.as_deref(), Some("project-model"));
         assert_eq!(project.default_runtime_mode.as_deref(), Some("auto"));
-        let created = dispatch(
+        let created = dispatch_as(
             &shared,
             &json!({"type": "create_thread", "threadId": "thr-defaults", "title": "Defaults"}),
+            &git_permissions::Principal::Human,
         )
         .unwrap();
         assert_eq!(created["thread"]["provider"], "project-provider");
@@ -6472,9 +6477,10 @@ mod tests {
         opts2.cwd = workspace;
         opts2.no_seed_thread = true;
         let reloaded = Arc::new(Shared::new(opts2));
-        let created = dispatch(
+        let created = dispatch_as(
             &reloaded,
             &json!({"type": "create_thread", "threadId": "thr-after-restart", "title": "After"}),
+            &git_permissions::Principal::Human,
         )
         .unwrap();
         assert_eq!(created["thread"]["model"], "project-model");
@@ -6506,9 +6512,10 @@ mod tests {
         opts.cwd = workspace.clone();
         opts.no_seed_thread = true;
         let shared = Arc::new(Shared::new(opts));
-        let created = dispatch(
+        let created = dispatch_as(
             &shared,
             &json!({"type": "create_thread", "threadId": "thr-q", "title": "Queue"}),
+            &git_permissions::Principal::Human,
         )
         .unwrap();
         assert_eq!(created["thread"]["id"], "thr-q");
@@ -7286,7 +7293,11 @@ mod tests {
         // A live thread event broadcasts only the changed parent group, never every root, and
         // carries no reply text: per-event payload does not grow with total Dori history.
         let (tx, rx) = mpsc::channel();
-        core.clients.push(ClientSink { id: 999, tx });
+        core.clients.push(ClientSink {
+            id: 999,
+            tx,
+            authenticated: Arc::new(AtomicBool::new(true)),
+        });
         core.broadcast_dori_threads(&["msg-root".to_string()]);
         let line = rx.recv_timeout(Duration::from_secs(1)).expect("thread delta broadcast");
         let event: Value = serde_json::from_str(&line).unwrap();
@@ -7975,9 +7986,12 @@ mod tests {
                 .review_history
                 .contains_key(&review_history_key("thr-reuse", "dialog-reuse"))
         );
-        let deleted =
-            dispatch(&shared, &json!({"id": 1, "type": "delete_thread", "threadId": "thr-reuse"}))
-                .unwrap();
+        let deleted = dispatch_as(
+            &shared,
+            &json!({"id": 1, "type": "delete_thread", "threadId": "thr-reuse"}),
+            &git_permissions::Principal::Human,
+        )
+        .unwrap();
         assert_eq!(deleted["type"], "thread_deleted");
         assert!(shared.lock().review_history.is_empty(), "delete_thread forgets the review");
         let on_disk: HashMap<String, Value> =
@@ -7986,9 +8000,10 @@ mod tests {
         assert!(on_disk.is_empty(), "the deletion is persisted to disk");
 
         // A recreated thread with the same client-supplied id gets no old comments back.
-        let created = dispatch(
+        let created = dispatch_as(
             &shared,
             &json!({"id": 2, "type": "create_thread", "threadId": "thr-reuse", "title": "Again"}),
+            &git_permissions::Principal::Human,
         )
         .unwrap();
         assert_eq!(created["type"], "thread");
@@ -8209,9 +8224,12 @@ mod tests {
     fn forge_list_stats_dispatch_reaches_host_handler() {
         let opts = test_options("forge-list-stats-dispatch");
         let shared = Arc::new(Shared::new(opts));
-        let response =
-            dispatch(&shared, &json!({"id": 7, "type": "github_pr_list_stats", "refs": []}))
-                .unwrap();
+        let response = dispatch_as(
+            &shared,
+            &json!({"id": 7, "type": "github_pr_list_stats", "refs": []}),
+            &git_permissions::Principal::Human,
+        )
+        .unwrap();
         assert_eq!(response["id"], 7);
         assert_eq!(response["ok"], true, "{response}");
         assert_eq!(response["type"], "forge_result", "{response}");
@@ -8402,7 +8420,7 @@ mod tests {
         };
         let anonymous_hello = rpc(json!({"id": 1, "type": "hello"}));
         assert_eq!(anonymous_hello["denied"], true, "{anonymous_hello}");
-        assert_eq!(anonymous_hello["reason"], "authentication_required", "{anonymous_hello}");
+        assert_eq!(anonymous_hello["reason"], "human_required", "{anonymous_hello}");
         assert!(anonymous_hello.get("threads").is_none());
         assert!(anonymous_hello.get("projects").is_none());
         let auth = rpc(json!({"id": 2, "type": "authenticate", "token": "human-secret"}));
@@ -8414,6 +8432,84 @@ mod tests {
             full["threads"].as_array().unwrap().iter().any(|thread| thread["id"] == "thr-hello"),
             "full hello after auth must include threads: {full}"
         );
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn unauthenticated_connection_receives_no_broadcasts_until_authenticated() {
+        let base = std::env::temp_dir().join(format!(
+            "helmr-host-unauth-broadcast-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let workspace = base.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut opts = test_options("unauth-broadcast");
+        opts.state_dir = base.join("state");
+        opts.cwd = workspace;
+        opts.no_seed_thread = true;
+        opts.human_token = Some("human-secret".into());
+        let shared = Arc::new(Shared::new(opts));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = Arc::clone(&shared);
+        std::thread::spawn(move || serve(server, listener));
+
+        let stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut hello = String::new();
+        reader.read_line(&mut hello).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(hello.trim()).unwrap()["type"], "hello");
+        reader.get_ref().set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+
+        let created = dispatch_as(
+            &shared,
+            &json!({"type": "create_thread", "threadId": "thr-secret", "title": "Secret thread"}),
+            &git_permissions::Principal::Human,
+        )
+        .unwrap();
+        assert_eq!(created["type"], "thread", "{created}");
+        let mut leaked = String::new();
+        let read = reader.read_line(&mut leaked);
+        assert!(
+            read.is_err() || read.unwrap() == 0,
+            "unauthenticated client received broadcast: {leaked:?}"
+        );
+        assert!(!leaked.contains("thr-secret"), "{leaked}");
+
+        reader.get_ref().set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut auth_line =
+            json!({"id": 1, "type": "authenticate", "token": "human-secret"}).to_string();
+        auth_line.push('\n');
+        writer.write_all(auth_line.as_bytes()).unwrap();
+        writer.flush().unwrap();
+        loop {
+            let mut response = String::new();
+            reader.read_line(&mut response).unwrap();
+            let value: Value = serde_json::from_str(response.trim()).unwrap();
+            if value.get("id") == Some(&json!(1)) {
+                assert_eq!(value["ok"], true, "{value}");
+                break;
+            }
+        }
+        let created = dispatch_as(
+            &shared,
+            &json!({"type": "create_thread", "threadId": "thr-after", "title": "After"}),
+            &git_permissions::Principal::Human,
+        )
+        .unwrap();
+        assert_eq!(created["type"], "thread", "{created}");
+        let mut observed = String::new();
+        loop {
+            observed.clear();
+            reader.read_line(&mut observed).unwrap();
+            if observed.contains("threads_changed") {
+                break;
+            }
+        }
+        assert!(observed.contains("threads_changed"), "{observed}");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -8489,12 +8585,15 @@ mod tests {
         .unwrap();
         assert_eq!(put["ok"], true, "{put}");
 
-        let source_auth = base.join("source-auth.json");
-        std::fs::write(&source_auth, "{\"fake\":true}").unwrap();
-        let agent_dir = state_dir.join("omo-agent");
-        secure_fs::secure_dir(&agent_dir).unwrap();
-        let auth_copy = agent_dir.join("auth.json");
-        secure_fs::copy_private(&source_auth, &auth_copy).unwrap();
+        let source_dir = base.join("source-agent");
+        std::fs::create_dir_all(&source_dir).unwrap();
+        std::fs::write(source_dir.join("auth.json"), "{\"fake\":true}").unwrap();
+        std::fs::write(source_dir.join("models.json"), "{}").unwrap();
+        {
+            let mut core = shared.lock();
+            let agent_dir = core.prepare_omo_agent_dir_from(Some(source_dir)).unwrap();
+            assert_eq!(agent_dir, state_dir.join("omo-agent"));
+        }
 
         for relative in [
             "threads.json",
@@ -8506,6 +8605,8 @@ mod tests {
             "attachments/att-test1.bin",
             "attachments/att-test1.json",
             "omo-agent/auth.json",
+            "omo-agent/models.json",
+            "omo-agent/settings.json",
         ] {
             let path = state_dir.join(relative);
             assert!(path.is_file(), "missing state file {relative}");

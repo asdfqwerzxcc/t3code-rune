@@ -79,10 +79,10 @@ impl Media {
         self.arrived.set(self.arrived.get() + 1);
     }
 
-    fn fetch(&self, key: String, url: String, limit: u64) {
+    fn fetch(&self, key: String, url: String, limit: u64, headers: Vec<(&'static str, String)>) {
         let Some(handle) = self.handle.clone() else { return };
         std::thread::spawn(move || {
-            let bytes = download(&url, limit);
+            let bytes = download(&url, limit, headers);
             handle.update(move |app: &mut App, _: &mut Tx| {
                 app.get::<State>().media.finish(key, bytes);
             });
@@ -92,7 +92,7 @@ impl Media {
     pub fn want_icon(&self, host: &str) {
         let key = icon_key(host);
         if self.begin(&key) {
-            self.fetch(key, format!("https://{host}/favicon.ico"), ICON_LIMIT);
+            self.fetch(key, format!("https://{host}/favicon.ico"), ICON_LIMIT, Vec::new());
         }
     }
 }
@@ -126,7 +126,7 @@ pub fn want(app: &App, source: &str, root: Option<&str>, thread: Option<&ThreadR
         {
             media.finish(key, written_out(&url));
         }
-        Some(PictureSource::Direct(url)) => media.fetch(key, url, PICTURE_LIMIT),
+        Some(PictureSource::Direct(url)) => media.fetch(key, url, PICTURE_LIMIT, Vec::new()),
         Some(PictureSource::Host { path, relative }) => match thread {
             Some(thread) => sign(app, thread, key, &path, relative),
             None => media.finish(key, None),
@@ -148,16 +148,23 @@ fn sign(app: &App, thread: &ThreadRef, key: String, path: &str, relative: bool) 
         let url = reply.ok().as_ref().and_then(|reply| {
             Some(format!("{}{}", base?.trim_end_matches('/'), reply.get("relativeUrl")?.as_str()?))
         });
+        let headers = url
+            .as_ref()
+            .map(|url| app.server_headers(&environment, "GET", url))
+            .unwrap_or_default();
         let media = &app.get::<State>().media;
         match url {
-            Some(url) => media.fetch(key, url, PICTURE_LIMIT),
+            Some(url) => media.fetch(key, url, PICTURE_LIMIT, headers),
             None => media.finish(key, None),
         }
     });
 }
 
-fn download(url: &str, limit: u64) -> Option<Vec<u8>> {
-    let request = ureq::get(url).config().timeout_global(Some(TIMEOUT)).build();
+fn download(url: &str, limit: u64, headers: Vec<(&'static str, String)>) -> Option<Vec<u8>> {
+    let request = headers.into_iter().fold(
+        ureq::get(url).config().timeout_global(Some(TIMEOUT)).build(),
+        |request, (name, value)| request.header(name, value),
+    );
     request.call().ok()?.into_body().with_config().limit(limit).read_to_vec().ok()
 }
 
