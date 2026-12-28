@@ -201,6 +201,7 @@ fn spawn_host(state_dir: &Path, host_dir: &Path, host_token: &str) -> Result<(),
         .arg(&cwd)
         .env("HELMR_HOST_HUMAN_TOKEN", host_token)
         .env_remove("HELMR_HOST_TOKEN")
+        .env_remove("HELMR_T3_TOKEN")
         .arg("--exit-on-stdin-eof")
         .stdin(Stdio::piped())
         .stdout(Stdio::from(log))

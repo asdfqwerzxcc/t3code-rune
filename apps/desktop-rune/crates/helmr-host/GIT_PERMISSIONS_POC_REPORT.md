@@ -18,11 +18,27 @@ Review rounds:
   host human token inherited by spawned children, grant repo key mismatch for non-repo-root
   workspaces, un-gated worktree cleanup on `delete_thread`/`project_delete`, broken
   `HELMR_HOST_ADDR` attach and silent shim auth failure, fixed default shim adapter token,
-  and ignored RNG failure — fixed in this revision.
+  and ignored RNG failure — fixed in `e5464d1`.
+- PR #11 fourth gate at `e5464d1` (BLOCK, 2 HIGH + 3 MEDIUM, receipt
+  `C:/Users/USER/.dori/receipts/asdfqwerzxcc__Helmr_11@e5464d1bfaa224795db94776a89193c8141cebfb.review.txt`):
+  host broadcasts could interleave with the shim auth reply, `HELMR_T3_TOKEN` leaked into
+  the host/child environment, `workspace_error` operations were audited as `ok`, shim Git
+  RPCs dropped `approvalId` and had no approval-grant route, and worktree cleanup was not
+  audited — fixed in this revision.
 
 ## Diff plan
 
-This revision: `helmr-host` scrubs `HELMR_HOST_HUMAN_TOKEN` and `HELMR_HOST_BOT_TOKENS` from
+Fourth-round changes: the shim now authenticates by sending a normal `host.call`
+`authenticate` request after its host reader thread is running, so interleaved host events
+are dispatched instead of being mistaken for the auth reply; `HELMR_T3_TOKEN` is removed by
+`helmr-main` from the host spawn env and scrubbed by the host (`scrub_host_token_env` plus
+both OmO child scrub lists); `finish_result` treats `workspace_error`, `failure`, and
+`error` responses as audited `error`; shim `vcs.stage`/`vcs.unstage`/`vcs.init` and
+`git.runStackedAction` forward `approvalId` and a `git_approval_grant`/`git.approvalGrant`
+route forwards grants; worktree cleanup denials and human cleanups append
+`repo.worktree.remove` audit entries.
+
+Third-round changes retained: `helmr-host` scrubs `HELMR_HOST_HUMAN_TOKEN` and `HELMR_HOST_BOT_TOKENS` from
 its process environment in `main` immediately after parsing `Options` (and removes them on
 OmO child commands) so no spawned child inherits host credentials; `git_approval_grant`
 computes its repository key through `workspace_cwd` + `repo_root` exactly like `git_gate`
@@ -48,9 +64,11 @@ one `{"type":"authenticate","token":"…"}` frame; the host resolves the token s
   cannot re-authenticate or upgrade after its first successful authentication. Failed
   authentication attempts are rate-limited to 10 per 60-second window.
 
-The host reads the token env vars into `Options` and removes them from its own environment
-before spawning any child (OmO, Dori CLI, git, gh/glab, remote status) so agent/CLI children
-cannot inherit the human credential. Tokens are never persisted in state or written to logs,
+The host reads the token env vars into `Options` and removes `HELMR_HOST_HUMAN_TOKEN`,
+`HELMR_HOST_BOT_TOKENS`, and `HELMR_T3_TOKEN` from its own environment before spawning any
+child (OmO, Dori CLI, git, gh/glab, remote status) so agent/CLI children cannot inherit the
+human, bot, or shim adapter credentials. `helmr-main` also removes `HELMR_T3_TOKEN` from the
+host spawn environment. Tokens are never persisted in state or written to logs,
 audit, or responses.
 
 Local launcher/shim path: `helmr-main` generates fresh CSPRNG human and adapter tokens per
@@ -64,7 +82,11 @@ token. The shim refuses to start without `--token`/`HELMR_T3_TOKEN` (no default 
 `/oauth/token` validates the adapter credential constant-time, `/api/auth/websocket-ticket`
 requires `Authorization: Bearer <adapter token>` and issues a one-time 64-hex CSPRNG ticket
 valid 60 s (HTTP 500 on RNG failure, no ticket), and `/ws` rejects missing/unknown/reused
-tickets with HTTP 401 before upgrading.
+tickets with HTTP 401 before upgrading. The shim represents the authenticated local human
+app adapter: all requests it forwards to the host are `Principal::Human`. Bots (Dori) must
+connect directly to the host TCP API with a bot token; the shim forwards optional
+`approvalId` values on Git RPCs and exposes `git.approvalGrant`/`git_approval_grant`, but
+does not implement per-client bot principals.
 
 | Connection principal | Scope | Default | Rule |
 | --- | --- | --- | --- |
@@ -92,7 +114,10 @@ subdirectory workspace's grant binds the outer repository that execution uses. I
 
 `create_thread` worktree creation is gated under `repo.branch` (anonymous/bot denied without a
 matching one-time approval; human and approved bots succeed). `delete_thread` and
-`project_delete` refuse worktree cleanup for non-human principals.
+`project_delete` refuse worktree cleanup for non-human principals, and both denial and
+human cleanup paths append `repo.worktree.remove` audit entries with actor/repo/result/reason.
+`finish_result` records `error` for `workspace_error`, `failure`, or `error` responses so
+failed stage/init/file-read operations are not audited as `ok`.
 
 Shim error surfacing: `Host::call` converts `type: "error"`, `type: "git_permission_denied"`,
 and any `denied: true` reply into an error (message prefixed with `reason` when present). The
@@ -142,22 +167,26 @@ CARGO_TARGET_DIR=.../helmr-dori-bot-permissions/target cargo +1.99.1-x86_64-pc-w
 
 ### Current verification (this tree)
 
-`cargo +1.99.1-x86_64-pc-windows-gnu test -p helmr-host` → `test result: ok. 192 passed;
-0 failed; 0 ignored` (19 git-permission tests + host env-scrub test + existing suite).
+`cargo +1.99.1-x86_64-pc-windows-gnu test -p helmr-host` → `test result: ok. 194 passed;
+0 failed; 0 ignored` (21 git-permission tests + host env-scrub test + existing suite).
 
 New in this round:
 
 ```
-host_credentials_are_removed_from_process_env_before_children_spawn
-poc_grant_binds_same_repo_for_subdirectory_workspace
-poc_grant_can_target_nested_repo_via_thread_and_cwd
-poc_worktree_removal_requires_human_principal
-shim_requires_adapter_token_and_verifies_host_auth_reply
-attach_requires_an_explicit_host_token
-rng_failure_is_an_error_not_a_zero_token
+poc_failed_git_actions_audit_error_not_ok
+poc_worktree_cleanup_is_audited_for_denial_and_human_cleanup
+shim_authentication_tolerates_interleaved_event_before_reply
+shim_forwards_approval_ids_and_grant_route
 ```
 
-Other suites: `helmr-t3shim` → `51 passed; 0 failed`; `t3-helmr` → `8 passed; 0 failed`.
+Retained from earlier rounds: `host_credentials_are_removed_from_process_env_before_children_spawn`
+(now also asserts `HELMR_T3_TOKEN` absent), `poc_grant_binds_same_repo_for_subdirectory_workspace`,
+`poc_grant_can_target_nested_repo_via_thread_and_cwd`, `poc_worktree_removal_requires_human_principal`,
+`shim_requires_adapter_token_and_verifies_host_auth_reply`, `attach_requires_an_explicit_host_token`,
+`rng_failure_is_an_error_not_a_zero_token`.
+
+Suites: `helmr-t3shim` → `53 passed; 0 failed`; `t3-helmr` → `8 passed; 0 failed`.
+
 `rustfmt --check` clean on all changed files; clippy has no warnings in
 `git_permissions.rs`/`git_permissions_tests.rs`; `cargo build -p helmr-host -p helmr-t3shim`
 finishes without warnings (no dead-code `dispatch`).
@@ -184,36 +213,30 @@ Case status:
 
 ### End-to-end real host + shim flow (isolated repo/state, env tokens)
 
-Spawned built `helmr-host.exe` + `helmr-t3shim.exe` against an isolated repo with nested and
-subdirectory workspaces and isolated state/dori-home; result **15 PASS, 0 FAIL, exit 0**:
+Spawned built `helmr-host.exe` + `helmr-t3shim.exe` against an isolated repo and isolated
+state/dori-home; result **9 PASS, 0 FAIL, exit 0** (fourth-round checks):
 
 ```
-PASS anonymous spoof actor commit denied, no mutation
-PASS bot token authenticates as dori-bot
-PASS human token authenticates as local-owner
-PASS root approval cannot commit nested repo
-PASS approved commit once then consumed
-PASS nested repo grant via threadId+cwd executes in nested repo
-PASS subdirectory workspace grant binds outer repo and commits
-PASS worktree removal denied for bot, allowed for human
-PASS audit records third-review grants and denials
-PASS shim refuses to start without adapter token (exit 2)
-PASS shim exits on rejected host token (exit 1)
+PASS bot/human principals authenticate
+PASS failed stage audits as error
+PASS failed read audits as error
+PASS worktree cleanup denial and human cleanup audited
+PASS audit records workspace_error failures as error
+PASS real shim grant route issues approval usable by bot over direct host
+PASS real shim grant route rejects invalid grantee
 PASS shim /ws without ticket rejected (401)
-PASS shim auth flow issues one-time ticket and upgrades (200/200/101)
 PASS connection tokens never persist or appear in logs
-PASS shim auth probes caused no repository mutation
 ```
 
-Isolated paths: `C:\Users\USER\.cache\dori-scratch\helmr-dori-bot-permissions\e2e4-*`;
+Isolated paths: `C:\Users\USER\.cache\dori-scratch\helmr-dori-bot-permissions\e2e5-*`;
 no live `~/.dori` read or written; scratch deleted before READY.
 
 ## Limits and notes
 
 - Gated surface: host Git RPCs, thread worktree branch creation, and worktree cleanup via
-  `delete_thread`/`project_delete` (non-human principals are refused; human performs cleanup).
-  Terminals and direct `git` CLI invocations inside a workspace are not gated (full
-  permission system deferred).
+  `delete_thread`/`project_delete` (non-human principals are refused; human performs cleanup),
+  with audit entries on cleanup denial and success. Terminals and direct `git` CLI
+  invocations inside a workspace are not gated (full permission system deferred).
 - Tokens are delivered to host/shim children through environment variables and scrubbed from
   the host before it spawns any child. Tokens are not on argv, not persisted, and not logged;
   same-user processes with process-memory inspection could still read env before the scrub.
@@ -227,7 +250,10 @@ no live `~/.dori` read or written; scratch deleted before READY.
 - Shim auth mirrors the real T3 backend (`/oauth/token` → `/api/auth/websocket-ticket` →
   `/ws?wsTicket=...`); only `/ws` and its credential/ticket endpoints are gated. Other shim
   HTTP endpoints are unchanged. Shim requires an adapter token via `--token` or
-  `HELMR_T3_TOKEN`; there is no default credential.
+  `HELMR_T3_TOKEN`; there is no default credential. The shim is the local human app adapter:
+  every forwarded request is `Principal::Human`, so bot traffic must use direct host TCP with
+  a bot token; shim approval forwarding/grant route is present, but per-client bot principals
+  through the shim are intentionally out of Minimal PoC scope.
 - Environment note: default `cargo` (msvc) fails to link here because Git's `link.exe`
   shadows the missing MSVC linker; verification used the installed
   `1.99.1-x86_64-pc-windows-gnu` toolchain.

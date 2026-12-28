@@ -1406,3 +1406,141 @@ fn poc_worktree_removal_requires_human_principal() {
     assert!(!Path::new(&worktree_path).exists());
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn poc_failed_git_actions_audit_error_not_ok() {
+    let base = scratch_base("audit-errors");
+    let repo = init_repo(&base);
+    let shared = poc_host(&repo, &base);
+    let cwd = repo.display().to_string();
+
+    let stage_failed = dispatch_as(
+        &shared,
+        &json!({"type": "git_stage", "cwd": cwd, "paths": ["../outside.txt"]}),
+        &Principal::Human,
+    )
+    .unwrap();
+    assert_eq!(stage_failed["type"], "workspace_error", "{stage_failed}");
+
+    let blocker = repo.join("blocker.txt");
+    fs::write(&blocker, "not a directory\n").unwrap();
+    let thread =
+        dispatch(&shared, &json!({"type": "create_thread", "title": "Init fail"})).unwrap();
+    let thread_id = thread["thread"]["id"].as_str().expect("thread id").to_string();
+    let init_failed = dispatch_as(
+        &shared,
+        &json!({
+            "type": "git_init",
+            "threadId": thread_id,
+            "cwd": blocker.display().to_string()
+        }),
+        &Principal::Human,
+    )
+    .unwrap();
+    assert_eq!(init_failed["type"], "workspace_error", "{init_failed}");
+
+    let read_failed = dispatch_as(
+        &shared,
+        &json!({
+            "type": "git_file_contents",
+            "cwd": cwd,
+            "newPath": "missing-file.txt",
+            "sourceKind": "unstaged"
+        }),
+        &bot("dori-bot"),
+    )
+    .unwrap();
+    assert_eq!(read_failed["type"], "workspace_error", "{read_failed}");
+
+    let audit = audit_entries(&base.join("state"));
+    assert!(
+        audit.iter().any(|e| e["actor"] == "local-owner"
+            && e["action"] == "repo.stage"
+            && e["result"] == "error"),
+        "stage failure must be audited as error: {audit:?}"
+    );
+    assert!(
+        audit.iter().any(|e| e["actor"] == "local-owner"
+            && e["action"] == "repo.init"
+            && e["result"] == "error"),
+        "init failure must be audited as error: {audit:?}"
+    );
+    assert!(
+        audit.iter().any(|e| e["actor"] == "dori-bot"
+            && e["action"] == "repo.read"
+            && e["result"] == "error"),
+        "file read failure must be audited as error: {audit:?}"
+    );
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn poc_worktree_cleanup_is_audited_for_denial_and_human_cleanup() {
+    let base = scratch_base("worktree-audit");
+    let repo = init_repo(&base);
+    let shared = poc_host(&repo, &base);
+    let created = dispatch_as(
+        &shared,
+        &json!({
+            "type": "create_thread",
+            "title": "Audit worktree",
+            "workspaceStrategy": {"type": "worktree", "branch": "probe-audit-branch"}
+        }),
+        &Principal::Human,
+    )
+    .unwrap();
+    assert_eq!(created["type"], "thread", "{created}");
+    let thread_id = created["thread"]["id"].as_str().expect("thread id").to_string();
+    let worktree_path =
+        created["thread"]["worktreePath"].as_str().expect("worktree path").to_string();
+
+    let bot_delete = dispatch_as(
+        &shared,
+        &json!({"type": "delete_thread", "threadId": thread_id}),
+        &bot("dori-bot"),
+    )
+    .unwrap();
+    assert_eq!(bot_delete["reason"], "approval_required", "{bot_delete}");
+    let bot_project_delete = dispatch_as(
+        &shared,
+        &json!({"type": "project_delete", "projectId": "helmr-project", "force": true}),
+        &bot("dori-bot"),
+    )
+    .unwrap();
+    assert_eq!(bot_project_delete["reason"], "approval_required", "{bot_project_delete}");
+    let human_delete = dispatch_as(
+        &shared,
+        &json!({"type": "delete_thread", "threadId": thread_id}),
+        &Principal::Human,
+    )
+    .unwrap();
+    assert_eq!(human_delete["type"], "thread_deleted", "{human_delete}");
+    assert!(!Path::new(&worktree_path).exists());
+
+    let audit = audit_entries(&base.join("state"));
+    let cleanup_entries: Vec<&Value> =
+        audit.iter().filter(|e| e["action"] == "repo.worktree.remove").collect();
+    assert!(
+        cleanup_entries.iter().any(|e| e["actor"] == "dori-bot"
+            && e["result"] == "denied"
+            && e["reason"] == "approval_required"),
+        "missing denial audit: {audit:?}"
+    );
+    assert!(
+        cleanup_entries
+            .iter()
+            .filter(|e| e["actor"] == "dori-bot"
+                && e["result"] == "denied"
+                && e["reason"] == "approval_required")
+            .count()
+            >= 2,
+        "both delete_thread and project_delete denials must be audited: {audit:?}"
+    );
+    assert!(
+        cleanup_entries
+            .iter()
+            .any(|e| e["actor"] == "local-owner" && e["result"] == "ok" && e["reason"] == "clean"),
+        "human cleanup must be audited: {audit:?}"
+    );
+    let _ = fs::remove_dir_all(&base);
+}

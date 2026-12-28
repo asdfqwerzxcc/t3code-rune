@@ -97,6 +97,7 @@ fn scrub_host_token_env() {
     unsafe {
         std::env::remove_var("HELMR_HOST_HUMAN_TOKEN");
         std::env::remove_var("HELMR_HOST_BOT_TOKENS");
+        std::env::remove_var("HELMR_T3_TOKEN");
     }
 }
 
@@ -1373,6 +1374,7 @@ impl Core {
             "OMO_BROWSER_ENGINE",
             "HELMR_HOST_HUMAN_TOKEN",
             "HELMR_HOST_BOT_TOKENS",
+            "HELMR_T3_TOKEN",
         ] {
             command.env_remove(name);
         }
@@ -2132,6 +2134,7 @@ impl Core {
             "OMO_BROWSER_ENGINE",
             "HELMR_HOST_HUMAN_TOKEN",
             "HELMR_HOST_BOT_TOKENS",
+            "HELMR_T3_TOKEN",
         ] {
             command.env_remove(name);
         }
@@ -3887,8 +3890,13 @@ fn git_gate(
 impl GitGate {
     fn finish_result(&self, response: &mut Value) {
         let ok = response.get("ok").and_then(Value::as_bool) != Some(false)
-            && response.get("type").and_then(Value::as_str) != Some("error")
-            && response.get("denied").and_then(Value::as_bool) != Some(true);
+            && !matches!(
+                response.get("type").and_then(Value::as_str),
+                Some("error") | Some("workspace_error") | Some("git_permission_denied")
+            )
+            && response.get("denied").and_then(Value::as_bool) != Some(true)
+            && response.get("failure").is_none()
+            && response.get("error").is_none();
         if let Err(error) = git_permissions::finish(
             &self.state_dir,
             &self.principal,
@@ -4020,6 +4028,7 @@ fn delete_project_now<F>(
     core: &mut Core,
     project_id: &str,
     owned_threads: &[String],
+    principal: &git_permissions::Principal,
     reply: &F,
 ) -> Value
 where
@@ -4043,7 +4052,22 @@ where
                     .project_root_for(removed.project_id.as_deref())
                     .map(|(root, _)| root)
                     .unwrap_or_else(|| core.default_project_root());
-                let result = worktree::cleanup_worktree(&project_root, &core.opts.state_dir, path);
+                let mut result =
+                    worktree::cleanup_worktree(&project_root, &core.opts.state_dir, path);
+                let repo = git_permissions::canonical_repo(&git_support::repo_root(&project_root));
+                let removed_ok = result.get("removed").and_then(Value::as_bool) == Some(true);
+                let reason = result.get("reason").and_then(Value::as_str).map(str::to_string);
+                if let Err(error) = git_permissions::record_audit(
+                    &core.opts.state_dir,
+                    principal.actor(),
+                    "repo.worktree.remove",
+                    &repo,
+                    None,
+                    if removed_ok { "ok" } else { "error" },
+                    reason.as_deref(),
+                ) {
+                    result["auditError"] = json!(error);
+                }
                 eprintln!(
                     "helmr-host: project delete thread={thread_id} worktree cleanup={result}"
                 );
@@ -4214,14 +4238,42 @@ fn dispatch_until_as(
                                 && thread.worktree_path.is_some()
                         })
                     {
+                        let project_root = core
+                            .project_root_for(Some(project_id))
+                            .map(|(root, _)| root)
+                            .unwrap_or_else(|| core.default_project_root());
+                        let repo =
+                            git_permissions::canonical_repo(&git_support::repo_root(&project_root));
+                        let audit = git_permissions::record_audit(
+                            &core.opts.state_dir,
+                            principal.actor(),
+                            "repo.worktree.remove",
+                            &repo,
+                            None,
+                            "denied",
+                            Some("approval_required"),
+                        );
+                        let (reason, message) = match audit {
+                            Ok(()) => (
+                                "approval_required",
+                                "Deleting a project with worktrees requires the local human owner."
+                                    .to_string(),
+                            ),
+                            Err(error) => (
+                                "audit_unavailable",
+                                format!(
+                                    "Deleting a project with worktrees was denied and audit failed: {error}"
+                                ),
+                            ),
+                        };
                         return Some(json!({
                             "id": request.get("id").cloned().unwrap_or(Value::Null),
                             "type": "git_permission_denied",
                             "ok": false,
                             "denied": true,
                             "phase": "permission",
-                            "reason": "approval_required",
-                            "message": "Deleting a project with worktrees requires the local human owner."
+                            "reason": reason,
+                            "message": message
                         }));
                     }
                     if core.threads.iter().any(|thread| {
@@ -4256,10 +4308,16 @@ fn dispatch_until_as(
                         if expected_ids != actual_ids {
                             reply(&core, false, None, Some("The project's threads changed since confirmation; refresh and try again.".into()))
                         } else {
-                            delete_project_now(&mut core, project_id, &owned_threads, &reply)
+                            delete_project_now(
+                                &mut core,
+                                project_id,
+                                &owned_threads,
+                                principal,
+                                &reply,
+                            )
                         }
                     } else {
-                        delete_project_now(&mut core, project_id, &owned_threads, &reply)
+                        delete_project_now(&mut core, project_id, &owned_threads, principal, &reply)
                     }
                 }
             }
@@ -5269,14 +5327,38 @@ fn dispatch_until_as(
                 }));
             };
             if core.threads[index].worktree_path.is_some() && !principal.is_human() {
+                let project_root = core
+                    .project_root_for(core.threads[index].project_id.as_deref())
+                    .map(|(root, _)| root)
+                    .unwrap_or_else(|| core.default_project_root());
+                let repo = git_permissions::canonical_repo(&git_support::repo_root(&project_root));
+                let audit = git_permissions::record_audit(
+                    &core.opts.state_dir,
+                    principal.actor(),
+                    "repo.worktree.remove",
+                    &repo,
+                    None,
+                    "denied",
+                    Some("approval_required"),
+                );
+                let (reason, message) = match audit {
+                    Ok(()) => (
+                        "approval_required",
+                        "Removing a thread worktree requires the local human owner.".to_string(),
+                    ),
+                    Err(error) => (
+                        "audit_unavailable",
+                        format!("Removing a thread worktree was denied and audit failed: {error}"),
+                    ),
+                };
                 return Some(json!({
                     "id": request.get("id").cloned().unwrap_or(Value::Null),
                     "type": "git_permission_denied",
                     "ok": false,
                     "denied": true,
                     "phase": "permission",
-                    "reason": "approval_required",
-                    "message": "Removing a thread worktree requires the local human owner."
+                    "reason": reason,
+                    "message": message
                 }));
             }
             if core.threads[index].running {
@@ -5298,8 +5380,25 @@ fn dispatch_until_as(
                             .project_root_for(removed.project_id.as_deref())
                             .map(|(root, _)| root)
                             .unwrap_or_else(|| core.default_project_root());
-                        let result =
+                        let mut result =
                             worktree::cleanup_worktree(&project_root, &core.opts.state_dir, path);
+                        let repo =
+                            git_permissions::canonical_repo(&git_support::repo_root(&project_root));
+                        let removed_ok =
+                            result.get("removed").and_then(Value::as_bool) == Some(true);
+                        let reason =
+                            result.get("reason").and_then(Value::as_str).map(str::to_string);
+                        if let Err(error) = git_permissions::record_audit(
+                            &core.opts.state_dir,
+                            principal.actor(),
+                            "repo.worktree.remove",
+                            &repo,
+                            None,
+                            if removed_ok { "ok" } else { "error" },
+                            reason.as_deref(),
+                        ) {
+                            result["auditError"] = json!(error);
+                        }
                         eprintln!(
                             "helmr-host: thread delete id={thread_id} worktree cleanup={result}"
                         );
@@ -5606,8 +5705,13 @@ mod tests {
                 "message": message
             })
         };
-        let removed =
-            delete_project_now(&mut core, "helmr-project", &["thr-del-1".to_string()], &reply);
+        let removed = delete_project_now(
+            &mut core,
+            "helmr-project",
+            &["thr-del-1".to_string()],
+            &git_permissions::Principal::Human,
+            &reply,
+        );
         assert_eq!(removed["ok"], true);
         assert_eq!(removed["removedThreadIds"], json!(["thr-del-1"]));
         assert!(core.threads.is_empty());
@@ -6862,8 +6966,13 @@ mod tests {
         };
         {
             let mut core = shared.lock();
-            let removed =
-                delete_project_now(&mut core, "helmr-project", &["thr-proj".to_string()], &reply);
+            let removed = delete_project_now(
+                &mut core,
+                "helmr-project",
+                &["thr-proj".to_string()],
+                &git_permissions::Principal::Human,
+                &reply,
+            );
             assert_eq!(removed["ok"], true);
             assert!(
                 core.review_history.is_empty(),
@@ -7065,10 +7174,12 @@ mod tests {
         unsafe {
             std::env::set_var("HELMR_HOST_HUMAN_TOKEN", "human-env-secret");
             std::env::set_var("HELMR_HOST_BOT_TOKENS", "dori-bot=bot-env-secret");
+            std::env::set_var("HELMR_T3_TOKEN", "shim-env-secret");
         }
         scrub_host_token_env();
         assert!(std::env::var_os("HELMR_HOST_HUMAN_TOKEN").is_none());
         assert!(std::env::var_os("HELMR_HOST_BOT_TOKENS").is_none());
+        assert!(std::env::var_os("HELMR_T3_TOKEN").is_none());
         let output = if cfg!(windows) {
             Command::new("cmd").args(["/C", "set"]).output()
         } else {
@@ -7078,7 +7189,9 @@ mod tests {
         let text = String::from_utf8_lossy(&output.stdout);
         assert!(!text.contains("HELMR_HOST_HUMAN_TOKEN"), "child inherited human token");
         assert!(!text.contains("HELMR_HOST_BOT_TOKENS"), "child inherited bot token");
+        assert!(!text.contains("HELMR_T3_TOKEN"), "child inherited shim adapter token");
         assert!(!text.contains("human-env-secret"));
         assert!(!text.contains("bot-env-secret"));
+        assert!(!text.contains("shim-env-secret"));
     }
 }

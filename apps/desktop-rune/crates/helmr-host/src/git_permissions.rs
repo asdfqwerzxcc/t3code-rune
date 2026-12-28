@@ -252,6 +252,19 @@ fn audit_denial(error: String) -> Value {
     deny(format!("Git permission check failed: {error}"), "audit_unavailable")
 }
 
+pub fn record_audit(
+    state_dir: &Path,
+    actor: &str,
+    action: &str,
+    repo: &str,
+    approval: Option<&str>,
+    result: &str,
+    reason: Option<&str>,
+) -> Result<(), String> {
+    let _lock = lock_state(state_dir)?;
+    append_audit_locked(state_dir, actor, action, repo, approval, result, reason)
+}
+
 pub fn finish(
     state_dir: &Path,
     principal: &Principal,
