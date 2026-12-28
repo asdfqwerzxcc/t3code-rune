@@ -133,9 +133,15 @@ fn split_remote_url(url: &str) -> Option<(String, String)> {
         };
         (authority.to_string(), path.to_string(), keep_port)
     } else {
-        // scp-like any-user@host:path (for example git@host:group/app.git).
-        let (_, rest) = url.rsplit_once('@')?;
+        // scp-like [user@]host:path; a bare host must not be a Windows drive letter.
+        let rest = url.rsplit_once('@').map(|(_, rest)| rest).unwrap_or(url);
         let (host, path) = rest.split_once(':')?;
+        let valid_scp_host = !host.is_empty()
+            && !(host.len() == 1 && host.chars().all(|c| c.is_ascii_alphabetic()))
+            && host.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'));
+        if !valid_scp_host {
+            return None;
+        }
         (host.to_string(), path.to_string(), false)
     };
     let mut host = authority.rsplit('@').next()?.trim().trim_end_matches(':').to_ascii_lowercase();
@@ -374,7 +380,16 @@ fn has_environment_token() -> bool {
 /// Probe attempts in the reference discovery order: the current-host plain status first, then
 /// `--all` for glab 1.79+ which only lists every host with that flag, then the default host by
 /// name with its environment token kept (host-agnostic probes withhold the token).
+#[cfg(test)]
 fn auth_probe_attempts(has_env_token: bool, default_host: &str) -> Vec<AuthProbeAttempt> {
+    auth_probe_attempts_for(has_env_token, default_host, None)
+}
+
+fn auth_probe_attempts_for(
+    has_env_token: bool,
+    default_host: &str,
+    candidate_host: Option<&str>,
+) -> Vec<AuthProbeAttempt> {
     let mut attempts = vec![
         AuthProbeAttempt {
             args: vec!["auth".to_string(), "status".to_string()],
@@ -405,6 +420,28 @@ fn auth_probe_attempts(has_env_token: bool, default_host: &str) -> Vec<AuthProbe
                     host.to_string(),
                 ],
                 withhold: false,
+                pin_host: None,
+            });
+        }
+    }
+    if let Some(candidate) = candidate_host.map(str::trim).filter(|host| !host.is_empty()) {
+        let candidate = candidate.to_ascii_lowercase();
+        if candidate.contains(':') {
+            // glab rejects ports in --hostname; pin the candidate via GITLAB_HOST.
+            attempts.push(AuthProbeAttempt {
+                args: vec!["auth".to_string(), "status".to_string()],
+                withhold: true,
+                pin_host: Some(candidate),
+            });
+        } else {
+            attempts.push(AuthProbeAttempt {
+                args: vec![
+                    "auth".to_string(),
+                    "status".to_string(),
+                    "--hostname".to_string(),
+                    candidate,
+                ],
+                withhold: true,
                 pin_host: None,
             });
         }
@@ -521,9 +558,13 @@ fn run_auth_probe_with(
     }
 }
 
-fn auth_status_hosts(bin: &str, deadline: Option<Instant>) -> AuthProbeOutcome {
+fn auth_status_hosts(
+    bin: &str,
+    deadline: Option<Instant>,
+    candidate_host: Option<&str>,
+) -> AuthProbeOutcome {
     let default_host = default_glab_host(&|key| std::env::var(key).ok());
-    let attempts = auth_probe_attempts(has_environment_token(), &default_host);
+    let attempts = auth_probe_attempts_for(has_environment_token(), &default_host, candidate_host);
     run_auth_probe(bin, &attempts, deadline)
 }
 
@@ -583,9 +624,62 @@ fn merge_auth_probe(
 
 /// Authenticated GitLab hosts according to `glab auth status`, cached briefly. Only explicit
 /// forge requests (off the host connection loop and outside the core lock) may block on this.
+#[cfg(test)]
+#[allow(dead_code)]
 pub(crate) fn authenticated_hosts_until(deadline: Option<Instant>) -> AuthLookup {
-    let probe = || auth_status_hosts(&glab_bin(), deadline);
-    authenticated_hosts_impl_until(&probe, true, deadline)
+    authenticated_hosts_for_until(None, deadline)
+}
+
+/// Resolves authenticated hosts, ensuring an unlabelled candidate remote host is probed by name
+/// (token withheld) even when a general probe or old glab without `--all` misses its login.
+pub(crate) fn authenticated_hosts_for_until(
+    candidate_host: Option<&str>,
+    deadline: Option<Instant>,
+) -> AuthLookup {
+    let Some(candidate) =
+        candidate_host.map(str::trim).filter(|host| !host.is_empty()).map(str::to_ascii_lowercase)
+    else {
+        let probe = || auth_status_hosts(&glab_bin(), deadline, None);
+        return authenticated_hosts_impl_until(&probe, true, deadline);
+    };
+    let candidate_bare = hostname_of(&candidate).to_string();
+    let (previous_hosts, previous_lookup, previous_fresh) = {
+        let guard = AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(cache) = guard.as_ref() {
+            if cache_fresh(cache)
+                && cache.hosts.iter().any(|host| {
+                    host.eq_ignore_ascii_case(&candidate)
+                        || host.eq_ignore_ascii_case(&candidate_bare)
+                })
+            {
+                return lookup_from_cache(cache);
+            }
+            (cache.hosts.clone(), lookup_from_cache(cache), cache_fresh(cache))
+        } else {
+            (Vec::new(), AuthLookup { hosts: Vec::new(), failure: None }, false)
+        }
+    };
+    let probe = || {
+        let mut outcome = auth_status_hosts(&glab_bin(), deadline, Some(&candidate));
+        for host in &previous_hosts {
+            if !outcome.hosts.iter().any(|known| known.eq_ignore_ascii_case(host)) {
+                outcome.hosts.push(host.clone());
+            }
+        }
+        let candidate_found = outcome.hosts.iter().any(|host| {
+            host.eq_ignore_ascii_case(&candidate) || host.eq_ignore_ascii_case(&candidate_bare)
+        });
+        if previous_fresh && !candidate_found && outcome.failure.is_some() {
+            // A cached probe result already explained the host; do not replace its classified
+            // failure (or clean empty result) with a repeated candidate-probe failure.
+            return AuthProbeOutcome {
+                hosts: previous_lookup.hosts.clone(),
+                failure: previous_lookup.failure.clone(),
+            };
+        }
+        outcome
+    };
+    authenticated_hosts_impl_until(&probe, false, deadline)
 }
 
 /// Runs a probe without holding the cache lock, so hot-path readers never wait on it.
@@ -691,7 +785,7 @@ pub(crate) fn cached_authenticated_hosts() -> Vec<String> {
                 AUTH_REFRESH_IN_FLIGHT.store(false, Ordering::SeqCst);
                 return;
             }
-            let result = auth_status_hosts(&glab_bin(), None);
+            let result = auth_status_hosts(&glab_bin(), None, None);
             let changed = {
                 let mut guard = AUTH_HOSTS_CACHE.lock().unwrap_or_else(PoisonError::into_inner);
                 let (cache, _, changed) = merge_auth_probe(guard.as_ref(), result);
@@ -772,9 +866,8 @@ fn gitlab_remote_named_resolved(
     if let Some((name, Some(remote), _)) = origin {
         return Ok(Some((name.clone(), remote.clone())));
     }
-    let mut authenticated: Option<AuthLookup> = None;
     if let Some((name, None, Some(candidate))) = origin {
-        let lookup = authenticated.get_or_insert_with(|| authenticated_hosts_until(deadline));
+        let lookup = authenticated_hosts_for_until(Some(&candidate.host), deadline);
         if let Some(remote) = refine_unknown_remote(candidate, &lookup.hosts) {
             return Ok(Some((name.clone(), remote)));
         }
@@ -786,18 +879,20 @@ fn gitlab_remote_named_resolved(
     {
         return Ok(Some((name, remote)));
     }
-    if entries.iter().any(|(_, _, candidate)| candidate.is_some()) {
-        let lookup = authenticated.get_or_insert_with(|| authenticated_hosts_until(deadline));
-        for (name, _, candidate) in &entries {
-            if let Some(candidate) = candidate
-                && let Some(remote) = refine_unknown_remote(candidate, &lookup.hosts)
-            {
+    let mut candidate_failure: Option<GlabFailure> = None;
+    for (name, _, candidate) in &entries {
+        if let Some(candidate) = candidate {
+            let lookup = authenticated_hosts_for_until(Some(&candidate.host), deadline);
+            if let Some(remote) = refine_unknown_remote(candidate, &lookup.hosts) {
                 return Ok(Some((name.clone(), remote)));
             }
+            if candidate_failure.is_none() {
+                candidate_failure = lookup.failure;
+            }
         }
-        if let Some(failure) = &lookup.failure {
-            return Err(failure.clone());
-        }
+    }
+    if let Some(failure) = candidate_failure {
+        return Err(failure);
     }
     Ok(None)
 }
@@ -2559,23 +2654,26 @@ fn fetch_commits(
 
 const MERGE_REQUEST_STATS_GRAPHQL_QUERY: &str = r#"query($fullPath: ID!, $iids: [String!]) {
   project(fullPath: $fullPath) {
-    mergeRequests(iids: $iids, first: 1) {
+    mergeRequests(iids: $iids, first: 100) {
       nodes { iid diffStatsSummary { additions deletions } }
     }
   }
 }"#;
 
 /// Best-effort line counts through GraphQL's diff summary, never the full raw `/changes` payload.
-fn fetch_merge_request_stats(
+fn fetch_merge_request_stats_batch(
     ctx: &ForgeCtx,
     root: &Path,
     host: &str,
     project: &str,
-    number: u64,
-) -> Result<(u64, u64), GlabFailure> {
+    numbers: &[u64],
+) -> Result<HashMap<u64, (u64, u64)>, GlabFailure> {
+    if numbers.is_empty() {
+        return Ok(HashMap::new());
+    }
     let variables = json!({
         "fullPath": project,
-        "iids": [number.to_string()],
+        "iids": numbers.iter().map(|number| number.to_string()).collect::<Vec<_>>(),
     });
     let body =
         json!({ "query": MERGE_REQUEST_STATS_GRAPHQL_QUERY, "variables": variables }).to_string();
@@ -2594,14 +2692,35 @@ fn fetch_merge_request_stats(
             "GitLab could not answer the merge request stats query.",
         ));
     }
-    let node =
-        value.pointer("/data/project/mergeRequests/nodes").and_then(Value::as_array).and_then(
-            |nodes| nodes.iter().find(|node| node.get("iid").and_then(graphql_iid) == Some(number)),
-        );
-    let stats = node.and_then(|node| node.get("diffStatsSummary")).filter(|s| s.is_object());
-    let count =
-        |key: &str| stats.and_then(|stats| stats.get(key)).and_then(Value::as_u64).unwrap_or(0);
-    Ok((count("additions"), count("deletions")))
+    let mut stats = HashMap::new();
+    if let Some(nodes) =
+        value.pointer("/data/project/mergeRequests/nodes").and_then(Value::as_array)
+    {
+        for node in nodes {
+            let Some(iid) = node.get("iid").and_then(graphql_iid) else { continue };
+            if iid == 0 || !numbers.contains(&iid) {
+                continue;
+            }
+            let Some(summary) = node.get("diffStatsSummary").filter(|s| s.is_object()) else {
+                continue;
+            };
+            let additions = summary.get("additions").and_then(Value::as_u64).unwrap_or(0);
+            let deletions = summary.get("deletions").and_then(Value::as_u64).unwrap_or(0);
+            stats.insert(iid, (additions, deletions));
+        }
+    }
+    Ok(stats)
+}
+
+fn fetch_merge_request_stats(
+    ctx: &ForgeCtx,
+    root: &Path,
+    host: &str,
+    project: &str,
+    number: u64,
+) -> Result<(u64, u64), GlabFailure> {
+    let stats = fetch_merge_request_stats_batch(ctx, root, host, project, &[number])?;
+    Ok(stats.get(&number).copied().unwrap_or((0, 0)))
 }
 
 fn handle_pr_view(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Value {
@@ -3494,6 +3613,79 @@ fn issue_involvement_params(
     Ok((params, None))
 }
 
+/// Batched line stats for GitLab list rows through GraphQL's diffStatsSummary shape.
+fn handle_pr_list_stats(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Value {
+    type StatsGroup = (String, PathBuf, String, String, Vec<u64>);
+    let refs = request.get("refs").and_then(Value::as_array).cloned().unwrap_or_default();
+    let mut remotes: HashMap<String, Option<(PathBuf, String, String)>> = HashMap::new();
+    let mut groups: Vec<StatsGroup> = Vec::new();
+    for entry in refs {
+        let Some(project_id) =
+            entry.get("projectId").and_then(Value::as_str).filter(|id| !id.is_empty())
+        else {
+            continue;
+        };
+        let Some(number) = entry.get("number").and_then(Value::as_u64) else {
+            continue;
+        };
+        if !remotes.contains_key(project_id) {
+            let resolved =
+                projects.iter().find(|project| project.id == project_id).and_then(|project| {
+                    let root = project.root_path();
+                    match gitlab_remote_named_resolved(&root, Some(ctx.deadline)) {
+                        Ok(Some((_, remote))) => Some((root, remote.host, remote.project)),
+                        _ => None,
+                    }
+                });
+            remotes.insert(project_id.to_string(), resolved);
+        }
+        let Some((root, host, repository)) = remotes.get(project_id).cloned().flatten() else {
+            continue;
+        };
+        let position = groups.iter().position(|(id, _, group_host, group_repo, _)| {
+            id == project_id && group_host == &host && group_repo == &repository
+        });
+        match position {
+            Some(index) => {
+                if !groups[index].4.contains(&number) {
+                    groups[index].4.push(number);
+                }
+            }
+            None => groups.push((project_id.to_string(), root, host, repository, vec![number])),
+        }
+    }
+    let mut stats: Vec<Value> = Vec::new();
+    for (project_id, root, host, repository, numbers) in groups {
+        for chunk in numbers.chunks(MAX_GRAPHQL_IIDS) {
+            match fetch_merge_request_stats_batch(ctx, &root, &host, &repository, chunk) {
+                Ok(found) => {
+                    for number in chunk {
+                        if let Some((additions, deletions)) = found.get(number) {
+                            stats.push(json!({
+                                "projectId": project_id,
+                                "host": host,
+                                "repository": repository,
+                                "number": number,
+                                "additions": additions,
+                                "deletions": deletions,
+                            }));
+                        }
+                    }
+                }
+                Err(error) => {
+                    eprintln!("helmr-host: gitlab list stats unavailable: {}", error.message);
+                }
+            }
+        }
+    }
+    json!({
+        "ok": true,
+        "type": "forge_result",
+        "provider": "gitlab",
+        "stats": stats,
+    })
+}
+
 fn handle_issue_list(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Value {
     let (resolved, mut errors) = resolve_projects(projects, request, Some(ctx.deadline));
     let state = match request.get("state").and_then(Value::as_str).unwrap_or("open") {
@@ -3805,6 +3997,9 @@ fn dispatch_gitlab(projects: &[Project], request: &Value, ctx: &ForgeCtx) -> Val
         "gitlab_issue_detail" | "github_issue_detail" => {
             handle_issue_detail(projects, request, ctx)
         }
+        "gitlab_pr_list_stats" | "github_pr_list_stats" => {
+            handle_pr_list_stats(projects, request, ctx)
+        }
         other => json!({
             "ok": false,
             "reason": "invalid-request",
@@ -3864,6 +4059,10 @@ mod tests {
             parse_remote_candidate("some.user@code.acme.dev:group/tool.git").unwrap();
         assert_eq!(scp_candidate.host, "code.acme.dev");
         assert_eq!(scp_candidate.project, "group/tool");
+        let userless = parse_gitlab_remote("gitlab.example.com:group/app.git").unwrap();
+        assert_eq!(userless.host, "gitlab.example.com");
+        assert_eq!(userless.project, "group/app");
+        assert!(parse_remote_candidate("C:/tmp/bare.git").is_none());
         assert_eq!(remote.host, "gitlab.example.com");
         assert_eq!(remote.project, "team/app");
         let remote = parse_gitlab_remote("ssh://git@code.gitlab.test:2222/team/deep/app").unwrap();
@@ -5906,7 +6105,7 @@ mod tests {
         assert_eq!(cached_authenticated_hosts(), vec!["code.acme.dev".to_string()]);
 
         let missing = authenticated_hosts_impl(
-            &|| auth_status_hosts("helmr-glab-definitely-missing", None),
+            &|| auth_status_hosts("helmr-glab-definitely-missing", None, None),
             false,
         );
         assert_eq!(missing.hosts, vec!["code.acme.dev".to_string()], "missing glab retains hosts");
@@ -7092,6 +7291,102 @@ diff --git a/fake-target.txt b/fake-target.txt
             !patch.contains("diff --git a/alpha.txt"),
             "a removed hunk line must not select the alpha section: {patch}"
         );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn candidate_host_probe_discovers_login_when_old_glab_rejects_all() {
+        let attempts = auth_probe_attempts_for(false, "", Some("code.acme.dev"));
+        assert_eq!(attempts.len(), 3);
+        assert_eq!(attempts[2].args, vec!["auth", "status", "--hostname", "code.acme.dev"]);
+        assert!(attempts[2].withhold, "candidate probe withholds environment tokens");
+        assert_eq!(attempts[2].pin_host, None);
+        let calls = std::sync::Mutex::new(Vec::<(String, bool, Option<String>)>::new());
+        let outcome = run_auth_probe_outcome(&attempts, None, |args, withhold, pin, _| {
+            calls.lock().unwrap_or_else(PoisonError::into_inner).push((
+                args.join(" "),
+                withhold,
+                pin.map(str::to_string),
+            ));
+            if args.iter().any(|arg| arg == "--all") {
+                Err(GlabFailure::new("operation-failed", "unknown flag: --all"))
+            } else if args.iter().any(|arg| arg == "--hostname") {
+                Ok((
+                    true,
+                    "code.acme.dev\n  ✓ Logged in to code.acme.dev as ada (token)".to_string(),
+                    String::new(),
+                ))
+            } else {
+                Ok((true, "You are not logged into any GitLab hosts.".to_string(), String::new()))
+            }
+        });
+        assert_eq!(outcome.hosts, vec!["code.acme.dev".to_string()]);
+        assert!(outcome.failure.is_none(), "{:?}", outcome.failure);
+        let calls = calls.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(calls.len(), 3);
+        assert_eq!(calls[2].0, "auth status --hostname code.acme.dev");
+        assert!(calls[2].1);
+
+        let port_attempts = auth_probe_attempts_for(false, "", Some("code.acme.dev:8443"));
+        let port_attempt = &port_attempts[2];
+        assert_eq!(port_attempt.args, vec!["auth", "status"]);
+        assert_eq!(port_attempt.pin_host.as_deref(), Some("code.acme.dev:8443"));
+        assert!(port_attempt.withhold);
+        let envs = auth_attempt_envs(port_attempt.withhold, port_attempt.pin_host.as_deref());
+        assert!(
+            envs.iter().any(|(key, value)| key == "GITLAB_HOST" && value == "code.acme.dev:8443")
+        );
+        assert!(
+            envs.iter().any(|(_, value)| value.is_empty()),
+            "candidate probes withhold inherited token environment variables"
+        );
+    }
+
+    #[test]
+    fn list_stats_batches_diff_summary_graphql_for_rows() {
+        let (dir, project) = gitlab_repo("list-stats", "https://gitlab.example.com/acme/api.git");
+        let calls = std::sync::Mutex::new(Vec::<Value>::new());
+        let run = |_root: &Path, _host: &str, req: &GlabRequest| -> Result<String, GlabFailure> {
+            if req.path != "graphql" {
+                return Err(GlabFailure::new("not-found", "no fixture"));
+            }
+            let body: Value = serde_json::from_str(req.stdin.unwrap_or(""))
+                .map_err(|_| GlabFailure::new("operation-failed", "graphql body was not JSON"))?;
+            calls.lock().unwrap_or_else(PoisonError::into_inner).push(body.clone());
+            Ok(r#"{"data":{"project":{"mergeRequests":{"nodes":[
+                {"iid":"3","diffStatsSummary":{"additions":3,"deletions":1}},
+                {"iid":"7","diffStatsSummary":{"additions":10,"deletions":2}}
+            ]}}}}"#
+                .to_string())
+        };
+        let reply = handle_with(
+            std::slice::from_ref(&project),
+            &json!({
+                "type": "github_pr_list_stats",
+                "refs": [
+                    {"projectId": "p1", "host": "gitlab.example.com", "repository": "acme/api", "number": 3},
+                    {"projectId": "p1", "host": "gitlab.example.com", "repository": "acme/api", "number": 7}
+                ]
+            }),
+            &run,
+        );
+        assert_eq!(reply["ok"], true, "{reply}");
+        assert_eq!(reply["provider"], "gitlab");
+        let stats = reply["stats"].as_array().unwrap();
+        assert_eq!(stats.len(), 2, "{reply}");
+        let stat = |number: u64| {
+            stats.iter().find(|stat| stat["number"] == number).unwrap_or_else(|| panic!("{reply}"))
+        };
+        assert_eq!(stat(3)["additions"], 3);
+        assert_eq!(stat(3)["deletions"], 1);
+        assert_eq!(stat(3)["host"], "gitlab.example.com");
+        assert_eq!(stat(3)["repository"], "acme/api");
+        assert_eq!(stat(7)["additions"], 10);
+        assert_eq!(stat(7)["deletions"], 2);
+        let calls = calls.lock().unwrap_or_else(PoisonError::into_inner);
+        assert_eq!(calls.len(), 1, "two rows share one batched GraphQL read");
+        assert_eq!(calls[0]["query"], MERGE_REQUEST_STATS_GRAPHQL_QUERY);
+        assert_eq!(calls[0]["variables"]["iids"], json!(["3", "7"]));
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

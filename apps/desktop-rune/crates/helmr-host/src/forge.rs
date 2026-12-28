@@ -110,9 +110,29 @@ fn resolve_remotes(
     Resolution::None
 }
 
+fn candidate_remote_host(remotes: &[(String, String)]) -> Option<String> {
+    let candidate = |url: &str| {
+        if github::parse_github_remote(url).is_some() || gitlab::parse_gitlab_remote(url).is_some()
+        {
+            return None;
+        }
+        gitlab::parse_remote_candidate(url).map(|candidate| candidate.host)
+    };
+    if let Some((_, url)) = remotes.iter().find(|(name, _)| name == "origin") {
+        return candidate(url);
+    }
+    if remotes.iter().any(|(_, url)| {
+        github::parse_github_remote(url).is_some() || gitlab::parse_gitlab_remote(url).is_some()
+    }) {
+        return None;
+    }
+    remotes.iter().find_map(|(_, url)| candidate(url))
+}
+
 fn resolve_project(root: &Path, deadline: Instant) -> Result<Resolution, String> {
     let remotes = gitlab::git_remotes(root)?;
-    let auth = || gitlab::authenticated_hosts_until(Some(deadline));
+    let candidate = candidate_remote_host(&remotes);
+    let auth = || gitlab::authenticated_hosts_for_until(candidate.as_deref(), Some(deadline));
     Ok(resolve_remotes(remotes, &auth))
 }
 
@@ -528,6 +548,9 @@ pub fn handle(projects: &[Project], request: &Value) -> Value {
 /// Host entry point with an already-started absolute deadline (including any queue time).
 pub(crate) fn handle_until(projects: &[Project], request: &Value, deadline: Instant) -> Value {
     let kind = request.get("type").and_then(Value::as_str).unwrap_or("");
+    if matches!(kind, "github_pr_list_stats" | "gitlab_pr_list_stats") {
+        return gitlab::handle_until(projects, &gitlab_request(request), deadline);
+    }
     if matches!(kind, "github_pr_list" | "github_issue_list") {
         handle_list(projects, request, deadline)
     } else {

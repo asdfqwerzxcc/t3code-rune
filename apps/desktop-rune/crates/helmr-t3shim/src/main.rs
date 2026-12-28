@@ -2744,6 +2744,22 @@ fn handle_request(
                 Err(error) => vec![exit_failure(&id, &error)],
             }
         }
+        "pullRequests.listStats" => {
+            let request = json!({
+                "type": "github_pr_list_stats",
+                "refs": payload.get("refs").cloned().unwrap_or_else(|| json!([])),
+            });
+            match host.call(request) {
+                Ok(reply) if reply.get("ok").and_then(Value::as_bool) == Some(true) => {
+                    vec![exit_success(&id, json!({ "stats": reply["stats"].clone() }))]
+                }
+                Ok(reply) => vec![exit_failure_fields(
+                    &id,
+                    &github_failure_fields(&reply, "pullRequests.listStats"),
+                )],
+                Err(error) => vec![exit_failure(&id, &error)],
+            }
+        }
         "pullRequests.detail" => {
             let mut request = payload.clone();
             request["type"] = json!("github_pr_view");
@@ -9600,5 +9616,69 @@ mod tests {
             "errors": []
         }));
         assert_eq!(normal["entries"][0]["viewerReviewRequested"], false);
+    }
+
+    #[test]
+    fn list_stats_route_forwards_refs_and_returns_host_stats() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("a fake host port");
+        let addr = listener.local_addr().expect("address");
+        let captured = Arc::new(Mutex::new(Vec::<Value>::new()));
+        let seen = Arc::clone(&captured);
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("the shim connects");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            let mut line = String::new();
+            if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                return;
+            }
+            let request: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+            seen.lock().unwrap().push(request.clone());
+            let reply = json!({
+                "type": "forge_result",
+                "ok": true,
+                "id": request["id"].clone(),
+                "stats": [{
+                    "projectId": "p1", "host": "gitlab.example.com",
+                    "repository": "acme/api", "number": 5,
+                    "additions": 12, "deletions": 4
+                }]
+            });
+            let _ = stream.write_all(format!("{reply}\n").as_bytes());
+            let _ = stream.flush();
+        });
+        let client = TcpStream::connect(addr).expect("connect to the fake host");
+        let host = Arc::new(Host::new(&client).expect("a host client"));
+        let hello = json!({
+            "project": { "name": "workspace", "root": "." },
+            "model": "test-model", "engine": "omo", "threads": []
+        });
+        let state = Arc::new(Mutex::new(ShimState::new(&hello, "token")));
+        std::thread::spawn({
+            let host = Arc::clone(&host);
+            let state = Arc::clone(&state);
+            let reader = client.try_clone().expect("clone");
+            move || host_reader(BufReader::new(reader), host, state)
+        });
+        let frames = handle_request(
+            "req-stats".into(),
+            "pullRequests.listStats".into(),
+            json!({"refs": [{
+                "projectId": "p1", "host": "gitlab.example.com",
+                "repository": "acme/api", "number": 5
+            }]}),
+            1,
+            &state,
+            &host,
+        );
+        assert_eq!(frames[0]["exit"]["_tag"], "Success", "frames: {frames:?}");
+        let stats = frames[0]["exit"]["value"]["stats"].as_array().expect("stats array");
+        assert_eq!(stats.len(), 1);
+        assert_eq!(stats[0]["number"], 5);
+        assert_eq!(stats[0]["additions"], 12);
+        assert_eq!(stats[0]["deletions"], 4);
+        let sent = captured.lock().unwrap();
+        assert_eq!(sent[0]["type"], "github_pr_list_stats");
+        assert_eq!(sent[0]["refs"][0]["projectId"], "p1");
+        assert_eq!(sent[0]["refs"][0]["number"], 5);
     }
 }

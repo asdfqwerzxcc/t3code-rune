@@ -3576,6 +3576,7 @@ fn is_forge_read(kind: &str) -> bool {
     matches!(
         kind,
         "github_pr_list"
+            | "github_pr_list_stats"
             | "github_pr_view"
             | "github_pr_file_contents"
             | "github_pr_diff"
