@@ -71,6 +71,7 @@ pub fn scope_for_action(action: &str, feature_branch: bool) -> &'static str {
         "stage" => "repo.stage",
         "unstage" => "repo.unstage",
         "init" => "repo.init",
+        "file_write" => "file.write",
         _ => "repo.write",
     }
 }
@@ -82,6 +83,7 @@ pub fn scope_for_request(kind: &str, request: &Value) -> Option<&'static str> {
         "git_stage" => Some("repo.stage"),
         "git_unstage" => Some("repo.unstage"),
         "git_init" => Some("repo.init"),
+        "workspace_write_file" => Some("file.write"),
         "git_run_action" => {
             let action = request.get("action").and_then(Value::as_str).unwrap_or("");
             let feature_branch =
@@ -404,6 +406,33 @@ pub fn authorize(
     Ok(Some(approval_id.to_string()))
 }
 
+fn rollback_grant(
+    state_dir: &Path,
+    state: &mut ApprovalState,
+    id: &str,
+    audit_error: &str,
+) -> Value {
+    state.approvals.retain(|item| item.id != id);
+    match save_state(state_dir, state) {
+        Ok(()) => json!({
+            "ok": false,
+            "type": "git_approval_grant",
+            "denied": true,
+            "reason": "audit_unavailable",
+            "message": format!("Approval was not granted: {audit_error}"),
+        }),
+        Err(rollback_error) => json!({
+            "ok": false,
+            "type": "git_approval_grant",
+            "denied": true,
+            "reason": "rollback_failed",
+            "message": format!(
+                "Approval was not granted, audit failed ({audit_error}), and rollback of approval '{id}' failed ({rollback_error}); do not use that approval."
+            ),
+        }),
+    }
+}
+
 pub fn grant(state_dir: &Path, principal: &Principal, request: &Value, repo: &str) -> Value {
     let approver = principal.actor();
     if !principal.is_human() {
@@ -531,15 +560,7 @@ pub fn grant(state_dir: &Path, principal: &Principal, request: &Value, repo: &st
     if let Err(error) =
         append_audit_locked(state_dir, approver, scope, repo, Some(&id), "granted", None)
     {
-        state.approvals.retain(|item| item.id != id);
-        let _ = save_state(state_dir, &state);
-        return json!({
-            "ok": false,
-            "type": "git_approval_grant",
-            "denied": true,
-            "reason": "audit_unavailable",
-            "message": format!("Approval was not granted: {error}"),
-        });
+        return rollback_grant(state_dir, &mut state, &id, &error);
     }
     json!({
         "ok": true,
@@ -550,4 +571,67 @@ pub fn grant(state_dir: &Path, principal: &Principal, request: &Value, repo: &st
         "repo": repo,
         "expiresAt": expires_at,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::PathBuf;
+
+    fn scratch(name: &str) -> PathBuf {
+        let home = std::env::var_os("USERPROFILE")
+            .or_else(|| std::env::var_os("HOME"))
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        let path = home
+            .join(".cache")
+            .join("dori-scratch")
+            .join("helmr-dori-bot-permissions")
+            .join(format!("rollback-{name}-{}-{}", std::process::id(), now_ms()));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        path
+    }
+
+    fn approval(id: &str) -> Approval {
+        Approval {
+            id: id.to_string(),
+            actor: "dori-bot".to_string(),
+            repo: "repo".to_string(),
+            scope: "repo.commit".to_string(),
+            granted_by: HUMAN_ACTOR.to_string(),
+            created_at: now_ms(),
+            expires_at: now_ms() + APPROVAL_TTL_MS,
+            consumed_at: None,
+        }
+    }
+
+    #[test]
+    fn rollback_grant_success_removes_persisted_approval() {
+        let base = scratch("ok");
+        let mut state = ApprovalState { approvals: vec![approval("git-appr-1")], next_id: 1 };
+        save_state(&base, &state).unwrap();
+        let reply = rollback_grant(&base, &mut state, "git-appr-1", "audit unavailable");
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["reason"], "audit_unavailable", "{reply}");
+        let persisted = load_state(&base).unwrap();
+        assert!(persisted.approvals.is_empty(), "approval must be gone after rollback");
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rollback_grant_failure_is_surfaced() {
+        let base = scratch("fail");
+        let blocked = base.join("state-file");
+        fs::write(&blocked, "not a directory").unwrap();
+        let mut state = ApprovalState { approvals: vec![approval("git-appr-2")], next_id: 2 };
+        let reply = rollback_grant(&blocked, &mut state, "git-appr-2", "audit unavailable");
+        assert_eq!(reply["ok"], false);
+        assert_eq!(reply["reason"], "rollback_failed", "{reply}");
+        assert!(
+            reply["message"].as_str().unwrap_or("").contains("rollback"),
+            "rollback failure must be surfaced: {reply}"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
 }

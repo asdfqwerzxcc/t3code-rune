@@ -897,6 +897,14 @@ fn poc_tcp_connection_authentication_controls_principal() {
     );
     assert_eq!(good["ok"], true, "{good}");
     assert_eq!(good["role"], "human", "{good}");
+    let reauth = rpc(
+        &mut unauthenticated,
+        &mut unauth_reader,
+        6,
+        json!({"type": "authenticate", "token": "human-secret"}),
+    );
+    assert_eq!(reauth["type"], "error", "{reauth}");
+    assert!(reauth["message"].as_str().unwrap_or("").contains("already authenticated"), "{reauth}");
     let human_write = rpc(
         &mut unauthenticated,
         &mut unauth_reader,
@@ -1240,6 +1248,19 @@ fn poc_auth_failures_are_rate_limited() {
         rpc(&mut stream, &mut reader, 11, json!({"type": "authenticate", "token": "human-secret"}));
     assert_eq!(blocked["ok"], false, "{blocked}");
     assert!(blocked["error"].as_str().unwrap_or("").contains("too many"), "{blocked}");
+    let mut owner = TcpStream::connect(addr).unwrap();
+    owner.set_read_timeout(Some(Duration::from_secs(10))).unwrap();
+    let mut owner_reader = BufReader::new(owner.try_clone().unwrap());
+    let mut owner_hello = String::new();
+    owner_reader.read_line(&mut owner_hello).unwrap();
+    let owner_auth = rpc(
+        &mut owner,
+        &mut owner_reader,
+        13,
+        json!({"type": "authenticate", "token": "human-secret"}),
+    );
+    assert_eq!(owner_auth["ok"], true, "bad peer must not lock out owner: {owner_auth}");
+    assert_eq!(owner_auth["role"], "human", "{owner_auth}");
     let write = rpc(
         &mut stream,
         &mut reader,
@@ -1541,6 +1562,91 @@ fn poc_worktree_cleanup_is_audited_for_denial_and_human_cleanup() {
             .iter()
             .any(|e| e["actor"] == "local-owner" && e["result"] == "ok" && e["reason"] == "clean"),
         "human cleanup must be audited: {audit:?}"
+    );
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn poc_workspace_write_file_requires_human_or_approval() {
+    let base = scratch_base("file-write-gate");
+    let repo = init_repo(&base);
+    let shared = poc_host(&repo, &base);
+    let cwd = repo.display().to_string();
+
+    let bot_denied = dispatch_as(
+        &shared,
+        &json!({
+            "type": "workspace_write_file",
+            "cwd": cwd,
+            "relativePath": "README.md",
+            "contents": "bot wrote this\n"
+        }),
+        &bot("dori-bot"),
+    )
+    .unwrap();
+    assert_eq!(bot_denied["ok"], false, "{bot_denied}");
+    assert_eq!(bot_denied["reason"], "approval_required", "{bot_denied}");
+    assert_eq!(fs::read_to_string(repo.join("README.md")).unwrap(), "hello\n");
+
+    let anon_denied = dispatch_as(
+        &shared,
+        &json!({
+            "type": "workspace_write_file",
+            "cwd": cwd,
+            "relativePath": "README.md",
+            "contents": "anon wrote this\n"
+        }),
+        &Principal::Anonymous,
+    )
+    .unwrap();
+    assert_eq!(anon_denied["ok"], false, "{anon_denied}");
+    assert_eq!(anon_denied["reason"], "approval_required", "{anon_denied}");
+    assert_eq!(fs::read_to_string(repo.join("README.md")).unwrap(), "hello\n");
+
+    let human_ok = dispatch_as(
+        &shared,
+        &json!({
+            "type": "workspace_write_file",
+            "cwd": cwd,
+            "relativePath": "README.md",
+            "contents": "human wrote this\n"
+        }),
+        &Principal::Human,
+    )
+    .unwrap();
+    assert_eq!(human_ok["ok"], true, "{human_ok}");
+    assert_eq!(fs::read_to_string(repo.join("README.md")).unwrap(), "human wrote this\n");
+
+    let grant = grant_action(&shared, &cwd, "dori-bot", "file_write");
+    assert_eq!(grant["ok"], true, "{grant}");
+    let approval_id = grant["approvalId"].as_str().expect("approval id");
+    let bot_approved = dispatch_as(
+        &shared,
+        &json!({
+            "type": "workspace_write_file",
+            "cwd": cwd,
+            "relativePath": "README.md",
+            "contents": "approved bot wrote this\n",
+            "approvalId": approval_id
+        }),
+        &bot("dori-bot"),
+    )
+    .unwrap();
+    assert_eq!(bot_approved["ok"], true, "{bot_approved}");
+    assert_eq!(fs::read_to_string(repo.join("README.md")).unwrap(), "approved bot wrote this\n");
+    let audit = audit_entries(&base.join("state"));
+    assert!(
+        audit.iter().any(|e| e["actor"] == "dori-bot"
+            && e["action"] == "file.write"
+            && e["approval"] == approval_id
+            && e["result"] == "ok"),
+        "{audit:?}"
+    );
+    assert!(
+        audit.iter().any(|e| e["actor"] == "dori-bot"
+            && e["action"] == "file.write"
+            && e["result"] == "denied"),
+        "{audit:?}"
     );
     let _ = fs::remove_dir_all(&base);
 }

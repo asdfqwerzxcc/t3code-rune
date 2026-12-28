@@ -98,6 +98,8 @@ fn scrub_host_token_env() {
         std::env::remove_var("HELMR_HOST_HUMAN_TOKEN");
         std::env::remove_var("HELMR_HOST_BOT_TOKENS");
         std::env::remove_var("HELMR_T3_TOKEN");
+        std::env::remove_var("T3_TOKEN");
+        std::env::remove_var("T3_URL");
     }
 }
 
@@ -1375,6 +1377,8 @@ impl Core {
             "HELMR_HOST_HUMAN_TOKEN",
             "HELMR_HOST_BOT_TOKENS",
             "HELMR_T3_TOKEN",
+            "T3_TOKEN",
+            "T3_URL",
         ] {
             command.env_remove(name);
         }
@@ -2135,6 +2139,8 @@ impl Core {
             "HELMR_HOST_HUMAN_TOKEN",
             "HELMR_HOST_BOT_TOKENS",
             "HELMR_T3_TOKEN",
+            "T3_TOKEN",
+            "T3_URL",
         ] {
             command.env_remove(name);
         }
@@ -2770,7 +2776,6 @@ impl Core {
 struct Shared {
     core: Arc<Mutex<Core>>,
     terminals: Arc<Mutex<terminal::TerminalManager>>,
-    auth_rate: Arc<Mutex<AuthRate>>,
 }
 
 /// Reference passed to the OmO stdout reader thread.
@@ -2805,29 +2810,7 @@ impl Shared {
                     core.poll_dori_replies();
                 }
             });
-        Self {
-            core,
-            terminals,
-            auth_rate: Arc::new(Mutex::new(AuthRate { window_start: Instant::now(), failures: 0 })),
-        }
-    }
-
-    fn auth_attempt_allowed(&self) -> bool {
-        let mut rate = self.auth_rate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if rate.window_start.elapsed() >= AUTH_WINDOW {
-            rate.window_start = Instant::now();
-            rate.failures = 0;
-        }
-        rate.failures < AUTH_MAX_FAILURES
-    }
-
-    fn note_auth_failure(&self) {
-        let mut rate = self.auth_rate.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        if rate.window_start.elapsed() >= AUTH_WINDOW {
-            rate.window_start = Instant::now();
-            rate.failures = 0;
-        }
-        rate.failures = rate.failures.saturating_add(1);
+        Self { core, terminals }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Core> {
@@ -3042,11 +3025,8 @@ impl Shared {
             core.broadcast_event(thread_id, json!({ "type": "run_started" }));
             core.broadcast_threads();
             drop(core);
-            let feed = Shared {
-                core: Arc::clone(&self.core),
-                terminals: Arc::clone(&self.terminals),
-                auth_rate: Arc::clone(&self.auth_rate),
-            };
+            let feed =
+                Shared { core: Arc::clone(&self.core), terminals: Arc::clone(&self.terminals) };
             let thread_id = thread_id.to_string();
             std::thread::spawn(move || fixture_worker(feed, thread_id, seq, stop));
             return Ok(());
@@ -3689,6 +3669,7 @@ fn handle_client(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> 
     });
     let mut shutdown = false;
     let mut principal = git_permissions::Principal::Anonymous;
+    let mut auth_rate = AuthRate::new();
     let reader = BufReader::new(stream);
     for line in reader.lines() {
         let line = match line {
@@ -3712,14 +3693,14 @@ fn handle_client(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> 
             let token = request.get("token").and_then(Value::as_str).unwrap_or("");
             let mut response = if principal != git_permissions::Principal::Anonymous {
                 json!({ "type": "error", "message": "connection is already authenticated" })
-            } else if !shared.auth_attempt_allowed() {
+            } else if !auth_rate.attempt_allowed() {
                 json!({ "type": "authenticated", "ok": false, "error": "too many failed authentication attempts; try again later" })
             } else if let Some(resolved) = resolve_principal(&shared, token) {
                 let role = if resolved.is_human() { "human" } else { "bot" };
                 principal = resolved;
                 json!({ "type": "authenticated", "ok": true, "role": role, "actor": principal.actor() })
             } else {
-                shared.note_auth_failure();
+                auth_rate.note_failure();
                 json!({ "type": "authenticated", "ok": false, "error": "invalid token" })
             };
             if let Some(id) = request.get("id") {
@@ -3840,6 +3821,28 @@ const AUTH_MAX_FAILURES: u32 = 10;
 struct AuthRate {
     window_start: Instant,
     failures: u32,
+}
+
+impl AuthRate {
+    fn new() -> Self {
+        Self { window_start: Instant::now(), failures: 0 }
+    }
+
+    fn attempt_allowed(&mut self) -> bool {
+        if self.window_start.elapsed() >= AUTH_WINDOW {
+            self.window_start = Instant::now();
+            self.failures = 0;
+        }
+        self.failures < AUTH_MAX_FAILURES
+    }
+
+    fn note_failure(&mut self) {
+        if self.window_start.elapsed() >= AUTH_WINDOW {
+            self.window_start = Instant::now();
+            self.failures = 0;
+        }
+        self.failures = self.failures.saturating_add(1);
+    }
 }
 
 struct GitGate {
@@ -4822,13 +4825,47 @@ fn dispatch_until_as(
                 Ok(root) => root,
                 Err(error) => return Some(error),
             };
+            let state_dir = shared.lock().opts.state_dir.clone();
+            let repo = git_permissions::canonical_repo(&git_support::repo_root(&root));
+            let approval_id = match git_permissions::authorize(
+                &state_dir,
+                principal,
+                &repo,
+                "file.write",
+                request.get("approvalId").and_then(Value::as_str),
+            ) {
+                Ok(approval_id) => approval_id,
+                Err(mut denial) => {
+                    if let Some(id) = request.get("id") {
+                        denial["id"] = id.clone();
+                    }
+                    return Some(denial);
+                }
+            };
             let relative = request.get("relativePath").and_then(Value::as_str).unwrap_or("");
             let contents = request.get("contents").and_then(Value::as_str).unwrap_or("");
             let revisions: Option<Vec<String>> = request
                 .get("ifRevisions")
                 .and_then(Value::as_array)
                 .map(|items| items.iter().filter_map(Value::as_str).map(str::to_string).collect());
-            workspace::write_file(&root, relative, contents, revisions.as_deref())
+            let mut result = workspace::write_file(&root, relative, contents, revisions.as_deref());
+            let ok = result.get("ok").and_then(Value::as_bool) != Some(false)
+                && !matches!(
+                    result.get("type").and_then(Value::as_str),
+                    Some("error") | Some("workspace_error")
+                )
+                && result.get("failure").is_none();
+            if let Err(error) = git_permissions::finish(
+                &state_dir,
+                principal,
+                &repo,
+                "file.write",
+                approval_id.as_deref(),
+                if ok { "ok" } else { "error" },
+            ) {
+                result["auditError"] = json!(error);
+            }
+            result
         }
         "terminal_attach" => {
             let thread_id = request.get("threadId").and_then(Value::as_str).unwrap_or("");
@@ -7175,11 +7212,15 @@ mod tests {
             std::env::set_var("HELMR_HOST_HUMAN_TOKEN", "human-env-secret");
             std::env::set_var("HELMR_HOST_BOT_TOKENS", "dori-bot=bot-env-secret");
             std::env::set_var("HELMR_T3_TOKEN", "shim-env-secret");
+            std::env::set_var("T3_TOKEN", "t3-env-secret");
+            std::env::set_var("T3_URL", "http://127.0.0.1:9");
         }
         scrub_host_token_env();
         assert!(std::env::var_os("HELMR_HOST_HUMAN_TOKEN").is_none());
         assert!(std::env::var_os("HELMR_HOST_BOT_TOKENS").is_none());
         assert!(std::env::var_os("HELMR_T3_TOKEN").is_none());
+        assert!(std::env::var_os("T3_TOKEN").is_none());
+        assert!(std::env::var_os("T3_URL").is_none());
         let output = if cfg!(windows) {
             Command::new("cmd").args(["/C", "set"]).output()
         } else {
@@ -7190,8 +7231,32 @@ mod tests {
         assert!(!text.contains("HELMR_HOST_HUMAN_TOKEN"), "child inherited human token");
         assert!(!text.contains("HELMR_HOST_BOT_TOKENS"), "child inherited bot token");
         assert!(!text.contains("HELMR_T3_TOKEN"), "child inherited shim adapter token");
+        assert!(!text.contains("T3_TOKEN"), "child inherited T3 token");
+        assert!(!text.contains("T3_URL"), "child inherited T3 url");
         assert!(!text.contains("human-env-secret"));
         assert!(!text.contains("bot-env-secret"));
         assert!(!text.contains("shim-env-secret"));
+        assert!(!text.contains("t3-env-secret"));
+    }
+
+    #[test]
+    fn bot_token_parsing_rejects_empty_human_and_anonymous_actors() {
+        for bad in ["", "=", "dori-bot=", "=token", "local-owner=token", "anonymous=token"] {
+            assert!(parse_bot_token(bad).is_err(), "{bad:?} must be rejected");
+        }
+        assert_eq!(
+            parse_bot_token("dori-bot=secret").unwrap(),
+            ("dori-bot".to_string(), "secret".to_string())
+        );
+        assert_eq!(
+            parse_bot_tokens("dori-bot=a, helper=b").unwrap(),
+            vec![
+                ("dori-bot".to_string(), "a".to_string()),
+                ("helper".to_string(), "b".to_string())
+            ]
+        );
+        assert!(parse_bot_tokens("").unwrap().is_empty());
+        assert!(parse_bot_tokens("dori-bot=a,local-owner=b").is_err());
+        assert!(parse_bot_tokens("dori-bot=a,anonymous=b").is_err());
     }
 }

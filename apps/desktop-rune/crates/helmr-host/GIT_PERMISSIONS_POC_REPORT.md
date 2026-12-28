@@ -24,9 +24,25 @@ Review rounds:
   host broadcasts could interleave with the shim auth reply, `HELMR_T3_TOKEN` leaked into
   the host/child environment, `workspace_error` operations were audited as `ok`, shim Git
   RPCs dropped `approvalId` and had no approval-grant route, and worktree cleanup was not
-  audited — fixed in this revision.
+  audited — fixed in `5e60971`.
+- PR #11 fifth gate at `5e60971` (BLOCK, 2 MEDIUM + 4 LOW, receipt
+  `C:/Users/USER/.dori/receipts/asdfqwerzxcc__Helmr_11@5e6097168484e17afc896d16e818f683ca48b76d.review.txt`):
+  `workspace_write_file` was an un-gated file mutator, host auth rate limiting was global
+  and could lock out the owner, grant rollback failure was swallowed, `T3_TOKEN`/`T3_URL`
+  were not scrubbed, token-validation/re-auth paths lacked tests, and the e2e claim was
+  unreproducible — fixed in this revision.
 
 ## Diff plan
+
+Fifth-round changes: `workspace_write_file` is gated under `file.write` (grant action
+`file_write`) with denial/approval/human audit like the git gate; authentication failure
+rate-limiting moved from host-wide state to each connection so a bad peer cannot lock out
+the owner; grant audit-failure rollback now surfaces `rollback_failed` if the rollback save
+fails and has success/failure tests; `T3_TOKEN` and `T3_URL` are scrubbed from the host and
+child env; bot-token parsing and already-authenticated rejection have tests; and the e2e
+driver is committed at `apps/desktop-rune/crates/helmr-host/scripts/poc_git_permissions_e2e.mjs`.
+
+Fourth-round changes retained:
 
 Fourth-round changes: the shim now authenticates by sending a normal `host.call`
 `authenticate` request after its host reader thread is running, so interleaved host events
@@ -62,10 +78,12 @@ one `{"type":"authenticate","token":"…"}` frame; the host resolves the token s
   `HELMR_HOST_BOT_TOKENS` (`actor=token,actor=token`).
 - Anything else stays `Anonymous`; request JSON `actor` fields are never read. A connection
   cannot re-authenticate or upgrade after its first successful authentication. Failed
-  authentication attempts are rate-limited to 10 per 60-second window.
+  authentication attempts are rate-limited per connection (10 per 60-second window) so a
+  bad peer cannot lock out the owner or shim on other connections.
 
 The host reads the token env vars into `Options` and removes `HELMR_HOST_HUMAN_TOKEN`,
-`HELMR_HOST_BOT_TOKENS`, and `HELMR_T3_TOKEN` from its own environment before spawning any
+`HELMR_HOST_BOT_TOKENS`, `HELMR_T3_TOKEN`, `T3_TOKEN`, and `T3_URL` from its own environment
+before spawning any
 child (OmO, Dori CLI, git, gh/glab, remote status) so agent/CLI children cannot inherit the
 human, bot, or shim adapter credentials. `helmr-main` also removes `HELMR_T3_TOKEN` from the
 host spawn environment. Tokens are never persisted in state or written to logs,
@@ -97,12 +115,14 @@ does not implement per-client bot principals.
 | `Bot(actor)` with `approvalId` | write | deny unless valid | grant must exist, be unconsumed, unexpired (10 min), and match actor + actual canonical execution repo + exact scope; consumed under the state lock before execution |
 | `Anonymous` or missing identity | write | deny | no approval can match `anonymous`; `approval_required`, no mutation |
 | `Human` only | `git_approval_grant` | allow | issues `git-appr-N` bound to grantee bot actor + canonical repo + action scope; bot/anonymous always `approval_requires_human` |
+| `Human` or approved `Bot` (`file_write` scope `file.write`) | `workspace_write_file` | deny for Bot/Anonymous | file writes in the workspace require a human connection or a one-time `file_write` grant; denials and writes audited as `file.write` |
 | `Human` only | worktree removal (`delete_thread` / `project_delete` when any target thread has a worktree) | deny for Bot/Anonymous | returns `approval_required`; human deletion cleans the worktree as before |
 
 Grantable actions map to scopes: `branch` → `repo.branch`, `commit` → `repo.commit`,
 `commit` + `featureBranch` → `repo.branch+commit`, `commit_push` → `repo.commit+push`,
 `commit_push` + `featureBranch` → `repo.branch+commit+push`, `push` → `repo.push`,
-`stage` → `repo.stage`, `unstage` → `repo.unstage`, `init` → `repo.init`.
+`stage` → `repo.stage`, `unstage` → `repo.unstage`, `init` → `repo.init`, `file_write` →
+`file.write`.
 
 Repository binding: both `git_gate` and `git_approval_grant` resolve the actual working
 directory with `git_support::workspace_cwd` and the actual repository with
@@ -136,7 +156,9 @@ file (`git-approvals.json.<pid>.<counter>.tmp`) with `sync_all` then renamed. `l
 (`state_unavailable` or `audit_unavailable`) and never execute git. A consumed approval is
 saved before the audit write; if the audit write then fails, the action is denied and the
 approval stays consumed (fail closed). If audit fails during `grant`, the just-created
-approval is rolled back. `finish` appends the post-action `ok`/`error` audit entry and
+approval is rolled back; if that rollback save also fails, the RPC returns
+`rollback_failed` with the approval id and a warning not to use it instead of claiming the
+approval was not granted. `finish` appends the post-action `ok`/`error` audit entry and
 surfaces failure as `auditError` on the response.
 
 ## Case results
@@ -167,17 +189,24 @@ CARGO_TARGET_DIR=.../helmr-dori-bot-permissions/target cargo +1.99.1-x86_64-pc-w
 
 ### Current verification (this tree)
 
-`cargo +1.99.1-x86_64-pc-windows-gnu test -p helmr-host` → `test result: ok. 194 passed;
-0 failed; 0 ignored` (21 git-permission tests + host env-scrub test + existing suite).
+`cargo +1.99.1-x86_64-pc-windows-gnu test -p helmr-host` → `test result: ok. 198 passed;
+0 failed; 0 ignored` (22 git-permission tests, rollback unit tests, host env-scrub and
+bot-token validation tests, and existing suite).
 
 New in this round:
 
 ```
-poc_failed_git_actions_audit_error_not_ok
-poc_worktree_cleanup_is_audited_for_denial_and_human_cleanup
-shim_authentication_tolerates_interleaved_event_before_reply
-shim_forwards_approval_ids_and_grant_route
+poc_workspace_write_file_requires_human_or_approval
+rollback_grant_success_removes_persisted_approval
+rollback_grant_failure_is_surfaced
+bot_token_parsing_rejects_empty_human_and_anonymous_actors
 ```
+
+Extended tests: `poc_auth_failures_are_rate_limited` now proves a bad peer on one
+connection does not lock out a valid owner on a new connection;
+`poc_tcp_connection_authentication_controls_principal` asserts a second `authenticate` on
+an authenticated connection is rejected; the host env-scrub test now covers `T3_TOKEN` and
+`T3_URL` as well as `HELMR_*`.
 
 Retained from earlier rounds: `host_credentials_are_removed_from_process_env_before_children_spawn`
 (now also asserts `HELMR_T3_TOKEN` absent), `poc_grant_binds_same_repo_for_subdirectory_workspace`,
@@ -211,31 +240,49 @@ Case status:
   token; shim refuses to start without adapter token; `/ws`/ticket/oauth auth flow passes;
   unauthenticated WS never reaches host.
 
-### End-to-end real host + shim flow (isolated repo/state, env tokens)
+### End-to-end real host + shim flow (committed driver, isolated repo/state, env tokens)
 
-Spawned built `helmr-host.exe` + `helmr-t3shim.exe` against an isolated repo and isolated
-state/dori-home; result **9 PASS, 0 FAIL, exit 0** (fourth-round checks):
+Reproducible driver: `apps/desktop-rune/crates/helmr-host/scripts/poc_git_permissions_e2e.mjs`
+(takes `HELMR_HOST_BIN` / `HELMR_SHIM_BIN`, defaulting to
+`apps/desktop-rune/target/debug/helmr-{host,t3shim}.exe`). Run after building both crates:
+
+```
+bun apps/desktop-rune/crates/helmr-host/scripts/poc_git_permissions_e2e.mjs
+```
+
+Latest run against the built binaries with isolated repo/state/dori-home: **10 PASS,
+0 FAIL, exit 0**:
 
 ```
 PASS bot/human principals authenticate
+PASS workspace_write_file denied for bot, allowed for human
 PASS failed stage audits as error
 PASS failed read audits as error
 PASS worktree cleanup denial and human cleanup audited
-PASS audit records workspace_error failures as error
+PASS audit records workspace_error failures and file writes
 PASS real shim grant route issues approval usable by bot over direct host
 PASS real shim grant route rejects invalid grantee
 PASS shim /ws without ticket rejected (401)
 PASS connection tokens never persist or appear in logs
 ```
 
-Isolated paths: `C:\Users\USER\.cache\dori-scratch\helmr-dori-bot-permissions\e2e5-*`;
-no live `~/.dori` read or written; scratch deleted before READY.
+Isolated paths: `$HOME/.cache/dori-scratch/helmr-dori-bot-permissions/e2e-*`; no live
+`~/.dori` read or written; scratch deleted before READY. This committed driver supersedes
+earlier uncommitted scratch e2e notes; PR-body numbers must be aligned to this run (the lead
+updates the PR body).
 
 ## Limits and notes
 
-- Gated surface: host Git RPCs, thread worktree branch creation, and worktree cleanup via
+- Gated surface (for Bot/Anonymous host-TCP callers): host Git RPCs, `workspace_write_file`
+  (scope `file.write`), thread worktree branch creation, and worktree cleanup via
   `delete_thread`/`project_delete` (non-human principals are refused; human performs cleanup),
-  with audit entries on cleanup denial and success. Terminals and direct `git` CLI
+  with audit entries on denial, success, and workspace_error failures. This is the
+  “default read-only” boundary for those operations; it is not a complete host-API sandbox.
+  Remaining ungated mutating RPCs include `update_settings` (runtime mode/model defaults),
+  `terminal_attach`/`terminal_write`/`terminal_resize`/`terminal_close` (terminal process
+  access), `send`/steer/follow-up/queue edits (start agent runs whose own tool permissions
+  apply), thread/project metadata and non-worktree deletion/fork/archive, attachment
+  upload/delete, and paired-device administration. Terminals and direct `git` CLI
   invocations inside a workspace are not gated (full permission system deferred).
 - Tokens are delivered to host/shim children through environment variables and scrubbed from
   the host before it spawns any child. Tokens are not on argv, not persisted, and not logged;
