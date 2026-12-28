@@ -1550,6 +1550,7 @@ fn poc_worktree_cleanup_is_audited_for_denial_and_human_cleanup() {
     )
     .unwrap();
     assert_eq!(bot_project_delete["reason"], "human_required", "{bot_project_delete}");
+    assert!(Path::new(&worktree_path).exists(), "denied deletes must keep the worktree");
     let human_delete = dispatch_as(
         &shared,
         &json!({"type": "delete_thread", "threadId": thread_id}),
@@ -1562,6 +1563,22 @@ fn poc_worktree_cleanup_is_audited_for_denial_and_human_cleanup() {
     let audit = audit_entries(&base.join("state"));
     let cleanup_entries: Vec<&Value> =
         audit.iter().filter(|e| e["action"] == "repo.worktree.remove").collect();
+    assert!(
+        cleanup_entries.iter().any(|e| e["actor"] == "dori-bot"
+            && e["result"] == "denied"
+            && e["reason"] == "human_required"),
+        "missing denial audit: {audit:?}"
+    );
+    assert!(
+        cleanup_entries
+            .iter()
+            .filter(|e| e["actor"] == "dori-bot"
+                && e["result"] == "denied"
+                && e["reason"] == "human_required")
+            .count()
+            >= 2,
+        "both delete_thread and project_delete denials must be audited: {audit:?}"
+    );
     assert!(
         cleanup_entries
             .iter()
@@ -1657,7 +1674,7 @@ fn poc_workspace_write_file_requires_human_or_approval() {
 }
 
 #[test]
-fn poc_read_audit_matches_repository_actually_read() {
+fn poc_bot_read_audit_matches_repository_actually_read() {
     let base = scratch_base("read-audit-repo");
     let root = init_repo(&base);
     let nested = init_named_repo(&root.join("nested"));
@@ -1686,6 +1703,21 @@ fn poc_read_audit_matches_repository_actually_read() {
     let root_path = status["local"]["workingTree"]["rootPath"].as_str().unwrap_or("");
     assert!(root_path.to_ascii_lowercase().ends_with("nested"), "{status}");
 
+    let bot_file = dispatch_as(
+        &shared,
+        &json!({
+            "type": "git_file_contents",
+            "threadId": thread_id,
+            "cwd": nested_cwd,
+            "newPath": "only-nested.txt",
+            "sourceKind": "unstaged"
+        }),
+        &bot("dori-bot"),
+    )
+    .unwrap();
+    assert_eq!(bot_file["denied"], true, "{bot_file}");
+    assert_eq!(bot_file["reason"], "human_required", "{bot_file}");
+
     let file = dispatch_as(
         &shared,
         &json!({
@@ -1707,7 +1739,11 @@ fn poc_read_audit_matches_repository_actually_read() {
             && e["action"] == "repo.read"
             && e["repo"] == nested_repo.as_str()
             && e["result"] == "ok"),
-        "read audit must match actually read nested repo: {audit:?}"
+        "bot status audit must match actually read nested repo: {audit:?}"
+    );
+    assert!(
+        !audit.iter().any(|e| e["actor"] == "local-owner" && e["action"] == "repo.read"),
+        "human reads must not be audited: {audit:?}"
     );
     let _ = fs::remove_dir_all(&base);
 }
@@ -2578,5 +2614,70 @@ fn poc_default_deny_allowlist_for_anonymous_and_bot() {
     let bot_refs =
         dispatch_as(&shared, &json!({"type": "git_list_refs", "cwd": cwd}), &bot).unwrap();
     assert!(!is_denied(&bot_refs), "{bot_refs}");
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn poc_bot_create_thread_cannot_read_existing_or_force_full_access() {
+    let base = scratch_base("bot-create-thread");
+    let repo = init_repo(&base);
+    let shared = poc_host(&repo, &base);
+    let human = Principal::Human;
+    let bot = bot("dori-bot");
+
+    let created = dispatch_as(
+        &shared,
+        &json!({"type": "create_thread", "threadId": "thr-existing", "title": "Secret Title"}),
+        &human,
+    )
+    .unwrap();
+    assert_eq!(created["thread"]["id"], "thr-existing", "{created}");
+
+    let bot_existing = dispatch_as(
+        &shared,
+        &json!({"type": "create_thread", "threadId": "thr-existing", "title": "Hijack"}),
+        &bot,
+    )
+    .unwrap();
+    assert_eq!(bot_existing["denied"], true, "{bot_existing}");
+    assert_eq!(bot_existing["reason"], "human_required", "{bot_existing}");
+    assert!(bot_existing.get("thread").is_none(), "{bot_existing}");
+    let human_existing = dispatch_as(
+        &shared,
+        &json!({"type": "create_thread", "threadId": "thr-existing", "title": "Again"}),
+        &human,
+    )
+    .unwrap();
+    assert_eq!(human_existing["type"], "thread", "{human_existing}");
+    assert_eq!(human_existing["thread"]["id"], "thr-existing", "{human_existing}");
+
+    let bot_full = dispatch_as(
+        &shared,
+        &json!({
+            "type": "create_thread",
+            "threadId": "thr-bot-full",
+            "title": "Full access",
+            "runtimeMode": "full-access"
+        }),
+        &bot,
+    )
+    .unwrap();
+    assert_eq!(bot_full["denied"], true, "{bot_full}");
+    assert_eq!(bot_full["reason"], "human_required", "{bot_full}");
+    assert!(!shared.lock().threads.iter().any(|thread| thread.id == "thr-bot-full"));
+
+    let bot_safe = dispatch_as(
+        &shared,
+        &json!({
+            "type": "create_thread",
+            "threadId": "thr-bot-safe",
+            "title": "Bot thread",
+            "runtimeMode": "approval-required"
+        }),
+        &bot,
+    )
+    .unwrap();
+    assert_eq!(bot_safe["type"], "thread", "{bot_safe}");
+    assert_eq!(bot_safe["thread"]["id"], "thr-bot-safe", "{bot_safe}");
     let _ = fs::remove_dir_all(&base);
 }

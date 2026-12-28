@@ -363,7 +363,7 @@ impl Thread {
 struct ClientSink {
     id: u64,
     tx: mpsc::Sender<String>,
-    authenticated: Arc<AtomicBool>,
+    human: Arc<AtomicBool>,
 }
 
 struct OmoProc {
@@ -501,9 +501,14 @@ fn copy_session_dir(
     Ok(())
 }
 
+fn log_field(raw: &str) -> String {
+    let clean: String = raw.chars().filter(|ch| !ch.is_control()).take(120).collect();
+    if clean.is_empty() { "-".to_string() } else { clean }
+}
+
 fn event_log_line(value: &Value, bytes: usize) -> String {
-    let kind = value.get("type").and_then(Value::as_str).unwrap_or("unknown");
-    let thread = value.get("threadId").and_then(Value::as_str).unwrap_or("-");
+    let kind = log_field(value.get("type").and_then(Value::as_str).unwrap_or("unknown"));
+    let thread = log_field(value.get("threadId").and_then(Value::as_str).unwrap_or("-"));
     format!("helmr-host: event type={kind} thread={thread} bytes={bytes}")
 }
 
@@ -2039,7 +2044,7 @@ impl Core {
         };
         eprintln!("{}", event_log_line(value, line.len()));
         self.clients.retain(|client| {
-            if !client.authenticated.load(Ordering::SeqCst) {
+            if !client.human.load(Ordering::SeqCst) {
                 return true;
             }
             client.tx.send(line.clone()).is_ok()
@@ -4074,16 +4079,12 @@ fn handle_client(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> 
     let mut writer = stream.try_clone()?;
     let (tx, rx) = mpsc::channel::<String>();
     let out: ClientOut = Arc::new(Mutex::new(Some(tx.clone())));
-    let authenticated = Arc::new(AtomicBool::new(false));
+    let human = Arc::new(AtomicBool::new(false));
     let client_id = {
         let mut core = shared.lock();
         let client_id = core.next_client_id;
         core.next_client_id += 1;
-        core.clients.push(ClientSink {
-            id: client_id,
-            tx: tx.clone(),
-            authenticated: Arc::clone(&authenticated),
-        });
+        core.clients.push(ClientSink { id: client_id, tx: tx.clone(), human: Arc::clone(&human) });
         client_id
     };
     let _ = tx.send(minimal_hello().to_string());
@@ -4126,9 +4127,12 @@ fn handle_client(shared: Arc<Shared>, stream: TcpStream) -> std::io::Result<()> 
             } else if !auth_rate.attempt_allowed() {
                 json!({ "type": "authenticated", "ok": false, "error": "too many failed authentication attempts; try again later" })
             } else if let Some(resolved) = resolve_principal(&shared, token) {
-                let role = if resolved.is_human() { "human" } else { "bot" };
+                let is_human = resolved.is_human();
+                let role = if is_human { "human" } else { "bot" };
                 principal = resolved;
-                authenticated.store(true, Ordering::SeqCst);
+                if is_human {
+                    human.store(true, Ordering::SeqCst);
+                }
                 json!({ "type": "authenticated", "ok": true, "role": role, "actor": principal.actor() })
             } else {
                 auth_rate.note_failure();
@@ -4570,11 +4574,6 @@ fn project_summary(project: &projects::Project) -> Value {
 }
 
 #[cfg(test)]
-fn dispatch(shared: &Arc<Shared>, request: &Value) -> Option<Value> {
-    dispatch_until_as(shared, request, &git_permissions::Principal::Anonymous, None)
-}
-
-#[cfg(test)]
 fn dispatch_as(
     shared: &Arc<Shared>,
     request: &Value,
@@ -4631,6 +4630,49 @@ fn error_response(request: &Value, message: String) -> Value {
     value
 }
 
+fn audit_worktree_denial(
+    core: &Core,
+    request: &Value,
+    kind: &str,
+    principal: &git_permissions::Principal,
+) {
+    let project_id = match kind {
+        "delete_thread" => {
+            let thread_id = request.get("threadId").and_then(Value::as_str).unwrap_or("");
+            let Some(index) = core.thread_index(thread_id) else { return };
+            let thread = &core.threads[index];
+            if thread.worktree_path.is_none() {
+                return;
+            }
+            thread.project_id.clone()
+        }
+        "project_delete" => {
+            let project_id = request.get("projectId").and_then(Value::as_str).unwrap_or("");
+            if !core.threads.iter().any(|thread| {
+                thread.project_id.as_deref() == Some(project_id) && thread.worktree_path.is_some()
+            }) {
+                return;
+            }
+            Some(project_id.to_string())
+        }
+        _ => return,
+    };
+    let project_root = core
+        .project_root_for(project_id.as_deref())
+        .map(|(root, _)| root)
+        .unwrap_or_else(|| core.default_project_root());
+    let repo = git_permissions::canonical_repo(&git_support::repo_root(&project_root));
+    let _ = git_permissions::record_audit(
+        &core.opts.state_dir,
+        principal.actor(),
+        "repo.worktree.remove",
+        &repo,
+        None,
+        "denied",
+        Some("human_required"),
+    );
+}
+
 fn dispatch_until_as(
     shared: &Arc<Shared>,
     request: &Value,
@@ -4643,6 +4685,10 @@ fn dispatch_until_as(
         return Some(error_response(request, "shutdown requires the local human owner".into()));
     }
     if !principal_allowed(kind, principal) {
+        if matches!(kind, "delete_thread" | "project_delete") {
+            let core = shared.lock();
+            audit_worktree_denial(&core, request, kind, principal);
+        }
         return Some(permission_denied_response(
             request,
             "human_required",
@@ -4854,6 +4900,14 @@ fn dispatch_until_as(
             let state_dir = shared.lock().opts.state_dir.clone();
             let mut core = shared.lock();
             if let Some(existing) = requested.as_ref().and_then(|id| core.thread_index(id)) {
+                if !principal.is_human() {
+                    return Some(permission_denied_response(
+                        request,
+                        "human_required",
+                        "create_thread with an existing threadId requires the local human owner"
+                            .into(),
+                    ));
+                }
                 let detail = core.thread_detail(existing);
                 return Some(json!({
                     "id": request.get("id").cloned().unwrap_or(Value::Null),
@@ -4882,6 +4936,14 @@ fn dispatch_until_as(
                     return Some(error_response(
                         request,
                         format!("unsupported runtimeMode: {mode}"),
+                    ));
+                }
+                if !principal.is_human() && mode == "full-access" {
+                    return Some(permission_denied_response(
+                        request,
+                        "human_required",
+                        "create_thread with runtimeMode full-access requires the local human owner"
+                            .into(),
                     ));
                 }
             }
@@ -7293,11 +7355,7 @@ mod tests {
         // A live thread event broadcasts only the changed parent group, never every root, and
         // carries no reply text: per-event payload does not grow with total Dori history.
         let (tx, rx) = mpsc::channel();
-        core.clients.push(ClientSink {
-            id: 999,
-            tx,
-            authenticated: Arc::new(AtomicBool::new(true)),
-        });
+        core.clients.push(ClientSink { id: 999, tx, human: Arc::new(AtomicBool::new(true)) });
         core.broadcast_dori_threads(&["msg-root".to_string()]);
         let line = rx.recv_timeout(Duration::from_secs(1)).expect("thread delta broadcast");
         let event: Value = serde_json::from_str(&line).unwrap();
@@ -8358,6 +8416,12 @@ mod tests {
         let anonymous_event =
             event_log_line(&json!({"type": "assistant_final", "text": "hidden"}), 42);
         assert_eq!(anonymous_event, "helmr-host: event type=assistant_final thread=- bytes=42");
+        let injected = event_log_line(
+            &json!({"type": "event\nforged", "threadId": "thr\r\nhelmr-host: forged"}),
+            7,
+        );
+        assert!(!injected.contains('\n') && !injected.contains('\r'), "{injected}");
+        assert!(injected.contains("thread=thrhelmr-host: forged"), "{injected}");
     }
 
     #[test]
@@ -8510,6 +8574,81 @@ mod tests {
             }
         }
         assert!(observed.contains("threads_changed"), "{observed}");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn bot_connection_receives_no_broadcasts_after_authentication() {
+        let base = std::env::temp_dir().join(format!(
+            "helmr-host-bot-broadcast-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let workspace = base.join("workspace");
+        std::fs::create_dir_all(&workspace).unwrap();
+        let mut opts = test_options("bot-broadcast");
+        opts.state_dir = base.join("state");
+        opts.cwd = workspace;
+        opts.no_seed_thread = true;
+        opts.human_token = Some("human-secret".into());
+        opts.bot_tokens = vec![("dori-bot".into(), "bot-secret".into())];
+        let shared = Arc::new(Shared::new(opts));
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = Arc::clone(&shared);
+        std::thread::spawn(move || serve(server, listener));
+
+        let stream = TcpStream::connect(addr).unwrap();
+        stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut writer = stream.try_clone().unwrap();
+        let mut reader = BufReader::new(stream);
+        let mut hello = String::new();
+        reader.read_line(&mut hello).unwrap();
+        assert_eq!(serde_json::from_str::<Value>(hello.trim()).unwrap()["type"], "hello");
+
+        let mut auth_line =
+            json!({"id": 1, "type": "authenticate", "token": "bot-secret"}).to_string();
+        auth_line.push('\n');
+        writer.write_all(auth_line.as_bytes()).unwrap();
+        writer.flush().unwrap();
+        loop {
+            let mut response = String::new();
+            reader.read_line(&mut response).unwrap();
+            let value: Value = serde_json::from_str(response.trim()).unwrap();
+            if value.get("id") == Some(&json!(1)) {
+                assert_eq!(value["ok"], true, "{value}");
+                assert_eq!(value["role"], "bot", "{value}");
+                break;
+            }
+        }
+
+        let created = dispatch_as(
+            &shared,
+            &json!({"type": "create_thread", "threadId": "thr-secret", "title": "TOP_SECRET_THREAD"}),
+            &git_permissions::Principal::Human,
+        )
+        .unwrap();
+        assert_eq!(created["type"], "thread", "{created}");
+        shared.lock().broadcast_event(
+            "thr-secret",
+            json!({"type": "user_message", "text": "TOP_SECRET_MESSAGE_BODY"}),
+        );
+
+        reader.get_ref().set_read_timeout(Some(Duration::from_millis(300))).unwrap();
+        let mut leaked = String::new();
+        let read = reader.read_line(&mut leaked);
+        assert!(read.is_err() || read.unwrap() == 0, "bot client received broadcast: {leaked:?}");
+        assert!(!leaked.contains("TOP_SECRET"), "{leaked}");
+
+        reader.get_ref().set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        let mut ping = json!({"id": 2, "type": "ping"}).to_string();
+        ping.push('\n');
+        writer.write_all(ping.as_bytes()).unwrap();
+        writer.flush().unwrap();
+        let mut pong = String::new();
+        reader.read_line(&mut pong).unwrap();
+        let value: Value = serde_json::from_str(pong.trim()).unwrap();
+        assert_eq!(value["type"], "pong", "{value}");
         let _ = std::fs::remove_dir_all(&base);
     }
 
