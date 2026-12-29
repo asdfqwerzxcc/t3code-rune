@@ -314,6 +314,9 @@ fn lock_outbox(state_dir: &Path) -> Option<OutboxLock> {
     }
 }
 
+/// Outbox invariant: compaction writes only the unconsumed tail to a temp file and
+/// atomically replaces the live outbox under an owned lock token; the active path is
+/// never renamed away and lock cleanup removes only the owner's matching token.
 fn compact_outbox_file(state_dir: &Path, path: &Path, consumed: u64) -> bool {
     let Some(_lock) = lock_outbox(state_dir) else {
         return false;
