@@ -77,12 +77,6 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
           persist-credentials: false
-      - uses: voidzero-dev/setup-vp@250f29ce396baf5e8f24498e17c0dfdebabc26eb # v1.15.0
-        with:
-          version: '1.9.0'
-          node-version: '26.15.1'
-          run-install: false
-          cache: false
       - name: Install Linux libraries and packaging tools
         if: matrix.target == 'linux-x64'
         run: |
@@ -114,7 +108,12 @@ jobs:
       - name: Select version and verify architecture
         run: |
           target="${{ matrix.target }}"
-          [[ "$(node -p process.arch)" == "${target##*-}" ]]
+          host_arch=$(uname -m)
+          case "$host_arch" in
+            x86_64|amd64) host_arch=x64 ;;
+            aarch64|arm64) host_arch=arm64 ;;
+          esac
+          [[ "$host_arch" == "${target##*-}" ]]
           version=0.1.0
           if [[ $GITHUB_REF == refs/tags/v* ]]; then version=${GITHUB_REF_NAME#v}; fi
           [[ $version =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9a-zA-Z.]+)?$ ]]
@@ -130,9 +129,9 @@ jobs:
           rustup toolchain install
           if [[ $TARGET_PLATFORM == win32 ]]; then
             rustup target add x86_64-pc-windows-msvc
-            cargo xwin build --release --locked --target x86_64-pc-windows-msvc
+            cargo xwin build --release --locked --workspace --target x86_64-pc-windows-msvc
           else
-            cargo build --release --locked
+            cargo build --release --locked --workspace
           fi
       - name: Check the Windows program
         if: matrix.target == 'windows-x64'
@@ -141,15 +140,6 @@ jobs:
           llvm-readobj --file-headers --coff-imports apps/desktop-rune/target/x86_64-pc-windows-msvc/release/t3code.exe > "$RUNNER_TEMP/program.txt"
           grep -q IMAGE_SUBSYSTEM_WINDOWS_GUI "$RUNNER_TEMP/program.txt"
           ! grep -iE 'Name: (vcruntime|msvcp|api-ms-win-crt)' "$RUNNER_TEMP/program.txt"
-      - name: Build pinned server
-        run: scripts/build-server.sh
-      - name: Verify the bundled server
-        if: matrix.target == 'linux-x64'
-        run: |
-          apps/desktop-rune/scripts/test-server.sh server/node -e '
-            const response = await fetch(process.env.T3_URL + "/.well-known/t3/environment")
-            if (!response.ok || (await response.json()).orchestrationProtocolVersion !== 2) process.exit(1)
-          '
       - name: Package
         if: runner.os != 'macOS' || !startsWith(github.ref, 'refs/tags/v') || github.event_name != 'push'
         run: scripts/package.sh

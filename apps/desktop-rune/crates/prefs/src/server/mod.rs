@@ -162,6 +162,13 @@ pub fn config<'a>(app: &'a App, environment: &str) -> Option<&'a Map<String, Val
     server(app, environment).filter(|server| server.loaded).map(|server| &server.config)
 }
 
+/// Whether any connected environment is the HelmR Rust host shim rather than T3's Node server.
+pub fn is_helmr(app: &App) -> bool {
+    app.environments
+        .keys()
+        .any(|id| config(app, id).is_some_and(|config| config.contains_key("helmrMachines")))
+}
+
 /// Whether a machine has a folder for threads without a project.
 pub fn has_scratch(app: &App, environment: &str) -> bool {
     config(app, environment)

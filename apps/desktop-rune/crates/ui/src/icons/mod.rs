@@ -25,6 +25,15 @@ static ANTIGRAVITY: LazyLock<Image> = LazyLock::new(|| {
     mark
 });
 
+/// The official OmO mark, used only for OmO sessions, provider rows, avatars and model rows.
+/// Source and license: `crates/helmr-ui/assets/OMO_ICON_SOURCE.md` and `omo-official-LICENSE.md`.
+static OMO_MARK: LazyLock<rune::Pixels> = LazyLock::new(|| {
+    match rune::image::svg_rgba(include_bytes!("../../../helmr-ui/assets/omo-icon-light.svg"), 96) {
+        Ok((width, height, rgba)) => rune::Pixels::from_rgba(width, height, rgba),
+        Err(_) => rune::Pixels::new(),
+    }
+});
+
 /// An interface icon: `icon(Icon::Check, 16.0).color(..)`. Without a colour it is white, which
 /// light themes hide.
 pub fn icon(icon: Icon, size: f32) -> El {
@@ -45,6 +54,9 @@ pub fn brand(app: &App, mark: Brand, size: f32) -> El {
 
 /// The mark of an agent by driver kind (`codex`, `claudeAgent`), or a robot for one without a mark.
 pub fn agent_icon(app: &App, driver: &str, size: f32) -> El {
+    if driver == "omo" {
+        return el().size(size, size).pixels_fit(&OMO_MARK, SurfaceFit::Fit).a11y_hidden();
+    }
     or_icon(app, agent_mark(driver), Icon::Bot, size)
 }
 

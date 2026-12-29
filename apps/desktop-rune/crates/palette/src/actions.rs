@@ -123,7 +123,9 @@ fn starting(app: &App, items: &mut Vec<Item>) {
                 .command("chat.newWithoutProject"),
         );
     }
-    if let Some(environment) = bot_machine(app) {
+    if !server::is_helmr(app)
+        && let Some(environment) = bot_machine(app)
+    {
         items.push(act(
             "new-bot",
             t("New bot"),
@@ -139,13 +141,15 @@ fn starting(app: &App, items: &mut Vec<Item>) {
     if palette(app).bots.values().any(|bots| !bots.list.is_empty()) {
         let terms = ["bot", "bots", "go to", "open"];
         items.push(page("go-to-bot", t("Go to bot..."), Icon::Bot, &terms, Page::Bots));
-        items.push(page(
-            "put-bot-on-desktop",
-            t("Put a bot on the desktop..."),
-            Icon::Monitor,
-            &["desktop", "pet", "bot", "overlay"],
-            Page::DesktopBots,
-        ));
+        if !server::is_helmr(app) {
+            items.push(page(
+                "put-bot-on-desktop",
+                t("Put a bot on the desktop..."),
+                Icon::Monitor,
+                &["desktop", "pet", "bot", "overlay"],
+                Page::DesktopBots,
+            ));
+        }
     }
 }
 
@@ -382,7 +386,9 @@ fn places(app: &App, items: &mut Vec<Item>) {
         client::update(app, tx, |settings| settings.boring_sidebar_enabled = !boring);
     }));
 
-    if !app.environments.is_empty() {
+    if app.environments.keys().any(|id| {
+        server::config(app, id).is_none_or(|config| !config.contains_key("helmrMachines"))
+    }) {
         let terms = [
             "pull requests",
             "prs",
@@ -410,14 +416,16 @@ fn places(app: &App, items: &mut Vec<Item>) {
     }
     let terms = ["mcp", "connector", "another app", "outside agents", "server address"];
     let title = t("Use T3 Code Rune in another app (MCP)");
-    items.push(act("use-in-another-app", title, Icon::Plug, &terms, |app, tx| {
-        if let Some(home) = crate::search::home_machine(app) {
-            t3_settings_connections::show_access(app, tx, &home);
-            t3_settings_general::open_setting(app, tx, "mcp-url");
-        } else {
-            app.emit(tx, Navigate(Route::Settings("connections")));
-        }
-    }));
+    if !server::is_helmr(app) {
+        items.push(act("use-in-another-app", title, Icon::Plug, &terms, |app, tx| {
+            if let Some(home) = crate::search::home_machine(app) {
+                t3_settings_connections::show_access(app, tx, &home);
+                t3_settings_general::open_setting(app, tx, "mcp-url");
+            } else {
+                app.emit(tx, Navigate(Route::Settings("connections")));
+            }
+        }));
+    }
     if app.environments.keys().any(|id| server::settings(app, id).workflows_enabled) {
         let terms = ["workflows", "workflow", "runs", "automation", "definitions", "schedule"];
         let to = Route::Page("workflows");
@@ -454,10 +462,12 @@ fn places(app: &App, items: &mut Vec<Item>) {
             if pinned { ("Unpin project", Icon::PinOff) } else { ("Pin project", Icon::Pin) };
         let (home, id) = (environment.clone(), project.id.clone());
         let terms = ["pin", "unpin", "project", "favorite"];
-        let pin = act("project-pin", t(title), icon, &terms, move |app, tx| {
-            pin_project(app, tx, &home, &id, !pinned);
-        });
-        items.push(pin.note(project.title.clone()));
+        if !server::is_helmr(app) {
+            let pin = act("project-pin", t(title), icon, &terms, move |app, tx| {
+                pin_project(app, tx, &home, &id, !pinned);
+            });
+            items.push(pin.note(project.title.clone()));
+        }
         let terms = [
             "name",
             "icon",

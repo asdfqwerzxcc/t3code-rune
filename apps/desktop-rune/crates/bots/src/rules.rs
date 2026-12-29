@@ -262,7 +262,17 @@ pub fn unread(bot: &Bot, thread: Option<&Thread>) -> usize {
 }
 
 pub fn unread_of(app: &App, at: &BotRef, bot: &Bot) -> usize {
-    unread(bot, app.get::<Store>().thread(&thread_of(at, bot)).map(|it| &**it))
+    let thread = app.get::<Store>().thread(&thread_of(at, bot));
+    unread_for(bot, thread.map(|it| &**it))
+}
+
+/// How many replies the user has not seen. The HelmR Dori adapter keeps that count from the
+/// host's persisted replies and read marker; other bots follow the T3 run rule above.
+pub fn unread_for(bot: &Bot, thread: Option<&Thread>) -> usize {
+    match bot.dori_status.as_ref() {
+        Some(dori) => dori.unread as usize,
+        None => unread(bot, thread),
+    }
 }
 
 /// Bots as the list shows them: who needs the user, has news, works, and then by last reply.
@@ -477,6 +487,62 @@ mod tests {
         assert_eq!(tool_step("MultiEdit", &none), Step::Editing);
         let wait = tool_step("t3_thread_wait", &json!({ "threadId": "a" }));
         assert_eq!(wait, Step::Waiting { name: None, thread: Some("a".into()) });
+    }
+
+    #[test]
+    fn helmr_dori_details_data_parses_real_lanes_and_loop_runs() {
+        use crate::model::{DoriActivity, DoriStatus};
+        let status: DoriStatus = serde_json::from_value(json!({
+            "available": true,
+            "lanesOpen": 1,
+            "lanesTotal": 2,
+            "sessions": [{
+                "id": "lane-a",
+                "title": "Lane A",
+                "status": "working",
+                "startedAt": "2026-12-28T10:00:00.000Z",
+                "lastActivityAt": "2026-12-28T11:00:00.000Z"
+            }],
+            "unread": 0
+        }))
+        .expect("real lane sessions parse");
+        assert_eq!(status.sessions.len(), 1);
+        assert_eq!(&*status.sessions[0].id, "lane-a");
+        assert_eq!(&*status.sessions[0].status, "working");
+        assert_eq!(status.sessions[0].started_at, Timestamp(1_798_452_000_000));
+        let activity: DoriActivity = serde_json::from_value(json!({
+            "id": "dori-loop-1",
+            "at": "2026-12-28T11:00:00.000Z",
+            "started": ["lane-a"],
+            "lanesOpen": 1,
+            "backlogOpen": 3,
+            "backlogDecide": 2,
+            "running": 0
+        }))
+        .expect("real loop runs parse");
+        assert_eq!(activity.started, vec!["lane-a".to_string()]);
+        assert_eq!(activity.backlog_decide, 2);
+    }
+
+    #[test]
+    fn helmr_dori_unread_comes_from_the_host_reply_count() {
+        let mut bot = crate::model::read::<Bot>(json!({
+            "doriStatus": {"available": true, "unread": 2}
+        }))
+        .expect("the Dori bot is readable");
+        let thread = Thread {
+            last_visited_at: Some(Timestamp(10)),
+            updated_at: Timestamp(40),
+            status: Status::Completed,
+            latest_run_id: Some("own".into()),
+            latest_run_completed_at: Some(Timestamp(35)),
+            ..Default::default()
+        };
+        assert_eq!(unread_for(&bot, Some(&thread)), 2, "Dori unread is the host reply count");
+        bot.dori_status = Some(crate::model::DoriStatus::default());
+        assert_eq!(unread_for(&bot, Some(&thread)), 0, "no unseen replies means no badge");
+        bot.dori_status = None;
+        assert_eq!(unread_for(&bot, Some(&thread)), 1, "other bots keep the T3 run rule");
     }
 
     #[test]

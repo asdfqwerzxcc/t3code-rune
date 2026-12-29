@@ -18,20 +18,34 @@ pub struct Cards {
     pub cards: Vec<Arc<Card>>,
     /// The last hour by card id, oldest first.
     pub history: HashMap<String, History>,
+    /// A remote-status source that fully describes the machine list.
+    pub remote_only: bool,
+    /// The source's own failure message, if the last read failed.
+    pub error: Option<String>,
 }
 
 /// The server sends everything first each time it is followed, so news before that is dropped.
 pub fn apply(state: &mut Option<Cards>, event: MachinesEvent) {
-    if let MachinesEvent::Cards { cards, history } = event {
+    if let MachinesEvent::Cards { cards, history, remote_only } = event {
         *state = Some(Cards {
             cards: cards.into_iter().map(Arc::new).collect(),
             history: history.into_iter().map(|(id, points)| (id, points.into())).collect(),
+            remote_only,
+            error: None,
         });
+        return;
+    }
+    if let MachinesEvent::Error { message } = event {
+        let state = state.get_or_insert_with(Cards::default);
+        state.remote_only = true;
+        state.cards.clear();
+        state.history.clear();
+        state.error = Some(message);
         return;
     }
     let Some(state) = state else { return };
     match event {
-        MachinesEvent::Cards { .. } => {}
+        MachinesEvent::Cards { .. } | MachinesEvent::Error { .. } => {}
         MachinesEvent::Removed { id } => {
             state.cards.retain(|card| card.id != id);
             state.history.remove(&id);
@@ -208,6 +222,11 @@ pub fn merge(sources: &[Source]) -> Vec<Entry> {
     let mut chosen: Vec<(String, Entry)> = Vec::new();
     for entry in ssh_entries(sources) {
         let name = hostname(&entry).unwrap_or_else(|| entry.key.clone());
+        let is_lan = entry.card.as_ref().is_some_and(|card| card.kind == CardKind::Lan);
+        if is_lan {
+            entries.push(entry);
+            continue;
+        }
         if names.contains(&name) {
             continue;
         }
@@ -224,12 +243,20 @@ pub fn merge(sources: &[Source]) -> Vec<Entry> {
 fn environment_entries(sources: &[Source]) -> Vec<Entry> {
     let mut entries: Vec<Entry> = Vec::new();
     let mut add = |entry: Entry, machines: Option<&Cards>| {
+        let local = machines.and_then(|it| it.cards.iter().find(|card| card.id == LOCAL)).cloned();
+        if machines.is_some_and(|cards| cards.remote_only) && local.is_none() {
+            return;
+        }
         if entries.iter().any(|known| known.environment == entry.environment) {
             return;
         }
-        let card = machines.and_then(|it| it.cards.iter().find(|card| card.id == LOCAL)).cloned();
+        let label = local
+            .as_ref()
+            .map(|card| card.label.clone())
+            .filter(|label| !label.trim().is_empty())
+            .unwrap_or(entry.label);
         let history = machines.and_then(|it| it.history.get(LOCAL)).cloned().unwrap_or_default();
-        entries.push(Entry { card, history, ..entry });
+        entries.push(Entry { label, card: local, history, ..entry });
     };
     let entry = |environment: &EnvironmentId, label: &str| Entry {
         key: format!("environment:{environment}"),
@@ -268,9 +295,16 @@ fn ssh_entries(sources: &[Source]) -> Vec<Entry> {
     let mut entries = Vec::new();
     let mut collect = |status: Entry, machines: Option<&Cards>| {
         let cards = machines.into_iter().flat_map(|it| it.cards.iter().map(move |card| (it, card)));
-        for (machines, card) in cards.filter(|(_, card)| card.kind == CardKind::Ssh) {
+        for (machines, card) in cards.filter(|(_, card)| {
+            matches!(card.kind, CardKind::Ssh | CardKind::Remote | CardKind::Lan)
+        }) {
+            let prefix = match card.kind {
+                CardKind::Remote => "remote",
+                CardKind::Lan => "lan",
+                _ => "ssh",
+            };
             entries.push(Entry {
-                key: format!("ssh:{}:{}", status.environment, card.id),
+                key: format!("{prefix}:{}:{}", status.environment, card.id),
                 label: card.label.clone(),
                 error: card.error.clone(),
                 card: Some(card.clone()),

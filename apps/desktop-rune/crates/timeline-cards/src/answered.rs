@@ -1,13 +1,14 @@
 //! Requests that were answered, task lists, notices, and kinds this build does not know.
 
-use rune::{Cx, El, col, el, row, text};
-use serde_json::Value;
+use rune::{Color, Cx, El, Tx, col, el, row, text};
+use serde_json::{Map, Value};
 use t3_core::{App, ThreadRef};
 use t3_prefs::t;
 use t3_store::{
-    ApprovalRequest, DynamicTool, Item, NotificationItem, PlanStep, Question, Status, SystemNotice,
-    TodoList, UserInputRequest,
+    ApprovalRequest, Attachment, DynamicTool, Item, NotificationItem, PlanStep, Question,
+    QuestionOption, QuestionShot, Status, SystemNotice, TodoList, UserInputRequest,
 };
+use t3_timeline_user::{Media, Source, open_media, thumbnail};
 use t3_ui::{Icon, font, icon, text_button};
 
 use crate::line::{self, Line};
@@ -74,8 +75,7 @@ impl<'a> Answers<'a> {
 
     fn of(&self, question: &Question) -> Vec<String> {
         let label = |value: &str| {
-            let picked =
-                question.options.iter().find(|option| option.value.as_deref() == Some(value));
+            let picked = question.options.iter().find(|option| option_key(option) == value);
             picked.map_or(value, |option| &option.label).to_owned()
         };
         let given = match &self.answers[&*question.id] {
@@ -83,11 +83,21 @@ impl<'a> Answers<'a> {
             Value::String(one) if !one.trim().is_empty() => vec![label(one)],
             Value::Bool(yes) => vec![yes.to_string()],
             Value::Number(number) => vec![number.to_string()],
+            // A review answer: { version, picked, none, comment, notes }.
+            Value::Object(map) if map.contains_key("picked") => map
+                .get("picked")
+                .and_then(Value::as_array)
+                .map(|items| items.iter().filter_map(Value::as_str).map(label).collect())
+                .unwrap_or_default(),
             _ => Vec::new(),
         };
         let files = self.files[&*question.id].as_array().into_iter().flatten();
         let files: Vec<&str> = files.filter_map(|file| file["name"].as_str()).collect();
         if files.is_empty() { given } else { given.into_iter().chain([files.join(", ")]).collect() }
+    }
+
+    fn review(&self, question: &Question) -> Option<&Map<String, Value>> {
+        self.answers[&*question.id].as_object().filter(|map| map.contains_key("picked"))
     }
 }
 
@@ -99,7 +109,13 @@ pub(crate) fn questions(
 ) -> El {
     let c = &app.colors;
     let answers = request.question_answer.as_ref().map(Answers::new);
-    let label = if answers.is_some() { "Answered questions" } else { "Input requested" };
+    let review = request.questions.iter().any(Question::is_review);
+    let label = match (answers.is_some(), review) {
+        (true, true) => "Design review \u{b7} answered",
+        (false, true) => "Design review \u{b7} closed",
+        (true, false) => "Answered questions",
+        (false, false) => "Input requested",
+    };
     let label = t(app, label, &[]);
     let given: Vec<Vec<String>> = request
         .questions
@@ -125,9 +141,16 @@ pub(crate) fn questions(
             .child(text(t(app, "answered by", &[])).font(font::SMALL).color(c.text_faint))
             .child(lifecycle::thread_link(app, &item.id, thread, by))
     });
-    let mark = line::mark(app, Icon::MessageCircleQuestion);
+    let mark = line::mark(app, if review { Icon::Star } else { Icon::MessageCircleQuestion });
     let line = Line::new(format!("questions-{}", item.id), mark, words, label).end_opt(by);
     line.detail(app, || {
+        if review {
+            let entries = request
+                .questions
+                .iter()
+                .map(|question| review_question(app, thread, question, answers.as_ref()));
+            return col().w_full().gap(14.0).children(entries);
+        }
         let entries = request.questions.iter().zip(given).map(|(question, given)| {
             let answer = match (given.is_empty(), answers.is_some()) {
                 (false, _) => Some(given.join(", ")),
@@ -143,6 +166,241 @@ pub(crate) fn questions(
         col().w_full().gap(10.0).children(entries)
     })
     .build(app)
+}
+
+fn chip_label(app: &App, label: String, ink: Color) -> El {
+    let _ = app;
+    row()
+        .px(6.0)
+        .py(1.0)
+        .radius(6.0)
+        .fill(ink.alpha(0.14))
+        .child(text(label).font(font::SMALL).color(ink))
+}
+
+/// A submitted design review, read-only: what was picked, the comments, and the version that was
+/// answered. Nothing here can be edited. The shot thumbnails still open the image viewer.
+fn review_question(
+    app: &App,
+    thread: &ThreadRef,
+    question: &Question,
+    answers: Option<&Answers>,
+) -> El {
+    let c = &app.colors;
+    let answer = answers.and_then(|answers| answers.review(question));
+    let picked: Vec<&str> = answer
+        .and_then(|map| map.get("picked"))
+        .and_then(Value::as_array)
+        .map(|items| items.iter().filter_map(Value::as_str).collect())
+        .unwrap_or_default();
+    let none = answer.and_then(|map| map.get("none")).and_then(Value::as_bool) == Some(true);
+    let comment = review_comment(question, answer);
+    let notes = review_notes(question, answer);
+    let mut meta = row().key("meta").gap(6.0).items_center();
+    if let Some(version) = question.version.as_deref() {
+        meta = meta.child(chip_label(app, version.to_string(), c.text_muted));
+    }
+    if answers.is_some() {
+        meta = meta.child(chip_label(app, t(app, "Read-only", &[]), c.text_muted));
+    }
+    let mut out = col()
+        .key(format!("review-{}", question.id))
+        .w_full()
+        .gap(8.0)
+        .child(line::prose(question.question.clone(), c.text_muted))
+        .child(meta);
+    for (index, option) in question.options.iter().enumerate() {
+        let key = option_key(option);
+        let on = picked.contains(&key);
+        let mut title = row().key("title").w_full().gap(6.0).items_center().child(
+            text(&option.label)
+                .font(font::BODY_MEDIUM)
+                .color(if on { c.text_strong } else { c.text })
+                .wrap(),
+        );
+        if on {
+            title = title.child(icon(Icon::Check, 14.0).color(c.success));
+        }
+        if option.recommended == Some(true) {
+            title = title.child(chip_label(app, t(app, "Recommended", &[]), c.attention));
+        }
+        if !option.pickable() {
+            title = title.child(chip_label(app, t(app, "Reference", &[]), c.text_muted));
+        }
+        let detail = Some(option.description.trim())
+            .filter(|text| !text.is_empty() && *text != option.label.trim());
+        let note = review_note(notes, key, &picked, none);
+        let shots = read_shots(app, thread, question, option);
+        let mut entry = col()
+            .key(format!("review-option-{index}"))
+            .w_full()
+            .gap(4.0)
+            .padding(8.0)
+            .radius(8.0)
+            .fill(if on { c.accent_soft() } else { Color::TRANSPARENT })
+            .child(title);
+        if let Some(detail) = detail {
+            entry = entry.child(text(detail).font(font::ROW).color(c.text_muted).wrap());
+        }
+        if let Some(shots) = shots {
+            entry = entry.child(shots);
+        }
+        if let Some(note) = note {
+            entry = entry.child(
+                row()
+                    .key("note")
+                    .w_full()
+                    .gap(6.0)
+                    .child(text(t(app, "Comment:", &[])).font(font::SMALL).color(c.text_faint))
+                    .child(text(note).font(font::ROW).color(c.text).wrap()),
+            );
+        }
+        out = out.child(entry);
+    }
+    if none {
+        out = out.child(text(t(app, "None of these", &[])).font(font::ROW).color(c.text_muted));
+    }
+    if let Some(comment) = comment {
+        out = out.child(
+            row()
+                .key("comment")
+                .w_full()
+                .gap(6.0)
+                .child(text(t(app, "Comment:", &[])).font(font::SMALL).color(c.text_faint))
+                .child(text(comment).font(font::ROW).color(c.text).wrap()),
+        );
+    }
+    out
+}
+
+/// The canonical answer value of an option: an explicit provider value stays exact, while a
+/// label-only option uses its trimmed label, matching the client and shim validator.
+fn option_key(option: &QuestionOption) -> &str {
+    option.value.as_deref().unwrap_or(option.label.trim())
+}
+
+fn review_comment<'a>(
+    question: &Question,
+    answer: Option<&'a Map<String, Value>>,
+) -> Option<&'a str> {
+    if question.allow_custom_answer == Some(false) {
+        return None;
+    }
+    answer
+        .and_then(|map| map.get("comment"))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+fn review_notes<'a>(
+    question: &Question,
+    answer: Option<&'a Map<String, Value>>,
+) -> Option<&'a Map<String, Value>> {
+    if question.allow_custom_answer == Some(false) {
+        return None;
+    }
+    answer.and_then(|map| map.get("notes")).and_then(Value::as_object)
+}
+
+/// A per-choice comment is shown only on a choice that was actually picked, and never beside
+/// "None of these"./
+fn review_note<'a>(
+    notes: Option<&'a Map<String, Value>>,
+    key: &str,
+    picked: &[&str],
+    none: bool,
+) -> Option<&'a str> {
+    if none || !picked.contains(&key) {
+        return None;
+    }
+    notes
+        .and_then(|notes| notes.get(key))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|text| !text.is_empty())
+}
+
+fn read_shots(
+    app: &App,
+    thread: &ThreadRef,
+    question: &Question,
+    option: &QuestionOption,
+) -> Option<El> {
+    if option.shots.is_empty() {
+        return None;
+    }
+    let c = &app.colors;
+    let prefix = format!("{}-{}", question.id, option.value.as_deref().unwrap_or(&option.label));
+    let mut media: Vec<Media> = Vec::new();
+    let mut groups: Vec<(String, Vec<(usize, QuestionShot, Media)>)> = Vec::new();
+    for shot in &option.shots {
+        let Some(item) = read_shot_media(thread, &prefix, shot) else { continue };
+        let index = media.len();
+        media.push(item.clone());
+        let group = shot.group.to_string();
+        match groups.iter_mut().find(|(name, _)| *name == group) {
+            Some((_, list)) => list.push((index, shot.clone(), item)),
+            None => groups.push((group, vec![(index, shot.clone(), item)])),
+        }
+    }
+    if media.is_empty() {
+        return None;
+    }
+    let groups: Vec<El> = groups
+        .into_iter()
+        .map(|(group, items)| {
+            let thumbs: Vec<El> = items
+                .into_iter()
+                .map(|(index, shot, item)| {
+                    let all = media.clone();
+                    let thread = thread.clone();
+                    let thumb = thumbnail(app, &item, [108.0, 68.0], 6.0).on_press(
+                        move |app: &mut App, tx: &mut Tx| {
+                            open_media(app, tx, all.clone(), index, Some(thread.clone()));
+                        },
+                    );
+                    col().key(format!("shot-{}", shot.id)).gap(2.0).items_center().child(thumb)
+                })
+                .collect();
+            col()
+                .key(format!("shot-group-{group}"))
+                .gap(3.0)
+                .child(text(group).font(font::SMALL).color(c.text_faint))
+                .child(row().gap(6.0).items_start().children(thumbs))
+        })
+        .collect();
+    Some(col().key("shots").w_full().gap(6.0).children(groups))
+}
+
+fn read_shot_media(thread: &ThreadRef, prefix: &str, shot: &QuestionShot) -> Option<Media> {
+    let name = if shot.label.trim().is_empty() { shot.id.to_string() } else { shot.label.clone() };
+    let accessible = shot
+        .alt
+        .as_deref()
+        .map(str::trim)
+        .filter(|alt| !alt.is_empty())
+        .or_else(|| (!shot.label.trim().is_empty()).then_some(shot.label.trim()))
+        .or_else(|| shot.caption.as_deref().map(str::trim).filter(|caption| !caption.is_empty()))
+        .unwrap_or(name.as_str())
+        .to_string();
+    let source = if let Some(id) = shot.attachment_id.clone() {
+        let file = Attachment {
+            kind: "image".into(),
+            id,
+            name: format!("{name}.png"),
+            mime_type: "image/png".into(),
+            size_bytes: 0,
+            full_size_bytes: None,
+            source: None,
+        };
+        Source::attachment(&thread.environment, &file)
+    } else if let Some(url) = shot.url.as_deref() {
+        Source::url(url)
+    } else {
+        return None;
+    };
+    Some(Media::image(format!("{prefix}-{}", shot.id), source, name).alt(accessible))
 }
 
 pub(crate) fn approval(app: &App, item: &Item, request: &ApprovalRequest) -> El {
@@ -327,5 +585,60 @@ mod tests {
         let old = json!({ "a": "50 MB" });
         assert_eq!(Answers::new(&old).of(&question("a")), ["50 MB"]);
         assert!(Answers::new(&old).of(&question("c")).is_empty());
+    }
+
+    #[test]
+    fn a_review_answer_keeps_its_picks_notes_and_version() {
+        let question: Question = serde_json::from_value(json!({
+            "id": "design", "question": "Compare designs", "version": "v2", "multiSelect": true,
+            "options": [
+                { "label": "A. Auto", "value": "A" },
+                { "label": "B. One picker", "value": "B" },
+            ],
+        }))
+        .unwrap();
+        assert!(question.is_review());
+        let answer = json!({ "answers": { "design": {
+            "version": "v2", "picked": ["B"], "none": false,
+            "comment": "Calmer", "notes": { "B": "Use one button" }
+        } } });
+        let answers = Answers::new(&answer);
+        assert_eq!(answers.of(&question), ["B. One picker"]);
+        let review = answers.review(&question).expect("a review answer");
+        assert_eq!(review["version"], "v2");
+        assert_eq!(review["notes"]["B"], "Use one button");
+    }
+
+    #[test]
+    fn a_review_answer_shows_notes_only_on_picked_choices() {
+        let answer = json!({ "A": "Keep A", "B": "Use B" });
+        let notes = answer.as_object();
+        assert_eq!(review_note(notes, "B", &["B"], false), Some("Use B"));
+        assert_eq!(review_note(notes, "A", &["B"], false), None, "A was not picked");
+        assert_eq!(review_note(notes, "B", &["B"], true), None, "None hides comments");
+        assert_eq!(review_note(notes, "B", &[], false), None, "no pick, no comment");
+    }
+
+    #[test]
+    fn label_only_values_are_trimmed_and_custom_answers_respect_the_card() {
+        let padded = QuestionOption { label: " A ".into(), ..Default::default() };
+        assert_eq!(option_key(&padded), "A");
+        let explicit =
+            QuestionOption { label: " A ".into(), value: Some(" A ".into()), ..Default::default() };
+        assert_eq!(option_key(&explicit), " A ", "explicit provider values stay exact");
+        let question: Question = serde_json::from_value(json!({
+            "id": "design", "question": "Which?", "version": "v2", "multiSelect": true,
+            "allowCustomAnswer": false, "options": [{ "label": " A " }],
+        }))
+        .unwrap();
+        let answer = json!({ "answers": { "design": {
+            "version": "v2", "picked": ["A"], "none": false,
+            "comment": "hidden", "notes": { "A": "hidden" }
+        } } });
+        let answers = Answers::new(&answer);
+        assert_eq!(answers.of(&question), [" A "], "the canonical pick finds its option label");
+        let review = answers.review(&question);
+        assert_eq!(review_comment(&question, review), None);
+        assert_eq!(review_notes(&question, review), None);
     }
 }

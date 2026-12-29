@@ -240,7 +240,8 @@ fn body(app: &App, thread: &ThreadRef, panel: &Panel, target: &Target, width: f3
     };
     let loading = || {
         let words = match &target.scope {
-            Scope::Uncommitted => "Loading uncommitted changes...",
+            Scope::Uncommitted => "Loading unstaged changes...",
+            Scope::Staged => "Loading staged changes...",
             Scope::Commit(_) => "Loading commit...",
             Scope::Branch => "Loading changes...",
             _ => "Loading checkpoint diff...",

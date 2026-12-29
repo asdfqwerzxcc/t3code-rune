@@ -2,21 +2,27 @@
 #
 # Environment:
 #   BINARY    release build of `t3code`, made with T3CODE_VERSION=$VERSION set
-#   SERVER    folder with `apps/server/dist/bin.mjs` and its node_modules, `node` (node.exe on
-#             Windows) and optionally `resource-monitor/t3-resource-monitor`
+#   HOST      release build of `helmr-host` (default: sibling of BINARY)
+#   SHIM      release build of `helmr-t3shim` (default: sibling of BINARY)
 #   VERSION   1.2.3, or 1.2.3-nightly.20261225.1
 #   ARCH      x64 or arm64
 #   OUT       output folder
 #   T3CODE_DESKTOP_UPDATE_REPOSITORY   owner/repo to update from. Without it updates stay off.
 #
+# No Node runtime or T3 Node server is staged. HelmR's Rust host and shim go beside `t3code`.
 
 set -euo pipefail
 
-: "${BINARY:?}" "${SERVER:?}" "${VERSION:?}" "${ARCH:?}" "${OUT:?}"
+: "${BINARY:?}" "${VERSION:?}" "${ARCH:?}" "${OUT:?}"
+case "$BINARY" in *.exe) exe=.exe ;; *) exe= ;; esac
+HOST=${HOST:-$(dirname "$BINARY")/helmr-host$exe}
+SHIM=${SHIM:-$(dirname "$BINARY")/helmr-t3shim$exe}
+export HOST SHIM
 [[ $VERSION =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.]+)?$ ]] || { echo "bad VERSION" >&2; exit 1; }
 [[ $ARCH == x64 || $ARCH == arm64 ]] || { echo "ARCH is x64 or arm64" >&2; exit 1; }
 [[ -f $BINARY ]] || { echo "no program at $BINARY" >&2; exit 1; }
-[[ -f $SERVER/apps/server/dist/bin.mjs ]] || { echo "no server in $SERVER" >&2; exit 1; }
+[[ -f $HOST ]] || { echo "no HelmR host at $HOST" >&2; exit 1; }
+[[ -f $SHIM ]] || { echo "no HelmR shim at $SHIM" >&2; exit 1; }
 
 ROOT=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
 mkdir -p "$OUT"
@@ -28,7 +34,6 @@ WINDOWS_ICON=$ROOT/assets/icon.ico
 # stage_resources <folder> [package type]: what the app looks for beside its program.
 stage_resources() {
   mkdir -p "$1"
-  cp -R "$SERVER/." "$1/"
   cp "$ROOT/LICENSE" "$1/LICENSE"
   # The app reads this to know which package can replace it.
   if [[ -n ${2:-} ]]; then printf '%s\n' "$2" > "$1/package-type"; fi

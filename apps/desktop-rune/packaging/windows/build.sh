@@ -7,6 +7,8 @@ HERE=$ROOT/apps/desktop-rune/packaging/windows
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
 cp "$BINARY" "$WORK/t3code.exe"
+cp "$HOST" "$WORK/helmr-host.exe"
+cp "$SHIM" "$WORK/helmr-t3shim.exe"
 cp "$WINDOWS_ICON" "$WORK/icon.ico"
 stage_resources "$WORK/resources" nsis
 

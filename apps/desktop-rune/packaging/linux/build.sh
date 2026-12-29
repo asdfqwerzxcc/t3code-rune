@@ -15,6 +15,8 @@ trap 'rm -rf "$WORK"' EXIT
 stage() {
   local lib=$1/usr/lib/$PACKAGE size
   install -Dm755 "$BINARY" "$lib/t3code"
+  install -Dm755 "$HOST" "$lib/helmr-host"
+  install -Dm755 "$SHIM" "$lib/helmr-t3shim"
   stage_resources "$lib/resources" "${2:-}"
   mkdir -p "$1/usr/bin"
   ln -s "../lib/$PACKAGE/t3code" "$1/usr/bin/$PACKAGE"

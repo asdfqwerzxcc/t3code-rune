@@ -99,6 +99,22 @@ pub fn find(id: &str) -> Option<&'static Section> {
     listed.chain(DETAILS.iter().map(|(section, _)| section)).find(|section| section.id == id)
 }
 
+/// Pages HelmR mode can honestly back with the real Rust host and local prefs. Everything else
+/// has controls that would only write settings the host does not implement.
+pub fn helmr_allowed(id: &str) -> bool {
+    matches!(
+        canonical(id),
+        "general"
+            | "appearance"
+            | "chat"
+            | "diffs"
+            | "providers"
+            | "threads"
+            | "projects"
+            | "archived"
+    )
+}
+
 /// The sidebar entry that stays selected while `id` is open.
 pub fn parent(id: &str) -> Option<&'static Section> {
     let id = canonical(id);

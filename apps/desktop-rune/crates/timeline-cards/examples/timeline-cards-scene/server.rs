@@ -39,6 +39,8 @@ pub fn files() -> String {
 }
 
 fn serve(mut socket: WebSocket<TcpStream>) -> Result<(), tungstenite::Error> {
+    let mut review_answer: Option<Value> = None;
+    let mut review_subs: Vec<Value> = Vec::new();
     loop {
         let Message::Text(text) = socket.read()? else { continue };
         let request: Value = serde_json::from_str(&text).unwrap_or_default();
@@ -51,6 +53,46 @@ fn serve(mut socket: WebSocket<TcpStream>) -> Result<(), tungstenite::Error> {
         let (id, method) = (&request["id"], request["tag"].as_str().unwrap_or_default());
         if std::env::var_os("TRACE").is_some() {
             eprintln!("{method} {}", request["payload"]);
+        }
+        if crate::scene() == "review-flow" {
+            let payload = &request["payload"];
+            if method == "orchestration.subscribeThread" && payload["threadId"] == "crew" {
+                review_subs.push(id.clone());
+                let snapshot = json!([{
+                    "kind": "snapshot", "snapshotSequence": 1,
+                    "projection": crate::data::review_flow(t3_store::Timestamp::now(), review_answer.as_ref())
+                }]);
+                socket.send(Message::text(
+                    json!({ "_tag": "Chunk", "requestId": id, "values": snapshot }).to_string(),
+                ))?;
+                continue;
+            }
+            if method == "orchestration.dispatchCommand"
+                && payload["type"] == "runtime-request.respond"
+                && payload["requestId"] == "review"
+            {
+                eprintln!("REVIEW submit {payload}");
+                let reply = if review_answer.is_some() {
+                    eprintln!("REVIEW refused duplicate");
+                    json!({ "_tag": "Exit", "requestId": id, "exit": { "_tag": "Failure", "cause": [
+                        { "_tag": "Fail", "error": { "message": "this review card was already submitted" } }] } })
+                } else {
+                    review_answer = Some(payload["answers"]["design"].clone());
+                    for sub in &review_subs {
+                        let snapshot = json!([{
+                            "kind": "snapshot", "snapshotSequence": 2,
+                            "projection": crate::data::review_flow(t3_store::Timestamp::now(), review_answer.as_ref())
+                        }]);
+                        let _ = socket.send(Message::text(
+                            json!({ "_tag": "Chunk", "requestId": sub, "values": snapshot })
+                                .to_string(),
+                        ));
+                    }
+                    json!({ "_tag": "Exit", "requestId": id, "exit": { "_tag": "Success", "value": { "sequence": 2 } } })
+                };
+                socket.send(Message::text(reply.to_string()))?;
+                continue;
+            }
         }
         let follows = method.to_lowercase().contains("subscribe");
         let values = crate::data::answer(method, &request["payload"]);

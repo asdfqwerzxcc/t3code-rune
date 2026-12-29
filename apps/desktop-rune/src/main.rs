@@ -9,30 +9,42 @@ use t3_prefs::t;
 use t3_ui::motion;
 
 fn main() {
+    if let Err(error) = t3_helmr::launch() {
+        eprintln!("helmr: {error}");
+        std::process::exit(1);
+    }
     let spec = AppSpec {
         min_size: Some((840.0, 620.0)),
         families: (t3_ui::font::SANS, t3_ui::font::CODE),
         on_key: Some(t3_desktop::keep_from_menu),
-        ..AppSpec::new("T3 Code Rune", (1100.0, 780.0), App::default, view)
+        ..AppSpec::new("Helmr", (1100.0, 780.0), App::default, view)
     };
-    let app = t3_desktop::configure(rune::App::new(spec)).on_key_capture(
-        |app: &mut App, key: &KeyEvent, tx: &mut Tx| {
+    let app = rune::App::new(spec);
+    // Headless snapshots and scripted captures keep the solid fill; only the real window asks
+    // Windows for the Mica backdrop behind the translucent HelmR sidebar.
+    let app = if rune::is_headless() {
+        app
+    } else {
+        app.transparent(true).window_backdrop(rune::WindowBackdrop::Mica)
+    };
+    let app =
+        t3_desktop::configure(app).on_key_capture(|app: &mut App, key: &KeyEvent, tx: &mut Tx| {
             (!t3_palette::is_open(app) && t3_wrapped::on_key(app, key, tx))
                 || app.on_key.is_some_and(|f| f(app, key, tx))
-        },
-    );
+        });
     let app = app.on_quit_request(t3_file_preview::before_quit);
     let app = t3_popout::configure(app.on_ime(t3_terminal::on_ime));
     let app = t3_native::configure(t3_notify::configure(app));
     let handle = app.handle();
-    app.init(move || {
+    let app = app.init(move || {
         let mut app = App::default();
         app.handle = Some(handle);
         register(&mut app);
         connect(&mut app);
         app
-    })
-    .run();
+    });
+    let app = app.on_quit_cleanup(std::time::Duration::from_secs(4), t3_helmr::shutdown);
+    app.run();
 }
 
 /// Each feature comes after the ones it builds on. Later overlays draw above earlier ones.
@@ -139,12 +151,54 @@ fn window(app: &App, cx: &mut Cx<App>) -> El {
         Route::Settings(_) => el(),
     }
     .transition(change);
-    let mut window = row().w_full().h_full().fill(app.colors.canvas);
-    if app.window().is_none() && !matches!(app.route, Route::Page("welcome" | "pair")) {
+    let glass = t3_sidebar::glass_surface(app, cx);
+    if std::env::var_os("HELMR_GLASS_DEBUG").is_some() {
+        use std::sync::Mutex;
+        static LAST: Mutex<Option<String>> = Mutex::new(None);
+        let state = format!(
+            "helmr={} backdrop={:?} focused={} reduced={} glass={glass}",
+            t3_prefs::server::is_helmr(app),
+            cx.window_backdrop(),
+            cx.window_focused(),
+            cx.system_reduced_transparency()
+        );
+        let mut last = LAST.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        if last.as_deref() != Some(state.as_str()) {
+            eprintln!("helmr-glass: {state}");
+            *last = Some(state);
+        }
+    }
+    let root_fill = if glass { rune::Color::TRANSPARENT } else { app.colors.canvas };
+    let sidebar_shown =
+        app.window().is_none() && !matches!(app.route, Route::Page("welcome" | "pair"));
+    let mut window = row().w_full().h_full().fill(root_fill);
+    if sidebar_shown {
         window = window.child(slot(Slot::Sidebar, cx));
     }
-    let window = window.child(col().key("main").grow(1.0).min_w(0.0).h_full().child(main));
+    let corners = main_radius(sidebar_shown, t3_sidebar_chrome::is_open(app));
+    let window = window.child(main_panel(app.colors.canvas, glass, corners, main));
     app.compose(el().w_full().h_full().child(window), cx)
+}
+
+/// Radius of the main panel's top-left corner where it meets the translucent sidebar.
+/// Matches ds-v4's `--v4-radius-panel` role (`--v4-p-radius-14`).
+const MAIN_PANEL_RADIUS: f32 = 14.0;
+
+/// The main panel rounds its top-left corner only while the sidebar's pane sits beside it.
+fn main_radius(sidebar_shown: bool, sidebar_open: bool) -> Option<[f32; 4]> {
+    (sidebar_shown && sidebar_open).then_some([MAIN_PANEL_RADIUS, 0.0, 0.0, 0.0])
+}
+
+/// The main column beside the sidebar. In glass mode it carries the opaque canvas fill over the
+/// Mica backdrop; the solid fallback leaves the window root to fill the canvas.
+fn main_panel(canvas: rune::Color, glass: bool, corners: Option<[f32; 4]>, content: El) -> El {
+    let fill = if glass { canvas } else { rune::Color::TRANSPARENT };
+    let panel = col().key("main").grow(1.0).min_w(0.0).h_full().fill(fill);
+    let panel = match corners {
+        Some(corners) => panel.corners(corners).clip_corners(corners),
+        None => panel,
+    };
+    panel.child(content)
 }
 
 /// Settings or usage over the page.
@@ -193,4 +247,55 @@ fn thread(app: &App, cx: &mut Cx<App>) -> El {
         None => column,
     };
     row().w_full().h_full().child(column).child(slot(Slot::RightPanel, cx))
+}
+
+#[cfg(test)]
+mod tests {
+    use rune::{Color, el};
+
+    use super::{MAIN_PANEL_RADIUS, main_panel, main_radius};
+
+    fn corners() -> [f32; 4] {
+        [MAIN_PANEL_RADIUS, 0.0, 0.0, 0.0]
+    }
+
+    #[test]
+    fn main_panel_rounds_only_its_top_left_corner_while_the_sidebar_is_open() {
+        assert_eq!(MAIN_PANEL_RADIUS, 14.0);
+        assert_eq!(main_radius(true, true), Some(corners()));
+        let canvas = Color::BLACK;
+        let panel = main_panel(canvas, true, main_radius(true, true), el().key("content"));
+        assert_eq!(panel.key_ref(), Some("main"));
+        assert_eq!(panel.vis.radii(), corners());
+        assert_eq!(panel.vis.cold.clip_corners, Some(corners()));
+        assert_eq!(panel.vis.fill, canvas);
+        assert_eq!(panel.children.len(), 1);
+        assert_eq!(panel.children[0].key_ref(), Some("content"));
+    }
+
+    #[test]
+    fn main_panel_stays_square_without_an_open_sidebar_on_screen() {
+        for (sidebar_shown, sidebar_open) in [(true, false), (false, true), (false, false)] {
+            assert_eq!(
+                main_radius(sidebar_shown, sidebar_open),
+                None,
+                "shown={sidebar_shown} open={sidebar_open}"
+            );
+        }
+        let panel = main_panel(Color::BLACK, true, main_radius(false, true), el());
+        assert_eq!(panel.vis.radii(), [0.0; 4]);
+        assert_eq!(panel.vis.cold.clip_corners, None);
+    }
+
+    #[test]
+    fn main_panel_radius_keeps_glass_and_solid_fallback_fills() {
+        let canvas = Color::BLACK;
+        let glass = main_panel(canvas, true, main_radius(true, true), el());
+        assert_eq!(glass.vis.fill, canvas);
+        assert_eq!(glass.vis.radii(), corners());
+        let solid = main_panel(canvas, false, main_radius(true, true), el());
+        assert_eq!(solid.vis.fill, Color::TRANSPARENT);
+        assert_eq!(solid.vis.radii(), corners());
+        assert_eq!(solid.vis.cold.clip_corners, Some(corners()));
+    }
 }

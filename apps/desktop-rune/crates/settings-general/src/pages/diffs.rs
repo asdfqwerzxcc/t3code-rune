@@ -54,5 +54,9 @@ pub fn view(app: &App, _cx: &mut Cx<App>) -> El {
             field!(pull_request_links_open_in_app),
         ),
     ];
-    page([section(app, "Diffs", diffs), section(app, "Pull requests", pull_requests)])
+    let mut sections = vec![section(app, "Diffs", diffs)];
+    if !t3_prefs::server::is_helmr(app) {
+        sections.push(section(app, "Pull requests", pull_requests));
+    }
+    page(sections)
 }

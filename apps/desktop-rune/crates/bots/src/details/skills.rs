@@ -3,7 +3,7 @@
 use rune::{El, Tx, col, el, row, text};
 use serde_json::json;
 use t3_core::App;
-use t3_prefs::{Arg, t, t_in};
+use t3_prefs::{Arg, server, t, t_in};
 use t3_ui::{Button, ButtonKind, ButtonSize, Confirm, Icon, confirm, font, icon, open_link};
 
 use super::{Part, details, listed, opens, read_part, row_actions, row_button, set_saving, small};
@@ -12,6 +12,39 @@ use crate::model::{Bot, Skill};
 use crate::{composer, events};
 
 pub fn view(app: &App, at: &BotRef, bot: &Bot) -> El {
+    if server::is_helmr(app) {
+        // Dori's skill files are read-only here; no teach/delete controls that the adapter cannot do.
+        let c = &app.colors;
+        return listed(app, Part::Skills, &details(app).skills, |skills| {
+            if skills.is_empty() {
+                return small(app, t(app, "No skills yet", &[]));
+            }
+            col().w_full().gap(6.0).children(skills.iter().map(|skill| {
+                let name =
+                    text(skill.name.clone()).font(font::SMALL_MEDIUM).color(c.text).truncate();
+                let about = (!skill.description.trim().is_empty()).then(|| {
+                    text(skill.description.clone())
+                        .font(font::SMALL)
+                        .color(c.text_muted)
+                        .wrap()
+                        .max_lines(2)
+                        .pl(20.0)
+                });
+                col()
+                    .key(format!("skill-{}", skill.name))
+                    .w_full()
+                    .gap(1.0)
+                    .child(
+                        row()
+                            .gap(6.0)
+                            .items_center()
+                            .child(icon(Icon::Box, 14.0).color(c.text_muted))
+                            .child(name.grow(1.0).shrink()),
+                    )
+                    .children(about)
+            }))
+        });
+    }
     listed(app, Part::Skills, &details(app).skills, |skills| {
         if skills.is_empty() {
             return none(app);

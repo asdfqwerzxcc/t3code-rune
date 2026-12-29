@@ -1,0 +1,128 @@
+=== Round 2 failing-first: host reissue/normalization, deletion cleanup, cancel without cardVersion against 3eba728 ===
+test tests::a_reissued_review_card_uses_the_new_version_and_persists_normalized_questions ... FAILED
+
+failures:
+
+---- tests::a_reissued_review_card_uses_the_new_version_and_persists_normalized_questions stdout ----
+helmr-host: created local device identity [redacted]
+helmr-host: event {"type":"event","threadId":"thr-1","event":{"type":"dialog","dialogId":"dialog-review","method":"question","title":"Design review","message":null,"options":[],"requestId":null,"toolCallId":null,"questions":[{"id":"design","header":"Design review","question":"Pick a design","version":"v2","multi_select":true,"allow_custom_answer":true,"options":[{"label":"A. Auto","value":"A","recommended":true,"shots":[{"id":"a-shot","group":"Desktop","label":"A desktop","attachment_id":"att-raw-a"}]},"B. One picker",{"label":"D. Reference","value":"D","reference":true}]}],"placeholder":null,"prefill":null,"secret":null,"permissionRequest":null}}
+helmr-host: event {"type":"event","threadId":"thr-1","event":{"type":"dialog","dialogId":"dialog-review","method":"question","title":"Design review","message":null,"options":[],"requestId":null,"toolCallId":null,"questions":[{"id":"design","header":"Design review","question":"Pick a design","version":"v3","multi_select":true,"allow_custom_answer":true,"options":[{"label":"A. Auto","value":"A","recommended":true,"shots":[{"id":"a-shot","group":"Desktop","label":"A desktop","attachment_id":"att-raw-a"}]},"B. One picker",{"label":"D. Reference","value":"D","reference":true}]}],"placeholder":null,"prefill":null,"secret":null,"permissionRequest":null}}
+
+thread 'tests::a_reissued_review_card_uses_the_new_version_and_persists_normalized_questions' (16980) panicked at crates\helmr-host\src\main.rs:5819:9:
+assertion `left == right` failed: one pending dialog for the reissued card
+  left: 2
+ right: 1
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::a_reissued_review_card_uses_the_new_version_and_persists_normalized_questions
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 75 filtered out; finished in 0.13s
+
+error: test failed, to rerun pass `-p helmr-host --bin helmr-host`
+---
+running 1 test
+test tests::deleting_threads_forgets_review_history_and_reuse_starts_empty ... FAILED
+
+failures:
+
+---- tests::deleting_threads_forgets_review_history_and_reuse_starts_empty stdout ----
+helmr-host: created local device identity [redacted]
+helmr-host: event {"type":"event","threadId":"thr-reuse","event":{"type":"dialog","dialogId":"dialog-reuse","method":"question","title":"Design review","message":null,"options":[],"requestId":null,"toolCallId":null,"questions":[{"id":"design","header":"Design","question":"Pick","version":"v2","multiSelect":true,"options":[{"label":"A","value":"A"}]}],"placeholder":null,"prefill":null,"secret":null,"permissionRequest":null}}
+helmr-host: event {"type":"event","threadId":"thr-reuse","event":{"type":"dialog_closed","dialogId":"dialog-reuse"}}
+helmr-host: event {"type":"threads_changed","threads":[]}
+
+thread 'tests::deleting_threads_forgets_review_history_and_reuse_starts_empty' (10144) panicked at crates\helmr-host\src\main.rs:5917:9:
+delete_thread forgets the review
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::deleting_threads_forgets_review_history_and_reuse_starts_empty
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 75 filtered out; finished in 0.13s
+
+error: test failed, to rerun pass `-p helmr-host --bin helmr-host`
+---
+     Running unittests src\main.rs (<target-repo>/apps/desktop-rune/target\debug\build\helmr-host/4b54522d51247001\out\helmr_host-4b54522d51247001.exe)
+
+running 1 test
+test tests::failing_first_cancel_without_card_version ... FAILED
+
+failures:
+
+---- tests::failing_first_cancel_without_card_version stdout ----
+helmr-host: created local device identity [redacted]
+helmr-host: event {"type":"event","threadId":"thr-ff","event":{"type":"dialog","dialogId":"dialog-ff","method":"question","title":"Design review","message":null,"options":[],"requestId":null,"toolCallId":null,"questions":[{"id":"design","header":"Design","question":"Pick","version":"v2","multiSelect":true,"options":[{"label":"A","value":"A"}]}],"placeholder":null,"prefill":null,"secret":null,"permissionRequest":null}}
+
+thread 'tests::failing_first_cancel_without_card_version' (10008) panicked at crates\helmr-host\src\main.rs:5986:9:
+a cancellation without cardVersion must close: Err("stale review card: this card is at version v2, but the answer was written for an older version")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::failing_first_cancel_without_card_version
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 75 filtered out; finished in 0.13s
+
+error: test failed, to rerun pass `-p helmr-host --bin helmr-host`
+
+=== Round 2 failing-first: shim hydrate existing pending item against 3eba728 ===
+   Compiling helmr-t3shim v0.1.0 (<worktree>\apps\desktop-rune\crates\helmr-t3shim)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.28s
+     Running unittests src\main.rs (<target-repo>/apps/desktop-rune/target\debug\build\helmr-t3shim/807b69d0deee4c5d\out\helmr_t3shim-807b69d0deee4c5d.exe)
+
+running 1 test
+test tests::hydrating_review_history_completes_an_existing_pending_item ... FAILED
+
+failures:
+
+---- tests::hydrating_review_history_completes_an_existing_pending_item stdout ----
+
+thread 'tests::hydrating_review_history_completes_an_existing_pending_item' (4140) panicked at crates\helmr-t3shim\src\main.rs:8629:9:
+assertion `left == right` failed
+  left: "pending"
+ right: "completed"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::hydrating_review_history_completes_an_existing_pending_item
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 32 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p helmr-t3shim --bin helmr-t3shim`
+
+=== Round 2 failing-first: single-select review auto-submit against 3eba728 ===
+     Running unittests src\lib.rs (<target-repo>/apps/desktop-rune/target\debug\build\t3-requests/ccd6717a29d9b54f\out\t3_requests-ccd6717a29d9b54f.exe)
+
+running 1 test
+test answer::tests::a_single_select_review_choice_waits_for_submit ... FAILED
+
+failures:
+
+---- answer::tests::a_single_select_review_choice_waits_for_submit stdout ----
+
+thread 'answer::tests::a_single_select_review_choice_waits_for_submit' (30456) panicked at crates\requests\src\answer.rs:641:9:
+clicking a review option never auto-submits
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    answer::tests::a_single_select_review_choice_waits_for_submit
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 27 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p t3-requests --lib`
+---
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 1.61s
+     Running tests\review.rs (<target-repo>/apps/desktop-rune/target\debug\build\t3-requests/55cb6391fb375483\out\review-55cb6391fb375483.exe)
+
+running 1 test
+test a_single_select_review_option_does_not_auto_submit ... ok
+
+test result: ok. 1 passed; 0 failed; 0 ignored; 0 measured; 6 filtered out; finished in 0.31s
+
+
+

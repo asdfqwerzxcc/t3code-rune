@@ -430,6 +430,58 @@ pub(crate) fn retire(app: &mut App, tx: &mut Tx, environment: &EnvironmentId) {
     }
 }
 
+/// Applies a server's current `defaultThreadEnvMode` to drafts whose person has not chosen a
+/// workspace explicitly. This makes the persisted setting apply even to a home draft created
+/// before the server snapshot arrived, and immediately after the setting changes.
+pub(crate) fn apply_server_defaults(app: &mut App, tx: &mut Tx, environment: &EnvironmentId) {
+    let targets: Vec<(ThreadRef, Id)> = app
+        .try_get::<Branches>()
+        .map(|branches| {
+            branches
+                .drafts
+                .iter()
+                .filter(|(thread, draft)| thread.environment == *environment && !draft.explicit)
+                .map(|(thread, draft)| (thread.clone(), draft.project.clone()))
+                .collect()
+        })
+        .unwrap_or_default();
+    for (thread, project) in targets {
+        let known = app.get::<Store>().project(environment, &project).cloned();
+        let configured = server::project_settings(app, environment, &project);
+        let overridden = server::settings(app, environment)
+            .project_settings_overrides
+            .get(&*project)
+            .is_some_and(|own| own.contains_key("defaultThreadEnvMode"));
+        let own = known.as_ref().and_then(|project| project.default_thread_env_mode.clone());
+        let mode = match (own.as_deref(), overridden) {
+            (Some("worktree"), false) => Mode::Worktree,
+            (Some(_), false) => Mode::Local,
+            _ => match configured.default_thread_env_mode {
+                Some(server::ThreadEnvMode::Worktree) => Mode::Worktree,
+                _ => Mode::Local,
+            },
+        };
+        let Some(draft) = app.get::<Branches>().drafts.get(&thread) else { continue };
+        if draft.mode == mode {
+            continue;
+        }
+        let from_origin = mode == Mode::Worktree && configured.new_worktrees_start_from_origin;
+        edit(app, &thread, |draft| {
+            draft.mode = mode;
+            draft.start_from_origin = from_origin;
+            if mode == Mode::Worktree {
+                draft.worktree_path = None;
+            }
+        });
+        if let Some(known) = known {
+            let root = known.workspace_root.clone();
+            checkout::ensure(app, environment, &root, "");
+            checkout::apply_default_base(app, environment, &root);
+        }
+        tx.animated();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -470,7 +470,10 @@ fn build(app: &App, thread: &ThreadRef, trigger: &Trigger) -> (Vec<Item>, String
                 let none = "Pull requests are not available for this project.";
                 return (Vec::new(), t(app, none, &[]));
             };
-            let linked = pulls::linked(app.get::<Store>().thread(thread).map(|t| &**t));
+            let linked = {
+                let store = app.get::<Store>();
+                pulls::linked(Some(store), store.thread(thread).map(|t| &**t))
+            };
             let items = items::pull_requests(menu.pulls.matches(&linked), &repository.name);
             let note = if menu.pulls.is_pending() {
                 t(app, "Finding pull request...", &[])

@@ -12,7 +12,7 @@ use t3_ui::{Button, ButtonSize, Icon, Menu, MenuItem, font, icon, text_button};
 
 use crate::head::{FileHead, file_head, viewed_mark};
 use crate::model::{Diffs, Entry, Patch, Picture};
-use crate::scope::{self, Query};
+use crate::scope::{self, Query, Scope};
 use crate::{editors, load, paths, picture, viewed};
 
 pub const MENU: &str = "diff-file-menu";
@@ -173,6 +173,22 @@ pub fn menu(app: &App, thread: &ThreadRef, menu: Menu) -> Menu {
     };
     let Some(entry) = panel.entry(file) else { return menu };
     let (full, path) = (absolute(app, thread, entry), entry.path.clone());
+    let staged_action = match panel.asked.as_ref() {
+        Some(Query::Git { cwd, scope: Scope::Uncommitted, .. }) => Some((cwd.clone(), true)),
+        Some(Query::Git { cwd, scope: Scope::Staged, .. }) => Some((cwd.clone(), false)),
+        _ => None,
+    };
+    let menu = if let Some((cwd, stage)) = staged_action {
+        let owner = thread.clone();
+        let path = entry.path.clone();
+        let label = if stage { "Stage file" } else { "Unstage file" };
+        let key = if stage { "diff-stage-file" } else { "diff-unstage-file" };
+        menu.item(MenuItem::new(t(app, label, &[])).key(key).on_select(move |app, tx| {
+            load::set_staged(app, tx, &owner, cwd.clone(), path.clone(), stage)
+        }))
+    } else {
+        menu
+    };
     let menu = if entry.status == FileStatus::Deleted {
         menu
     } else {

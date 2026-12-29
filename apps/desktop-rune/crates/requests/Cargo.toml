@@ -14,9 +14,11 @@ ureq = { version = "3", features = ["json"] }
 t3-core = { path = "../core" }
 t3-cloud = { path = "../cloud" }
 t3-store = { path = "../store" }
+t3-timeline-user = { path = "../timeline-user" }
 t3-ui = { path = "../ui" }
 t3-prefs = { path = "../prefs" }
 
 [dev-dependencies]
 t3-rpc = { path = "../rpc" }
+t3-settings-appearance = { path = "../settings-appearance" }
 tungstenite = "0.30"

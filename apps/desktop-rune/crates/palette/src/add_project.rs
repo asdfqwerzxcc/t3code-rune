@@ -115,11 +115,13 @@ pub fn sources(app: &App, environment: &EnvironmentId) -> Group {
     let terms = ["browse", "directory", "path", "disk"];
     let note = "Browse a folder on disk";
     add("source:folder", "Local folder", note, Icon::Folder, &terms, page, first);
-    let page = Page::Repository(environment.clone(), Source::Url);
-    let terms = ["clone", "remote", "repository", "repo", "https", "ssh"];
-    let note = "Clone from a remote URL";
-    add("source:url", "Git URL", note, Icon::Link, &terms, page, String::new());
-    items.extend(clone::sources(app, environment));
+    if !server::is_helmr(app) {
+        let page = Page::Repository(environment.clone(), Source::Url);
+        let terms = ["clone", "remote", "repository", "repo", "https", "ssh"];
+        let note = "Clone from a remote URL";
+        add("source:url", "Git URL", note, Icon::Link, &terms, page, String::new());
+        items.extend(clone::sources(app, environment));
+    }
     Group::new("sources", t("Sources"), items)
 }
 

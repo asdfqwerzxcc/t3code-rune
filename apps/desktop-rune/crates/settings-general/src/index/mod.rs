@@ -104,11 +104,20 @@ pub fn title(app: &App, id: &str) -> String {
 
 impl Entry {
     pub fn label(&self, app: &App) -> String {
+        if self.id == "open-shortcut" && t3_prefs::server::is_helmr(app) {
+            return t(app, "Shortcut to open HelmR", &[]);
+        }
         match self.id.strip_prefix("keybinding-") {
             Some(command) => keys::command_label(app, command),
             None => t(app, self.title, &[]),
         }
     }
+}
+
+/// General settings whose row is hidden in HelmR mode: hosts join requests, telemetry and usage
+/// display preferences have no row the Rust host can back.
+fn hidden_in_helmr(id: &str) -> bool {
+    matches!(id, "host-request-notifications" | "telemetry" | "usage-limits-show-used")
 }
 
 fn has_secrets(app: &App) -> bool {
@@ -121,6 +130,9 @@ fn has_secrets(app: &App) -> bool {
 
 /// Whether some server lets a page do anything.
 pub fn has_section(app: &App, id: &str) -> bool {
+    if t3_prefs::server::is_helmr(app) && !crate::sections::helmr_allowed(id) {
+        return false;
+    }
     match id {
         "secrets" => has_secrets(app),
         "pet" => app
@@ -199,9 +211,11 @@ fn available(app: &App) -> u32 {
 /// The same settings as the settings window, for the command palette's fuzzy search.
 pub fn available_settings(app: &App) -> impl Iterator<Item = (&'static Entry, &'static str)> {
     let have = available(app);
+    let helmr = t3_prefs::server::is_helmr(app);
     ENTRIES
         .iter()
         .filter(move |entry| entry.needs & !have == 0)
+        .filter(move |entry| !(helmr && hidden_in_helmr(entry.id)))
         .filter_map(|entry| Some((entry, sections::find(entry.section)?.label)))
 }
 
@@ -267,7 +281,12 @@ fn rank(fields: &[String], query: &str, titles: &[&str]) -> Option<u8> {
 /// Settings matching `query`, best first, in English and in the app's language.
 pub fn search(app: &App, query: &str) -> Vec<&'static Entry> {
     let translated = t3_prefs::client::settings(app).language != "en";
-    search_with(query, available(app), |source| translated.then(|| t(app, source, &[])))
+    let mut found =
+        search_with(query, available(app), |source| translated.then(|| t(app, source, &[])));
+    if t3_prefs::server::is_helmr(app) {
+        found.retain(|entry| has_section(app, entry.section) && !hidden_in_helmr(entry.id));
+    }
+    found
 }
 
 fn search_with(

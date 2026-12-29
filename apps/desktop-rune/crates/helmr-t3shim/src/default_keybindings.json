@@ -1,0 +1,1630 @@
+[
+  {
+    "command": "sidebar.toggle",
+    "shortcut": {
+      "key": "b",
+      "modKey": true
+    }
+  },
+  {
+    "command": "workspace.focusNext",
+    "shortcut": {
+      "key": "f6"
+    }
+  },
+  {
+    "command": "workspace.focusPrevious",
+    "shortcut": {
+      "key": "f6",
+      "shiftKey": true
+    }
+  },
+  {
+    "command": "workspace.focusNext",
+    "shortcut": {
+      "key": "f6",
+      "modKey": true
+    }
+  },
+  {
+    "command": "workspace.focusPrevious",
+    "shortcut": {
+      "key": "f6",
+      "modKey": true,
+      "shiftKey": true
+    }
+  },
+  {
+    "command": "navigation.back",
+    "shortcut": {
+      "key": "[",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "not",
+      "node": {
+        "type": "identifier",
+        "name": "terminalFocus"
+      }
+    }
+  },
+  {
+    "command": "navigation.forward",
+    "shortcut": {
+      "key": "]",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "not",
+      "node": {
+        "type": "identifier",
+        "name": "terminalFocus"
+      }
+    }
+  },
+  {
+    "command": "terminal.toggle",
+    "shortcut": {
+      "key": "j",
+      "modKey": true
+    }
+  },
+  {
+    "command": "rightPanel.toggle",
+    "shortcut": {
+      "key": "b",
+      "modKey": true,
+      "altKey": true
+    }
+  },
+  {
+    "command": "rightPanel.toggleMaximized",
+    "shortcut": {
+      "key": "e",
+      "modKey": true,
+      "altKey": true
+    }
+  },
+  {
+    "command": "threadPanel.toggle",
+    "shortcut": {
+      "key": "b",
+      "modKey": true,
+      "shiftKey": true
+    },
+    "whenAst": {
+      "type": "not",
+      "node": {
+        "type": "identifier",
+        "name": "terminalFocus"
+      }
+    }
+  },
+  {
+    "command": "rightPanel.new",
+    "shortcut": {
+      "key": "t",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "and",
+      "left": {
+        "type": "identifier",
+        "name": "rightPanelOpen"
+      },
+      "right": {
+        "type": "not",
+        "node": {
+          "type": "identifier",
+          "name": "terminalFocus"
+        }
+      }
+    }
+  },
+  {
+    "command": "terminal.split",
+    "shortcut": {
+      "key": "d",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "identifier",
+      "name": "terminalFocus"
+    }
+  },
+  {
+    "command": "terminal.splitVertical",
+    "shortcut": {
+      "key": "d",
+      "modKey": true,
+      "shiftKey": true
+    },
+    "whenAst": {
+      "type": "identifier",
+      "name": "terminalFocus"
+    }
+  },
+  {
+    "command": "composer.dictation",
+    "shortcut": {
+      "key": "d",
+      "modKey": true,
+      "shiftKey": true
+    },
+    "whenAst": {
+      "type": "not",
+      "node": {
+        "type": "identifier",
+        "name": "terminalFocus"
+      }
+    }
+  },
+  {
+    "command": "composer.attach",
+    "shortcut": {
+      "key": "u",
+      "modKey": true,
+      "shiftKey": true
+    },
+    "whenAst": {
+      "type": "not",
+      "node": {
+        "type": "identifier",
+        "name": "terminalFocus"
+      }
+    }
+  },
+  {
+    "command": "terminal.new",
+    "shortcut": {
+      "key": "n",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "identifier",
+      "name": "terminalFocus"
+    }
+  },
+  {
+    "command": "terminal.close",
+    "shortcut": {
+      "key": "w",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "identifier",
+      "name": "terminalFocus"
+    }
+  },
+  {
+    "command": "terminal.previous",
+    "shortcut": {
+      "key": "[",
+      "ctrlKey": true,
+      "altKey": true
+    },
+    "whenAst": {
+      "type": "and",
+      "left": {
+        "type": "identifier",
+        "name": "terminalFocus"
+      },
+      "right": {
+        "type": "not",
+        "node": {
+          "type": "identifier",
+          "name": "isMac"
+        }
+      }
+    }
+  },
+  {
+    "command": "terminal.next",
+    "shortcut": {
+      "key": "]",
+      "ctrlKey": true,
+      "altKey": true
+    },
+    "whenAst": {
+      "type": "and",
+      "left": {
+        "type": "identifier",
+        "name": "terminalFocus"
+      },
+      "right": {
+        "type": "not",
+        "node": {
+          "type": "identifier",
+          "name": "isMac"
+        }
+      }
+    }
+  },
+  {
+    "command": "rightPanel.close",
+    "shortcut": {
+      "key": "w",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "not",
+      "node": {
+        "type": "identifier",
+        "name": "terminalFocus"
+      }
+    }
+  },
+  {
+    "command": "view.reopenClosed",
+    "shortcut": {
+      "key": "t",
+      "modKey": true,
+      "shiftKey": true
+    }
+  },
+  {
+    "command": "diff.toggle",
+    "shortcut": {
+      "key": "d",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "not",
+      "node": {
+        "type": "identifier",
+        "name": "terminalFocus"
+      }
+    }
+  },
+  {
+    "command": "preview.toggle",
+    "shortcut": {
+      "key": "j",
+      "modKey": true,
+      "shiftKey": true
+    }
+  },
+  {
+    "command": "preview.refresh",
+    "shortcut": {
+      "key": "r",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "identifier",
+      "name": "previewFocus"
+    }
+  },
+  {
+    "command": "preview.focusUrl",
+    "shortcut": {
+      "key": "l",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "identifier",
+      "name": "previewFocus"
+    }
+  },
+  {
+    "command": "preview.zoomIn",
+    "shortcut": {
+      "key": "=",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "identifier",
+      "name": "previewFocus"
+    }
+  },
+  {
+    "command": "preview.zoomIn",
+    "shortcut": {
+      "key": "+",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "identifier",
+      "name": "previewFocus"
+    }
+  },
+  {
+    "command": "preview.zoomOut",
+    "shortcut": {
+      "key": "-",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "identifier",
+      "name": "previewFocus"
+    }
+  },
+  {
+    "command": "preview.resetZoom",
+    "shortcut": {
+      "key": "0",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "identifier",
+      "name": "previewFocus"
+    }
+  },
+  {
+    "command": "preview.find",
+    "shortcut": {
+      "key": "f",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "identifier",
+      "name": "previewFocus"
+    }
+  },
+  {
+    "command": "commandPalette.toggle",
+    "shortcut": {
+      "key": "k",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "not",
+      "node": {
+        "type": "identifier",
+        "name": "terminalFocus"
+      }
+    }
+  },
+  {
+    "command": "filePicker.toggle",
+    "shortcut": {
+      "key": "p",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "not",
+      "node": {
+        "type": "identifier",
+        "name": "terminalFocus"
+      }
+    }
+  },
+  {
+    "command": "projectSearch.toggle",
+    "shortcut": {
+      "key": "f",
+      "modKey": true,
+      "shiftKey": true
+    },
+    "whenAst": {
+      "type": "not",
+      "node": {
+        "type": "identifier",
+        "name": "terminalFocus"
+      }
+    }
+  },
+  {
+    "command": "usage.open",
+    "shortcut": {
+      "key": "u",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "not",
+      "node": {
+        "type": "identifier",
+        "name": "terminalFocus"
+      }
+    }
+  },
+  {
+    "command": "theme.select",
+    "shortcut": {
+      "key": "a",
+      "modKey": true,
+      "altKey": true
+    },
+    "whenAst": {
+      "type": "not",
+      "node": {
+        "type": "identifier",
+        "name": "terminalFocus"
+      }
+    }
+  },
+  {
+    "command": "appearance.cycle",
+    "shortcut": {
+      "key": "a",
+      "modKey": true,
+      "altKey": true,
+      "shiftKey": true
+    },
+    "whenAst": {
+      "type": "not",
+      "node": {
+        "type": "identifier",
+        "name": "terminalFocus"
+      }
+    }
+  },
+  {
+    "command": "themeEditor.toggle",
+    "shortcut": {
+      "key": "t",
+      "modKey": true,
+      "altKey": true,
+      "shiftKey": true
+    }
+  },
+  {
+    "command": "composer.stash",
+    "shortcut": {
+      "key": "s",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "not",
+      "node": {
+        "type": "identifier",
+        "name": "terminalFocus"
+      }
+    }
+  },
+  {
+    "command": "thread.steerQueuedMessage",
+    "shortcut": {
+      "key": "enter",
+      "modKey": true,
+      "shiftKey": true
+    },
+    "whenAst": {
+      "type": "not",
+      "node": {
+        "type": "identifier",
+        "name": "terminalFocus"
+      }
+    }
+  },
+  {
+    "command": "thread.editQueuedMessage",
+    "shortcut": {
+      "key": "arrowup",
+      "altKey": true
+    },
+    "whenAst": {
+      "type": "identifier",
+      "name": "composerFocus"
+    }
+  },
+  {
+    "command": "composer.sendAlternate",
+    "shortcut": {
+      "key": "enter",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "and",
+      "left": {
+        "type": "identifier",
+        "name": "composerFocus"
+      },
+      "right": {
+        "type": "identifier",
+        "name": "turnRunning"
+      }
+    }
+  },
+  {
+    "command": "composer.sendBackground",
+    "shortcut": {
+      "key": "enter",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "and",
+      "left": {
+        "type": "identifier",
+        "name": "composerFocus"
+      },
+      "right": {
+        "type": "identifier",
+        "name": "draftThreadRoute"
+      }
+    }
+  },
+  {
+    "command": "composer.sendBackground",
+    "shortcut": {
+      "key": "enter",
+      "modKey": true,
+      "altKey": true
+    },
+    "whenAst": {
+      "type": "and",
+      "left": {
+        "type": "identifier",
+        "name": "composerFocus"
+      },
+      "right": {
+        "type": "identifier",
+        "name": "draftThreadRoute"
+      }
+    }
+  },
+  {
+    "command": "composer.sendAndNewThread",
+    "shortcut": {
+      "key": "enter",
+      "modKey": true,
+      "altKey": true
+    },
+    "whenAst": {
+      "type": "and",
+      "left": {
+        "type": "identifier",
+        "name": "composerFocus"
+      },
+      "right": {
+        "type": "not",
+        "node": {
+          "type": "identifier",
+          "name": "draftThreadRoute"
+        }
+      }
+    }
+  },
+  {
+    "command": "composer.sendAndNextThread",
+    "shortcut": {
+      "key": "enter",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "and",
+      "left": {
+        "type": "and",
+        "left": {
+          "type": "identifier",
+          "name": "composerFocus"
+        },
+        "right": {
+          "type": "not",
+          "node": {
+            "type": "identifier",
+            "name": "draftThreadRoute"
+          }
+        }
+      },
+      "right": {
+        "type": "not",
+        "node": {
+          "type": "identifier",
+          "name": "turnRunning"
+        }
+      }
+    }
+  },
+  {
+    "command": "thread.steerQueuedMessage",
+    "shortcut": {
+      "key": "enter",
+      "ctrlKey": true
+    },
+    "whenAst": {
+      "type": "and",
+      "left": {
+        "type": "and",
+        "left": {
+          "type": "not",
+          "node": {
+            "type": "identifier",
+            "name": "terminalFocus"
+          }
+        },
+        "right": {
+          "type": "or",
+          "left": {
+            "type": "not",
+            "node": {
+              "type": "identifier",
+              "name": "editableFocus"
+            }
+          },
+          "right": {
+            "type": "identifier",
+            "name": "composerFocus"
+          }
+        }
+      },
+      "right": {
+        "type": "or",
+        "left": {
+          "type": "or",
+          "left": {
+            "type": "identifier",
+            "name": "isMac"
+          },
+          "right": {
+            "type": "not",
+            "node": {
+              "type": "identifier",
+              "name": "composerFocus"
+            }
+          }
+        },
+        "right": {
+          "type": "identifier",
+          "name": "composerEmpty"
+        }
+      }
+    }
+  },
+  {
+    "command": "chat.new",
+    "shortcut": {
+      "key": "n",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "not",
+      "node": {
+        "type": "identifier",
+        "name": "terminalFocus"
+      }
+    }
+  },
+  {
+    "command": "chat.new",
+    "shortcut": {
+      "key": "o",
+      "modKey": true,
+      "shiftKey": true
+    },
+    "whenAst": {
+      "type": "not",
+      "node": {
+        "type": "identifier",
+        "name": "terminalFocus"
+      }
+    }
+  },
+  {
+    "command": "chat.newLocal",
+    "shortcut": {
+      "key": "n",
+      "modKey": true,
+      "shiftKey": true
+    },
+    "whenAst": {
+      "type": "not",
+      "node": {
+        "type": "identifier",
+        "name": "terminalFocus"
+      }
+    }
+  },
+  {
+    "command": "chat.newWithoutProject",
+    "shortcut": {
+      "key": "n",
+      "modKey": true,
+      "altKey": true
+    },
+    "whenAst": {
+      "type": "not",
+      "node": {
+        "type": "identifier",
+        "name": "terminalFocus"
+      }
+    }
+  },
+  {
+    "command": "chat.find",
+    "shortcut": {
+      "key": "f",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "and",
+      "left": {
+        "type": "not",
+        "node": {
+          "type": "identifier",
+          "name": "terminalFocus"
+        }
+      },
+      "right": {
+        "type": "not",
+        "node": {
+          "type": "identifier",
+          "name": "previewFocus"
+        }
+      }
+    }
+  },
+  {
+    "command": "modelPicker.toggle",
+    "shortcut": {
+      "key": "m",
+      "modKey": true,
+      "shiftKey": true
+    },
+    "whenAst": {
+      "type": "not",
+      "node": {
+        "type": "identifier",
+        "name": "terminalFocus"
+      }
+    }
+  },
+  {
+    "command": "composer.host",
+    "shortcut": {
+      "key": "h",
+      "modKey": true,
+      "shiftKey": true
+    },
+    "whenAst": {
+      "type": "not",
+      "node": {
+        "type": "identifier",
+        "name": "terminalFocus"
+      }
+    }
+  },
+  {
+    "command": "composer.effort",
+    "shortcut": {
+      "key": "e",
+      "modKey": true,
+      "shiftKey": true
+    },
+    "whenAst": {
+      "type": "not",
+      "node": {
+        "type": "identifier",
+        "name": "terminalFocus"
+      }
+    }
+  },
+  {
+    "command": "composer.decreaseEffort",
+    "shortcut": {
+      "key": ",",
+      "ctrlKey": true,
+      "shiftKey": true
+    },
+    "whenAst": {
+      "type": "and",
+      "left": {
+        "type": "and",
+        "left": {
+          "type": "not",
+          "node": {
+            "type": "identifier",
+            "name": "terminalFocus"
+          }
+        },
+        "right": {
+          "type": "not",
+          "node": {
+            "type": "identifier",
+            "name": "previewFocus"
+          }
+        }
+      },
+      "right": {
+        "type": "or",
+        "left": {
+          "type": "not",
+          "node": {
+            "type": "identifier",
+            "name": "editableFocus"
+          }
+        },
+        "right": {
+          "type": "identifier",
+          "name": "composerFocus"
+        }
+      }
+    }
+  },
+  {
+    "command": "composer.increaseEffort",
+    "shortcut": {
+      "key": ".",
+      "ctrlKey": true,
+      "shiftKey": true
+    },
+    "whenAst": {
+      "type": "and",
+      "left": {
+        "type": "and",
+        "left": {
+          "type": "not",
+          "node": {
+            "type": "identifier",
+            "name": "terminalFocus"
+          }
+        },
+        "right": {
+          "type": "not",
+          "node": {
+            "type": "identifier",
+            "name": "previewFocus"
+          }
+        }
+      },
+      "right": {
+        "type": "or",
+        "left": {
+          "type": "not",
+          "node": {
+            "type": "identifier",
+            "name": "editableFocus"
+          }
+        },
+        "right": {
+          "type": "identifier",
+          "name": "composerFocus"
+        }
+      }
+    }
+  },
+  {
+    "command": "composer.mode",
+    "shortcut": {
+      "key": "a",
+      "modKey": true,
+      "shiftKey": true
+    },
+    "whenAst": {
+      "type": "not",
+      "node": {
+        "type": "identifier",
+        "name": "terminalFocus"
+      }
+    }
+  },
+  {
+    "command": "composer.workspace",
+    "shortcut": {
+      "key": "x",
+      "modKey": true,
+      "shiftKey": true
+    },
+    "whenAst": {
+      "type": "not",
+      "node": {
+        "type": "identifier",
+        "name": "terminalFocus"
+      }
+    }
+  },
+  {
+    "command": "composer.toggleWorktree",
+    "shortcut": {
+      "key": "x",
+      "modKey": true,
+      "altKey": true
+    },
+    "whenAst": {
+      "type": "not",
+      "node": {
+        "type": "identifier",
+        "name": "terminalFocus"
+      }
+    }
+  },
+  {
+    "command": "composer.branch",
+    "shortcut": {
+      "key": "g",
+      "modKey": true,
+      "shiftKey": true
+    },
+    "whenAst": {
+      "type": "not",
+      "node": {
+        "type": "identifier",
+        "name": "terminalFocus"
+      }
+    }
+  },
+  {
+    "command": "composer.previousWorktree",
+    "shortcut": {
+      "key": "l",
+      "modKey": true,
+      "shiftKey": true
+    },
+    "whenAst": {
+      "type": "not",
+      "node": {
+        "type": "identifier",
+        "name": "terminalFocus"
+      }
+    }
+  },
+  {
+    "command": "pullRequest.copyNumber",
+    "shortcut": {
+      "key": "k",
+      "modKey": true,
+      "shiftKey": true
+    },
+    "whenAst": {
+      "type": "not",
+      "node": {
+        "type": "identifier",
+        "name": "terminalFocus"
+      }
+    }
+  },
+  {
+    "command": "modelPicker.previousProvider",
+    "shortcut": {
+      "key": "arrowup",
+      "modKey": true,
+      "shiftKey": true
+    },
+    "whenAst": {
+      "type": "identifier",
+      "name": "modelPickerOpen"
+    }
+  },
+  {
+    "command": "modelPicker.nextProvider",
+    "shortcut": {
+      "key": "arrowdown",
+      "modKey": true,
+      "shiftKey": true
+    },
+    "whenAst": {
+      "type": "identifier",
+      "name": "modelPickerOpen"
+    }
+  },
+  {
+    "command": "editor.openFavorite",
+    "shortcut": {
+      "key": "o",
+      "modKey": true
+    }
+  },
+  {
+    "command": "thread.previous",
+    "shortcut": {
+      "key": "[",
+      "modKey": true,
+      "shiftKey": true
+    }
+  },
+  {
+    "command": "thread.next",
+    "shortcut": {
+      "key": "]",
+      "modKey": true,
+      "shiftKey": true
+    }
+  },
+  {
+    "command": "terminal.previous",
+    "shortcut": {
+      "key": "[",
+      "metaKey": true,
+      "shiftKey": true
+    },
+    "whenAst": {
+      "type": "and",
+      "left": {
+        "type": "identifier",
+        "name": "terminalFocus"
+      },
+      "right": {
+        "type": "identifier",
+        "name": "isMac"
+      }
+    }
+  },
+  {
+    "command": "terminal.next",
+    "shortcut": {
+      "key": "]",
+      "metaKey": true,
+      "shiftKey": true
+    },
+    "whenAst": {
+      "type": "and",
+      "left": {
+        "type": "identifier",
+        "name": "terminalFocus"
+      },
+      "right": {
+        "type": "identifier",
+        "name": "isMac"
+      }
+    }
+  },
+  {
+    "command": "thread.next",
+    "shortcut": {
+      "key": "tab",
+      "ctrlKey": true
+    },
+    "whenAst": {
+      "type": "identifier",
+      "name": "isDesktop"
+    }
+  },
+  {
+    "command": "thread.previous",
+    "shortcut": {
+      "key": "tab",
+      "ctrlKey": true,
+      "shiftKey": true
+    },
+    "whenAst": {
+      "type": "identifier",
+      "name": "isDesktop"
+    }
+  },
+  {
+    "command": "thread.copyReference",
+    "shortcut": {
+      "key": "c",
+      "modKey": true,
+      "shiftKey": true
+    },
+    "whenAst": {
+      "type": "not",
+      "node": {
+        "type": "identifier",
+        "name": "terminalFocus"
+      }
+    }
+  },
+  {
+    "command": "thread.settle",
+    "shortcut": {
+      "key": "s",
+      "modKey": true,
+      "shiftKey": true
+    },
+    "whenAst": {
+      "type": "not",
+      "node": {
+        "type": "identifier",
+        "name": "terminalFocus"
+      }
+    }
+  },
+  {
+    "command": "thread.pin",
+    "shortcut": {
+      "key": "p",
+      "modKey": true,
+      "shiftKey": true
+    },
+    "whenAst": {
+      "type": "not",
+      "node": {
+        "type": "identifier",
+        "name": "terminalFocus"
+      }
+    }
+  },
+  {
+    "command": "thread.undo",
+    "shortcut": {
+      "key": "z",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "and",
+      "left": {
+        "type": "not",
+        "node": {
+          "type": "identifier",
+          "name": "terminalFocus"
+        }
+      },
+      "right": {
+        "type": "not",
+        "node": {
+          "type": "identifier",
+          "name": "editableFocus"
+        }
+      }
+    }
+  },
+  {
+    "command": "thread.jump.1",
+    "shortcut": {
+      "key": "1",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "and",
+      "left": {
+        "type": "not",
+        "node": {
+          "type": "identifier",
+          "name": "modelPickerOpen"
+        }
+      },
+      "right": {
+        "type": "identifier",
+        "name": "isDesktop"
+      }
+    }
+  },
+  {
+    "command": "thread.jump.2",
+    "shortcut": {
+      "key": "2",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "and",
+      "left": {
+        "type": "not",
+        "node": {
+          "type": "identifier",
+          "name": "modelPickerOpen"
+        }
+      },
+      "right": {
+        "type": "identifier",
+        "name": "isDesktop"
+      }
+    }
+  },
+  {
+    "command": "thread.jump.3",
+    "shortcut": {
+      "key": "3",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "and",
+      "left": {
+        "type": "not",
+        "node": {
+          "type": "identifier",
+          "name": "modelPickerOpen"
+        }
+      },
+      "right": {
+        "type": "identifier",
+        "name": "isDesktop"
+      }
+    }
+  },
+  {
+    "command": "thread.jump.4",
+    "shortcut": {
+      "key": "4",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "and",
+      "left": {
+        "type": "not",
+        "node": {
+          "type": "identifier",
+          "name": "modelPickerOpen"
+        }
+      },
+      "right": {
+        "type": "identifier",
+        "name": "isDesktop"
+      }
+    }
+  },
+  {
+    "command": "thread.jump.5",
+    "shortcut": {
+      "key": "5",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "and",
+      "left": {
+        "type": "not",
+        "node": {
+          "type": "identifier",
+          "name": "modelPickerOpen"
+        }
+      },
+      "right": {
+        "type": "identifier",
+        "name": "isDesktop"
+      }
+    }
+  },
+  {
+    "command": "thread.jump.6",
+    "shortcut": {
+      "key": "6",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "and",
+      "left": {
+        "type": "not",
+        "node": {
+          "type": "identifier",
+          "name": "modelPickerOpen"
+        }
+      },
+      "right": {
+        "type": "identifier",
+        "name": "isDesktop"
+      }
+    }
+  },
+  {
+    "command": "thread.jump.7",
+    "shortcut": {
+      "key": "7",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "and",
+      "left": {
+        "type": "not",
+        "node": {
+          "type": "identifier",
+          "name": "modelPickerOpen"
+        }
+      },
+      "right": {
+        "type": "identifier",
+        "name": "isDesktop"
+      }
+    }
+  },
+  {
+    "command": "thread.jump.8",
+    "shortcut": {
+      "key": "8",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "and",
+      "left": {
+        "type": "not",
+        "node": {
+          "type": "identifier",
+          "name": "modelPickerOpen"
+        }
+      },
+      "right": {
+        "type": "identifier",
+        "name": "isDesktop"
+      }
+    }
+  },
+  {
+    "command": "thread.jump.9",
+    "shortcut": {
+      "key": "9",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "and",
+      "left": {
+        "type": "not",
+        "node": {
+          "type": "identifier",
+          "name": "modelPickerOpen"
+        }
+      },
+      "right": {
+        "type": "identifier",
+        "name": "isDesktop"
+      }
+    }
+  },
+  {
+    "command": "modelPicker.jump.1",
+    "shortcut": {
+      "key": "1",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "and",
+      "left": {
+        "type": "identifier",
+        "name": "modelPickerOpen"
+      },
+      "right": {
+        "type": "identifier",
+        "name": "isDesktop"
+      }
+    }
+  },
+  {
+    "command": "modelPicker.jump.2",
+    "shortcut": {
+      "key": "2",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "and",
+      "left": {
+        "type": "identifier",
+        "name": "modelPickerOpen"
+      },
+      "right": {
+        "type": "identifier",
+        "name": "isDesktop"
+      }
+    }
+  },
+  {
+    "command": "modelPicker.jump.3",
+    "shortcut": {
+      "key": "3",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "and",
+      "left": {
+        "type": "identifier",
+        "name": "modelPickerOpen"
+      },
+      "right": {
+        "type": "identifier",
+        "name": "isDesktop"
+      }
+    }
+  },
+  {
+    "command": "modelPicker.jump.4",
+    "shortcut": {
+      "key": "4",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "and",
+      "left": {
+        "type": "identifier",
+        "name": "modelPickerOpen"
+      },
+      "right": {
+        "type": "identifier",
+        "name": "isDesktop"
+      }
+    }
+  },
+  {
+    "command": "modelPicker.jump.5",
+    "shortcut": {
+      "key": "5",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "and",
+      "left": {
+        "type": "identifier",
+        "name": "modelPickerOpen"
+      },
+      "right": {
+        "type": "identifier",
+        "name": "isDesktop"
+      }
+    }
+  },
+  {
+    "command": "modelPicker.jump.6",
+    "shortcut": {
+      "key": "6",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "and",
+      "left": {
+        "type": "identifier",
+        "name": "modelPickerOpen"
+      },
+      "right": {
+        "type": "identifier",
+        "name": "isDesktop"
+      }
+    }
+  },
+  {
+    "command": "modelPicker.jump.7",
+    "shortcut": {
+      "key": "7",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "and",
+      "left": {
+        "type": "identifier",
+        "name": "modelPickerOpen"
+      },
+      "right": {
+        "type": "identifier",
+        "name": "isDesktop"
+      }
+    }
+  },
+  {
+    "command": "modelPicker.jump.8",
+    "shortcut": {
+      "key": "8",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "and",
+      "left": {
+        "type": "identifier",
+        "name": "modelPickerOpen"
+      },
+      "right": {
+        "type": "identifier",
+        "name": "isDesktop"
+      }
+    }
+  },
+  {
+    "command": "modelPicker.jump.9",
+    "shortcut": {
+      "key": "9",
+      "modKey": true
+    },
+    "whenAst": {
+      "type": "and",
+      "left": {
+        "type": "identifier",
+        "name": "modelPickerOpen"
+      },
+      "right": {
+        "type": "identifier",
+        "name": "isDesktop"
+      }
+    }
+  },
+  {
+    "command": "usage.cost",
+    "shortcut": {
+      "key": "c"
+    },
+    "whenAst": {
+      "type": "identifier",
+      "name": "usagePageOpen"
+    }
+  },
+  {
+    "command": "usage.tokens",
+    "shortcut": {
+      "key": "t"
+    },
+    "whenAst": {
+      "type": "identifier",
+      "name": "usagePageOpen"
+    }
+  },
+  {
+    "command": "usage.limits",
+    "shortcut": {
+      "key": "l"
+    },
+    "whenAst": {
+      "type": "identifier",
+      "name": "usagePageOpen"
+    }
+  },
+  {
+    "command": "usage.period.day",
+    "shortcut": {
+      "key": "1",
+      "modKey": true,
+      "shiftKey": true
+    },
+    "whenAst": {
+      "type": "identifier",
+      "name": "usagePageOpen"
+    }
+  },
+  {
+    "command": "usage.period.week",
+    "shortcut": {
+      "key": "2",
+      "modKey": true,
+      "shiftKey": true
+    },
+    "whenAst": {
+      "type": "identifier",
+      "name": "usagePageOpen"
+    }
+  },
+  {
+    "command": "usage.period.month",
+    "shortcut": {
+      "key": "3",
+      "modKey": true,
+      "shiftKey": true
+    },
+    "whenAst": {
+      "type": "and",
+      "left": {
+        "type": "identifier",
+        "name": "usagePageOpen"
+      },
+      "right": {
+        "type": "not",
+        "node": {
+          "type": "identifier",
+          "name": "isMac"
+        }
+      }
+    }
+  },
+  {
+    "command": "usage.period.quarter",
+    "shortcut": {
+      "key": "4",
+      "modKey": true,
+      "shiftKey": true
+    },
+    "whenAst": {
+      "type": "and",
+      "left": {
+        "type": "identifier",
+        "name": "usagePageOpen"
+      },
+      "right": {
+        "type": "not",
+        "node": {
+          "type": "identifier",
+          "name": "isMac"
+        }
+      }
+    }
+  },
+  {
+    "command": "usage.period.month",
+    "shortcut": {
+      "key": "3",
+      "modKey": true,
+      "altKey": true
+    },
+    "whenAst": {
+      "type": "and",
+      "left": {
+        "type": "identifier",
+        "name": "usagePageOpen"
+      },
+      "right": {
+        "type": "identifier",
+        "name": "isMac"
+      }
+    }
+  },
+  {
+    "command": "usage.period.quarter",
+    "shortcut": {
+      "key": "4",
+      "modKey": true,
+      "altKey": true
+    },
+    "whenAst": {
+      "type": "and",
+      "left": {
+        "type": "identifier",
+        "name": "usagePageOpen"
+      },
+      "right": {
+        "type": "identifier",
+        "name": "isMac"
+      }
+    }
+  }
+]

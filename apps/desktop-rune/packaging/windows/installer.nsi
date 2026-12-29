@@ -37,7 +37,7 @@ VIAddVersionKey "LegalCopyright" "Copyright (c) 2026 T3 Tools Inc. and contribut
 !insertmacro MUI_UNPAGE_INSTFILES
 !insertmacro MUI_LANGUAGE "English"
 
-; Waits until nothing runs from the folder. An updating app is still closing its server.
+; Waits until nothing runs from the folder. An updating app is still closing HelmR host/shim.
 ; Never ends a program itself: agents may be at work in it.
 !macro WaitFor FILE
   StrCpy $1 0
@@ -64,12 +64,15 @@ VIAddVersionKey "LegalCopyright" "Copyright (c) 2026 T3 Tools Inc. and contribut
 
 Section "Install"
   !insertmacro WaitFor "$INSTDIR\t3code.exe"
-  !insertmacro WaitFor "$INSTDIR\resources\node.exe"
+  !insertmacro WaitFor "$INSTDIR\helmr-host.exe"
+  !insertmacro WaitFor "$INSTDIR\helmr-t3shim.exe"
 
-  ; Files an older version left behind would stay next to the new server's.
+  ; Files an older version left behind would stay next to the new binaries.
   RMDir /r "$INSTDIR\resources"
   SetOutPath "$INSTDIR"
   File "${FILES}\t3code.exe"
+  File "${FILES}\helmr-host.exe"
+  File "${FILES}\helmr-t3shim.exe"
   File "${FILES}\icon.ico"
   File /r "${FILES}\resources"
   WriteUninstaller "$INSTDIR\uninstall.exe"
@@ -111,10 +114,13 @@ FunctionEnd
 
 Section "Uninstall"
   !insertmacro WaitFor "$INSTDIR\t3code.exe"
-  !insertmacro WaitFor "$INSTDIR\resources\node.exe"
+  !insertmacro WaitFor "$INSTDIR\helmr-host.exe"
+  !insertmacro WaitFor "$INSTDIR\helmr-t3shim.exe"
 
   Delete "$SMPROGRAMS\T3 Code Rune.lnk"
   Delete "$INSTDIR\t3code.exe"
+  Delete "$INSTDIR\helmr-host.exe"
+  Delete "$INSTDIR\helmr-t3shim.exe"
   Delete "$INSTDIR\icon.ico"
   RMDir /r "$INSTDIR\resources"
   Delete "$INSTDIR\uninstall.exe"

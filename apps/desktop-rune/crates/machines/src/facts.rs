@@ -2,7 +2,7 @@
 
 use rune::{El, GridTrack, el, text};
 use t3_core::App;
-use t3_prefs::{t, t_in, tr};
+use t3_prefs::{now_ms, t, t_in, tr};
 use t3_ui::font;
 
 use crate::state::Entry;
@@ -57,7 +57,13 @@ fn facts(app: &App, entry: &Entry) -> Vec<(String, String)> {
     });
     let named = |context, name| t_in(app, context, name, &[]);
     let load = |name| named("machine load row label", name);
+    let paired_state =
+        card.and_then(|card| card.connection_state.as_ref()).map(|state| state.clone());
+    let paired_since =
+        card.and_then(|card| card.since_ms).map(|since| tr(app).ago(since, now_ms()));
     let facts = [
+        (t!(app, "Paired state"), paired_state),
+        (t!(app, "Paired since"), paired_since),
         (t!(app, "System"), card.and_then(|card| card.os_name.clone())),
         (
             named("how long a computer has been running", "Uptime"),

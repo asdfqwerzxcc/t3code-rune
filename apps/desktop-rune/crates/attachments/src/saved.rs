@@ -111,9 +111,10 @@ pub fn load_picture(app: &App, thread: &ThreadRef, key: Key, id: Id) {
         let mut items = state.drafts.values().flatten();
         let wanted = items.any(|item| item.key == key && item.kind == Kind::Image);
         let (Some(url), Some(handle), true) = (url, app.handle.clone(), wanted) else { return };
+        let headers = app.server_headers(&environment, "GET", &url);
         // Without the picture the strip shows an icon, and the file still sends.
         let _ = rune::task::spawn("attachments-fetch", move || {
-            let Some(bytes) = fetch(&url) else { return };
+            let Some(bytes) = fetch(&url, headers) else { return };
             let thumb = image::thumb(bytes.clone());
             handle.update(move |app: &mut App, tx: &mut Tx| {
                 let state = app.get_mut::<Attachments>();
@@ -130,8 +131,11 @@ pub fn load_picture(app: &App, thread: &ThreadRef, key: Key, id: Id) {
     });
 }
 
-fn fetch(url: &str) -> Option<Arc<[u8]>> {
-    let mut reply = ureq::get(url).call().ok()?;
+fn fetch(url: &str, headers: Vec<(&'static str, String)>) -> Option<Arc<[u8]>> {
+    let request = headers
+        .into_iter()
+        .fold(ureq::get(url), |request, (name, value)| request.header(name, value));
+    let mut reply = request.call().ok()?;
     let bytes = reply.body_mut().with_config().limit(MAX_IMAGE + 1).read_to_vec().ok()?;
     Some(bytes.into())
 }

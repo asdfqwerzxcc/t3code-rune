@@ -84,6 +84,10 @@ pub fn register(app: &mut App) {
     app.on::<ShellChanged>(|app, tx, ShellChanged(environment)| {
         draft::retire(app, tx, environment);
         actions::prune_holds(app);
+        draft::apply_server_defaults(app, tx, &environment);
+    });
+    app.on::<t3_prefs::server::ServerSettingsChanged>(|app, tx, event| {
+        draft::apply_server_defaults(app, tx, &event.environment);
     });
     app.command("composer.workspace", |app, tx| picker::open(app, tx, picker::Column::Project));
     app.command("composer.branch", |app, tx| picker::open(app, tx, picker::Column::Branch));

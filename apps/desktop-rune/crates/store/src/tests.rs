@@ -248,6 +248,8 @@ fn message_modes_match_the_wire() {
     assert_eq!(sent(SendMode::Auto), (json!("start_immediately"), Some(json!("auto"))));
     assert_eq!(sent(SendMode::Queue), (json!("queue_after_active"), None));
     assert_eq!(sent(SendMode::Start), (json!("start_immediately"), None));
+    assert_eq!(sent(SendMode::Steer), (json!("start_immediately"), Some(json!("steer"))));
+    assert_eq!(sent(SendMode::Restart), (json!("start_immediately"), Some(json!("restart"))));
     let resumed = NewMessage { continues_run: Some("r".into()), ..NewMessage::default() };
     let fields = commands::message_fields(&"m".into(), &resumed);
     assert_eq!(fields["text"], "Continue where you left off.");

@@ -113,6 +113,60 @@ pub fn answer(method: &str, payload: &Value) -> Option<Value> {
     })
 }
 
+/// A stateful review request for the `review-flow` scene: waiting until the scene's submit
+/// action answers it, then the same completed item a shim returns after accepting a review.
+pub fn review_flow(now: Timestamp, answer: Option<&Value>) -> Value {
+    let answered = answer.is_some();
+    let mut fields = json!({
+        "requestId": "review",
+        "questions": [{
+            "id": "design",
+            "header": "Design review",
+            "question": "Compare account picker designs",
+            "version": "v2",
+            "multiSelect": true,
+            "allowCustomAnswer": true,
+            "options": [
+                {
+                    "label": "A. Auto account", "description": "One suggested account, filled in by default",
+                    "value": "A", "recommended": true,
+                    "shots": [
+                        { "id": "a-desktop", "group": "Desktop", "label": "A desktop", "caption": "1440\u{d7}900",
+                          "attachmentId": "att-review-a", "alt": "Auto account desktop mock with one suggested account" }
+                    ]
+                },
+                {
+                    "label": "B. One picker", "description": "A single picker for every account",
+                    "value": "B",
+                    "shots": [
+                        { "id": "b-dark", "group": "Dark", "label": "B dark", "caption": "1440\u{d7}900",
+                          "attachmentId": "att-review-b" }
+                    ]
+                },
+                { "label": "D. Moving mid-thread", "description": "Reference only", "value": "D", "reference": true }
+            ]
+        }]
+    });
+    if let Some(answer) = answer {
+        fields["questionAnswer"] = json!({ "answers": { "design": answer } });
+        fields["reviewVersion"] = json!("v2");
+        fields["answeredBy"] =
+            json!({ "environmentId": "fixtures", "threadId": "long", "title": "Lead" });
+    }
+    let status = if answered { "completed" } else { "waiting" };
+    let row = item(now, "request-flow-review", "user_input_request", status, fields);
+    let mut result = projection(now, "crew", vec![row], Vec::new());
+    result["runtimeRequests"] = if answered {
+        json!([])
+    } else {
+        json!([{
+            "id": "review", "nodeId": "n", "kind": "user_input", "status": "pending",
+            "createdAt": now, "responseCapability": { "type": "live" }
+        }])
+    };
+    result
+}
+
 fn with(mut base: Value, more: Value) -> Value {
     if let (Some(base), Value::Object(more)) = (base.as_object_mut(), more) {
         base.extend(more);
@@ -444,6 +498,39 @@ fn crew(now: Timestamp) -> Vec<Value> {
             "handoff_request",
             "waiting",
             json!({ "handoffStatus": "pending", "environmentId": "rack" }),
+        ),
+        it(
+            "request-review",
+            "user_input_request",
+            "completed",
+            json!({
+                "requestId": "review",
+                "questions": [{
+                    "id": "design",
+                    "header": "Design review",
+                    "question": "Compare account picker designs",
+                    "version": "v2",
+                    "multiSelect": true,
+                    "options": [
+                        { "label": "A. Auto account", "description": "One suggested account, filled in by default",
+                          "value": "A", "recommended": true,
+                          "shots": [{ "id": "a-desktop", "group": "Desktop", "label": "A desktop",
+                                "attachmentId": "att-review-a" }] },
+                        { "label": "B. One picker", "description": "A single picker for every account",
+                          "value": "B",
+                          "shots": [{ "id": "b-dark", "group": "Dark", "label": "B dark",
+                                "attachmentId": "att-review-b" }] },
+                        { "label": "D. Moving mid-thread", "description": "Reference only",
+                          "value": "D", "reference": true }
+                    ]
+                }],
+                "questionAnswer": { "answers": { "design": {
+                    "version": "v2", "picked": ["B"], "none": false,
+                    "comment": "B, but keep A's spacing.",
+                    "notes": { "B": "Use one shared button, not a split control." }
+                } } },
+                "answeredBy": { "environmentId": "fixtures", "threadId": "long", "title": "Lead" },
+            }),
         ),
     ]
 }

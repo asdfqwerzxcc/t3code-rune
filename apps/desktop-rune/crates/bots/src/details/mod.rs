@@ -56,6 +56,8 @@ pub struct Details {
     all_sessions: bool,
     activity_limit: u32,
     activity: Loaded<Vec<ActivityEntry>>,
+    /// The HelmR Dori loop passes, read from the host instead of T3 bot run records.
+    dori_activity: Loaded<Vec<DoriActivity>>,
     files: Loaded<Files>,
     notes: Loaded<Vec<MemoryNote>>,
     skills: Loaded<Vec<Skill>>,
@@ -162,7 +164,11 @@ fn read_part(app: &App, part: Part) {
     match part {
         Part::Activity => {
             let input = json!({ "botId": bot, "limit": details(app).activity_limit });
-            read_list(app, "bots.activityList", input, "entries", |it| &mut it.activity);
+            if t3_prefs::server::is_helmr(app) {
+                read_list(app, "bots.activityList", input, "entries", |it| &mut it.dori_activity);
+            } else {
+                read_list(app, "bots.activityList", input, "entries", |it| &mut it.activity);
+            }
         }
         Part::Files => {
             read_list(app, "bots.artifactsList", json!({ "botId": bot }), "", |it| &mut it.files);
@@ -233,6 +239,8 @@ pub fn panel(app: &App, at: &BotRef, bot: &Bot, inline: bool) -> El {
     let part = |part, mark, title: String, detail, content: &dyn Fn() -> El| {
         disclosure(app, part, mark, title, detail, content)
     };
+    // Every bot surface gets the same T3 details grammar; the HelmR views stay read-only and
+    // show an honest empty state where the Dori adapter has no data source.
     let parts = col()
         .key("parts")
         .w_full()
@@ -260,8 +268,10 @@ pub fn panel(app: &App, at: &BotRef, bot: &Bot, inline: bool) -> El {
                 .pb(24.0)
                 .gap(20.0)
                 .child(now::portrait(app, at, bot))
+                .children(crate::dori_status::details(app, bot))
                 .children(now::view(app, at, bot))
                 .children(now::needs_you(app, at, bot))
+                .children(crate::inbound::view(app, at, bot))
                 .child(sessions::view(app, at, bot))
                 .child(routines::view(app, at, bot))
                 .children(drawings)

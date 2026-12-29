@@ -138,9 +138,14 @@ fn save(
             let link = reply.get("relativeUrl").and_then(Value::as_str);
             Ok(base.unwrap_or_default() + link.ok_or("The server sent no address.")?)
         });
+        let headers = link
+            .as_ref()
+            .map(|link| app.server_headers(&environment, "GET", link))
+            .unwrap_or_default();
         tx.live_only();
-        let save =
-            move || link.and_then(|link| fetch(&link, &to, destination).map_err(|e| e.to_string()));
+        let save = move || {
+            link.and_then(|link| fetch(&link, &to, destination, headers).map_err(|e| e.to_string()))
+        };
         background(app, save, done);
     });
 }
@@ -187,8 +192,12 @@ fn fetch(
     link: &str,
     to: &DiskPath,
     destination: Destination,
+    headers: Vec<(&'static str, String)>,
 ) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-    let mut reply = ureq::get(link).call()?;
+    let request = headers
+        .into_iter()
+        .fold(ureq::get(link), |request, (name, value)| request.header(name, value));
+    let mut reply = request.call()?;
     Ok(write_download(&mut reply.body_mut().as_reader(), to, destination)?)
 }
 

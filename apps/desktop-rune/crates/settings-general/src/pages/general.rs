@@ -17,14 +17,17 @@ use crate::rows::{device, device_choice, device_switch, device_toggle, field, na
 const LAST_GROUPING: &str = "settings.lastProjectGrouping";
 
 pub fn view(app: &App, _cx: &mut Cx<App>) -> El {
-    page([
+    let mut sections = vec![
         section(app, "Notifications", notifications(app)),
         section(app, "Sidebar", sidebar(app)),
         section(app, "Confirmations", confirmations(app)),
         section(app, "Display", display(app)),
         section(app, "Desktop app", super::desktop::rows(app)),
-        section(app, "Privacy & telemetry", telemetry_view::rows(app)),
-    ])
+    ];
+    if !t3_prefs::server::is_helmr(app) {
+        sections.push(section(app, "Privacy & telemetry", telemetry_view::rows(app).to_vec()));
+    }
+    page(sections)
 }
 
 fn notifications(app: &App) -> Vec<El> {
@@ -36,8 +39,12 @@ fn notifications(app: &App) -> Vec<El> {
         (NotificationMode::NotificationsAndSound, say("Notifications with sound")),
     ];
     let off = client::settings(app).notification_mode == NotificationMode::Off;
-    let about = "System alerts when a thread finishes, fails, or needs input or approval. Applies to this device while T3 Code Rune is open.";
-    vec![
+    let about = if t3_prefs::server::is_helmr(app) {
+        "System alerts when a thread finishes, fails, or needs input or approval. Applies to this device while HelmR is open."
+    } else {
+        "System alerts when a thread finishes, fails, or needs input or approval. Applies to this device while T3 Code Rune is open."
+    };
+    let mut rows = vec![
         device_choice(app, "thread-notifications", field!(notification_mode), modes)
             .description(say(about))
             .build(app),
@@ -55,13 +62,18 @@ fn notifications(app: &App) -> Vec<El> {
             "Show a toast when another thread finishes, fails, or needs input or approval while this app has focus.",
             field!(in_app_notifications_enabled),
         ),
-        device_switch(
-            app,
-            "host-request-notifications",
-            "Show a notification when a machine asks to join. Dismissing or rejecting a request silences new notifications for 24 hours.",
-            field!(host_request_notifications_enabled),
-        ),
-    ]
+    ];
+    if !t3_prefs::server::is_helmr(app) {
+        rows.push(
+            device_switch(
+                app,
+                "host-request-notifications",
+                "Show a notification when a machine asks to join. Dismissing or rejecting a request silences new notifications for 24 hours.",
+                field!(host_request_notifications_enabled),
+            ),
+        );
+    }
+    rows
 }
 
 /// Page links in the sidebar, as `t3-sidebar-chrome` names them.
@@ -133,8 +145,11 @@ fn sidebar(app: &App) -> Vec<El> {
         (ProjectSort::CreatedAt, say("Created at")),
         (ProjectSort::Manual, say("Manual")),
     ];
-    vec![
-        navigation_entries(app),
+    let mut rows = Vec::new();
+    if !t3_prefs::server::is_helmr(app) {
+        rows.push(navigation_entries(app));
+    }
+    rows.extend([
         device(app, "project-grouping", field!(sidebar_project_grouping_mode))
             .description(say("Combine matching repositories across environments."))
             .control(grouping)
@@ -150,7 +165,8 @@ fn sidebar(app: &App) -> Vec<El> {
             "Fold working and monitoring threads into a Working section. They return to the top of the inbox when they need you. The boring sidebar in Labs has no Working section.",
             field!(sidebar_working_shelf_enabled),
         ),
-    ]
+    ]);
+    rows
 }
 
 fn confirmations(app: &App) -> Vec<El> {
@@ -209,13 +225,18 @@ fn display(app: &App) -> Vec<El> {
         (TimestampFormat::TwelveHour, say("12-hour")),
         (TimestampFormat::TwentyFourHour, say("24-hour")),
     ];
-    vec![
-        device_switch(
-            app,
-            "usage-limits-show-used",
-            "Fill usage limit bars from 0% to 100% used instead of draining the remaining allowance.",
-            field!(usage_limits_show_used),
-        ),
+    let mut rows = Vec::new();
+    if !t3_prefs::server::is_helmr(app) {
+        rows.push(
+            device_switch(
+                app,
+                "usage-limits-show-used",
+                "Fill usage limit bars from 0% to 100% used instead of draining the remaining allowance.",
+                field!(usage_limits_show_used),
+            ),
+        );
+    }
+    rows.extend([
         device(app, "language", field!(language))
             .description(say("System default follows your browser or OS language."))
             .control(language)
@@ -223,5 +244,6 @@ fn display(app: &App) -> Vec<El> {
         device_choice(app, "time-format", field!(timestamp_format), clocks)
             .description(say("System default follows your browser or OS clock preference."))
             .build(app),
-    ]
+    ]);
+    rows
 }

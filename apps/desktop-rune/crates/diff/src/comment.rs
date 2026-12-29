@@ -67,6 +67,7 @@ fn section(app: &App, thread: &ThreadRef) -> (String, String) {
     let id = match &target.scope {
         Scope::Branch => "branch".to_owned(),
         Scope::Uncommitted => "unstaged".to_owned(),
+        Scope::Staged => "staged".to_owned(),
         Scope::Commit(sha) => format!("commit:{sha}"),
         Scope::Turn(run) => format!("turn:{run}"),
         Scope::Thread => "thread".to_owned(),

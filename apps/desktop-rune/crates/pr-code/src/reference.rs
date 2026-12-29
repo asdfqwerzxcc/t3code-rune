@@ -57,8 +57,8 @@ fn parse(url: &str) -> Option<Address> {
     let host = host.rsplit('@').next()?.to_lowercase();
     let (name, host) = match (host.split(':').next()?, parts[mark]) {
         ("cursor.com" | "www.cursor.com", _) => (parts.get(1..mark)?, "origin.cursor.com".into()),
-        // Only these two name a self-hosted server together with its port.
-        (_, "pulls" | "pull-requests") => (&parts[..mark], host),
+        // These name a self-hosted server together with its port (Bitbucket Data Center, GitLab).
+        (_, "pulls" | "pull-requests" | "merge_requests") => (&parts[..mark], host),
         (bare, _) if !parts.contains(&"_git") => (&parts[..mark], bare.to_owned()),
         _ => (&parts[..mark], host),
     };
@@ -79,22 +79,41 @@ fn parse(url: &str) -> Option<Address> {
 pub fn resolve(app: &App, environment: &EnvironmentId, url: &str) -> Option<Reference> {
     let Address { host, repository, number } = parse(url)?;
     let store = app.try_get::<Store>()?;
-    let bare = host.split(':').next().unwrap_or_default().to_owned();
-    let wanted = format!("{bare}/{repository}").to_lowercase();
+    let bare = host.split(':').next().unwrap_or_default().to_lowercase();
+    let full_wanted = format!("{host}/{repository}").to_lowercase();
+    let bare_wanted = format!("{bare}/{repository}").to_lowercase();
+    let web_wanted = format!("https://{host}/{repository}");
+    let authority_wanted = host.to_lowercase();
     let projects = || store.projects().filter(|(id, _)| *id == environment).map(|(_, p)| p);
     let host_of = |key: &str| key.split('/').next().unwrap_or_default().to_lowercase();
-    let identity = |project: &t3_store::Project| {
-        project.repository_identity.as_ref().map(|identity| identity.canonical_key.to_lowercase())
+    let owns = |identity: &t3_store::RepositoryIdentity| {
+        let key = identity.canonical_key.to_lowercase();
+        let authority = host_of(&key);
+        key == full_wanted
+            || (!authority.contains(':') && key == bare_wanted)
+            || identity
+                .web_url
+                .as_deref()
+                .is_some_and(|url| url.trim_end_matches('/').eq_ignore_ascii_case(&web_wanted))
     };
     let project = projects()
-        .find(|project| identity(project).is_some_and(|key| key == wanted))
-        .or_else(|| projects().find(|p| identity(p).is_some_and(|key| host_of(&key) == bare)))?;
+        .find(|project| project.repository_identity.as_ref().is_some_and(owns))
+        .or_else(|| {
+            projects().find(|project| {
+                project.repository_identity.as_ref().is_some_and(|identity| {
+                    let authority = host_of(&identity.canonical_key);
+                    authority == authority_wanted || (!authority.contains(':') && authority == bare)
+                })
+            })
+        })?;
     Some(Reference { project: project.id.to_string(), host, repository, number })
 }
 
 #[cfg(test)]
 mod tests {
-    use super::parse;
+    use super::{parse, resolve};
+    use serde_json::json;
+    use t3_core::{App, EnvironmentId};
 
     #[test]
     fn reads_the_address_of_each_host() {
@@ -107,10 +126,82 @@ mod tests {
         is("https://bitbucket.org/acme/shop/pull-requests/3", "bitbucket.org", "acme/shop", 3);
         is("https://codeberg.org/acme/shop/pulls/9", "codeberg.org", "acme/shop", 9);
         is("http://git.local:3000/me/app/pulls/3", "git.local:3000", "me/app", 3);
+        is(
+            "https://gitlab.example.com:8443/group/sub/app/-/merge_requests/7",
+            "gitlab.example.com:8443",
+            "group/sub/app",
+            7,
+        );
         let server = "https://bitbucket.acme.dev/projects/CORE/repos/api/pull-requests/9/overview";
         is(server, "bitbucket.acme.dev", "CORE/api", 9);
         is("https://cursor.com/codebase/acme/web/pull/4", "origin.cursor.com", "acme/web", 4);
         assert_eq!(read("https://github.com/acme/shop/issues/12"), None);
         assert_eq!(read("not an address"), None);
+    }
+
+    #[test]
+    fn resolves_a_self_hosted_gitlab_url_with_an_explicit_port() {
+        let mut app = App::default();
+        t3_store::register(&mut app);
+        t3_store::fixtures::fill(&mut app);
+        t3_store::fixtures::replace_projects(
+            &mut app,
+            vec![json!({
+                "id": "gl-port",
+                "title": "GL",
+                "workspaceRoot": "/work/gl",
+                "repositoryIdentity": {
+                    "canonicalKey": "gitlab.example.com:8443/group/repo",
+                    "webUrl": "https://gitlab.example.com:8443/group/repo",
+                    "displayName": "group/repo",
+                    "provider": "gitlab",
+                    "owner": "group",
+                    "name": "repo"
+                }
+            })],
+        );
+        let env: EnvironmentId = "fixtures".into();
+        let reference =
+            resolve(&app, &env, "https://gitlab.example.com:8443/group/repo/-/merge_requests/7")
+                .expect("a port URL resolves to the GitLab project");
+        assert_eq!(reference.project, "gl-port");
+        assert_eq!(reference.host, "gitlab.example.com:8443");
+        assert_eq!(reference.repository, "group/repo");
+        assert_eq!(reference.number, 7);
+        assert!(
+            resolve(&app, &env, "https://gitlab.example.com/group/repo/-/merge_requests/7")
+                .is_none(),
+            "another authority does not match the port identity"
+        );
+    }
+
+    #[test]
+    fn port_bearing_url_falls_back_to_a_portless_identity() {
+        let mut app = App::default();
+        t3_store::register(&mut app);
+        t3_store::fixtures::fill(&mut app);
+        t3_store::fixtures::replace_projects(
+            &mut app,
+            vec![json!({
+                "id": "git-local",
+                "title": "Local",
+                "workspaceRoot": "/work/local",
+                "repositoryIdentity": {
+                    "canonicalKey": "git.local/acme/app",
+                    "webUrl": "https://git.local/acme/app",
+                    "displayName": "acme/app",
+                    "provider": "github",
+                    "owner": "acme",
+                    "name": "app"
+                }
+            })],
+        );
+        let env: EnvironmentId = "fixtures".into();
+        let reference = resolve(&app, &env, "http://git.local:3000/acme/app/pulls/3")
+            .expect("a port-bearing URL still resolves a portless identity");
+        assert_eq!(reference.project, "git-local");
+        assert_eq!(reference.host, "git.local:3000");
+        assert_eq!(reference.repository, "acme/app");
+        assert_eq!(reference.number, 3);
     }
 }

@@ -1,0 +1,129 @@
+=== Failing-first: finding 3 (requests answer notes) against pre-fix 5b3ce1a answer.rs ===
+   Compiling t3-requests v0.1.0 (<worktree>\apps\desktop-rune\crates\requests)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 35.24s
+     Running unittests src\lib.rs (<target-repo>/apps/desktop-rune/target\debug\build\t3-requests/ccd6717a29d9b54f\out\t3_requests-ccd6717a29d9b54f.exe)
+
+running 1 test
+test answer::tests::notes_for_unpicked_choices_or_after_none_are_not_sent ... FAILED
+
+failures:
+
+---- answer::tests::notes_for_unpicked_choices_or_after_none_are_not_sent stdout ----
+
+thread 'answer::tests::notes_for_unpicked_choices_or_after_none_are_not_sent' (14104) panicked at crates\requests\src\answer.rs:581:9:
+assertion `left == right` failed: a note on an unpicked option is not submitted
+  left: Some(Object {"design": Object {"version": String("v2"), "picked": Array [String("A")], "none": Bool(false), "notes": Object {"A": String("Keep A"), "B": String("B was never picked")}}})
+ right: Some(Object {"design": Object {"version": String("v2"), "picked": Array [String("A")], "none": Bool(false), "notes": Object {"A": String("Keep A")}}})
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    answer::tests::notes_for_unpicked_choices_or_after_none_are_not_sent
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 26 filtered out; finished in 0.01s
+
+error: test failed, to rerun pass `-p t3-requests --lib`
+
+=== Failing-first: finding 1 (shim review answer validation) against pre-fix 5b3ce1a helmr-t3shim ===
+   Compiling helmr-t3shim v0.1.0 (<worktree>\apps\desktop-rune\crates\helmr-t3shim)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 4.57s
+     Running unittests src\main.rs (<target-repo>/apps/desktop-rune/target\debug\build\helmr-t3shim/807b69d0deee4c5d\out\helmr_t3shim-807b69d0deee4c5d.exe)
+
+running 1 test
+test tests::failing_first_review_validation_bypass ... FAILED
+
+failures:
+
+---- tests::failing_first_review_validation_bypass stdout ----
+
+thread 'tests::failing_first_review_validation_bypass' (21384) panicked at crates\helmr-t3shim\src\main.rs:8127:9:
+an empty answer map must be refused, got Ok(Some("v2"))
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::failing_first_review_validation_bypass
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 31 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p helmr-t3shim --bin helmr-t3shim`
+
+=== Failing-first: findings 2 & 6 (host persistence, cancelled history) against pre-fix 5b3ce1a helmr-host ===
+   Compiling helmr-host v0.1.0 (<worktree>\apps\desktop-rune\crates\helmr-host)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 7.98s
+     Running unittests src\main.rs (<target-repo>/apps/desktop-rune/target\debug\build\helmr-host/4b54522d51247001\out\helmr_host-4b54522d51247001.exe)
+
+running 2 tests
+test tests::failing_first_cancelled_review_writes_history ... FAILED
+test tests::failing_first_review_history_is_in_memory_only ... FAILED
+
+failures:
+
+---- tests::failing_first_cancelled_review_writes_history stdout ----
+helmr-host: created local device identity [redacted]
+helmr-host: event {"type":"event","threadId":"thr-ff","event":{"type":"dialog","dialogId":"dialog-ff","method":"question","title":"Design review","message":null,"options":[],"requestId":null,"toolCallId":null,"questions":[{"id":"design","header":"Design","question":"Pick","version":"v2","multiSelect":true,"options":[{"label":"A","value":"A"}]}],"placeholder":null,"prefill":null,"secret":null,"permissionRequest":null}}
+helmr-host: event {"type":"event","threadId":"thr-ff","event":{"type":"dialog_closed","dialogId":"dialog-ff"}}
+
+thread 'tests::failing_first_cancelled_review_writes_history' (7556) panicked at crates\helmr-host\src\main.rs:5609:9:
+a cancelled card must not be recorded: {"dialog-ff": Object {"version": String("v2"), "answers": Null, "submittedAt": Number(1798392017224)}}
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- tests::failing_first_review_history_is_in_memory_only stdout ----
+helmr-host: created local device identity [redacted]
+helmr-host: event {"type":"event","threadId":"thr-ff","event":{"type":"dialog","dialogId":"dialog-ff","method":"question","title":"Design review","message":null,"options":[],"requestId":null,"toolCallId":null,"questions":[{"id":"design","header":"Design","question":"Pick","version":"v2","multiSelect":true,"options":[{"label":"A","value":"A"}]}],"placeholder":null,"prefill":null,"secret":null,"permissionRequest":null}}
+helmr-host: event {"type":"event","threadId":"thr-ff","event":{"type":"dialog_closed","dialogId":"dialog-ff"}}
+
+thread 'tests::failing_first_review_history_is_in_memory_only' (30168) panicked at crates\helmr-host\src\main.rs:5648:9:
+review history must survive a host restart
+
+
+failures:
+    tests::failing_first_cancelled_review_writes_history
+    tests::failing_first_review_history_is_in_memory_only
+
+test result: FAILED. 0 passed; 2 failed; 0 ignored; 0 measured; 71 filtered out; finished in 0.25s
+
+error: test failed, to rerun pass `-p helmr-host --bin helmr-host`
+
+=== Failing-first: findings 4, 5 & 7 (shot alt label, stale multi-question render, single-select None) against pre-fix 5b3ce1a requests/question.rs ===
+   Compiling t3-requests v0.1.0 (<worktree>\apps\desktop-rune\crates\requests)
+    Finished `test` profile [unoptimized + debuginfo] target(s) in 19.66s
+     Running tests\review.rs (<target-repo>/apps/desktop-rune/target\debug\build\t3-requests/55cb6391fb375483\out\review-55cb6391fb375483.exe)
+
+running 6 tests
+test a_new_multi_question_version_renders_counts_immediately ... FAILED
+test a_new_version_keeps_the_draft_and_warns_it_changed ... ok
+test a_shot_opens_the_shared_viewer_that_steps_and_zooms ... ok
+test a_single_select_review_card_still_offers_none_of_these ... FAILED
+test picking_a_choice_shows_its_comment_and_none_takes_it_back ... ok
+test the_review_card_shows_version_shots_and_none ... FAILED
+
+failures:
+
+---- a_new_multi_question_version_renders_counts_immediately stdout ----
+
+thread 'a_new_multi_question_version_renders_counts_immediately' (15388) panicked at crates\requests\tests\review.rs:178:5:
+the header count comes from the card on show, not the old answered item
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+---- a_single_select_review_card_still_offers_none_of_these stdout ----
+
+thread 'a_single_select_review_card_still_offers_none_of_these' (12084) panicked at crates\requests\tests\review.rs:201:5:
+None of these is available on a single-select card
+
+---- the_review_card_shows_version_shots_and_none stdout ----
+
+thread 'the_review_card_shows_version_shots_and_none' (26992) panicked at crates\requests\tests\review.rs:77:5:
+assertion `left == right` failed: the shot's alt text is the thumbnail's accessible name
+  left: Some("Preview A desktop")
+ right: Some("Auto account desktop mock with one suggested account")
+
+
+failures:
+    a_new_multi_question_version_renders_counts_immediately
+    a_single_select_review_card_still_offers_none_of_these
+    the_review_card_shows_version_shots_and_none
+
+test result: FAILED. 3 passed; 3 failed; 0 ignored; 0 measured; 0 filtered out; finished in 1.55s
+
+error: test failed, to rerun pass `-p t3-requests --test review`

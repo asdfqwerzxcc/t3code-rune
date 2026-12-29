@@ -43,6 +43,8 @@ records! {
 
     pub struct UserMessage {
         pub message_id: Id,
+        /// The parent message when this message is a reply inside a message thread.
+        pub parent_id: Option<Id>,
         pub created_by: Actor,
         pub creation_source: Id,
         /// `turn_start`, `queued_turn`, `steer` or `promoted_queued_to_steer`.
@@ -69,6 +71,8 @@ records! {
 
     pub struct AssistantMessage {
         pub message_id: Id,
+        /// The parent message when this message is a reply inside a message thread.
+        pub parent_id: Option<Id>,
         pub text: String,
         /// `commentary`, `partial_answer` or `final_answer`.
         pub phase: Option<Id>,
@@ -119,6 +123,9 @@ records! {
         pub allow_custom_answer: Option<bool>,
         pub initial_answer: Option<String>,
         pub required: Option<bool>,
+        /// A design review card's version. Answers are bound to it, and a card that moved on
+        /// rejects an answer written against the old version.
+        pub version: Option<Id>,
     }
 
     pub struct QuestionOption {
@@ -127,6 +134,25 @@ records! {
         /// What to answer with. The label, when absent.
         pub value: Option<String>,
         pub preview: Option<String>,
+        /// The agent's pick, marked on the choice.
+        pub recommended: Option<bool>,
+        /// Reference material that explains the card but cannot be picked.
+        pub reference: Option<bool>,
+        /// Screens of this design choice, grouped by [`QuestionShot::group`].
+        pub shots: Vec<QuestionShot>,
+    }
+
+    /// One screen of a design choice in a review card, such as a desktop or mobile mock in dark
+    /// or light. Its picture comes from an attachment or a URL.
+    pub struct QuestionShot {
+        pub id: Id,
+        /// The group the shot belongs to, such as `desktop`, `mobile`, `dark` or `light`.
+        pub group: Id,
+        pub label: String,
+        pub caption: Option<String>,
+        pub attachment_id: Option<Id>,
+        pub url: Option<String>,
+        pub alt: Option<String>,
     }
 
     pub struct FileChange {
@@ -383,6 +409,20 @@ records! {
         pub detail_truncated: bool,
     }
 
+}
+
+impl Question {
+    /// Whether this is a design review card rather than a plain question.
+    pub fn is_review(&self) -> bool {
+        self.version.is_some()
+    }
+}
+
+impl QuestionOption {
+    /// Whether the person may pick this choice. Reference shots are for reading only.
+    pub fn pickable(&self) -> bool {
+        self.reference != Some(true)
+    }
 }
 
 /// What an [`Item`] is.

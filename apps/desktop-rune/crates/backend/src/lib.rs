@@ -1,6 +1,8 @@
-//! Makes the app connect: runs the bundled server, signs in, and keeps every environment's socket
-//! open. An open one is in `app.environments`, announced by `intent::Connected` and
-//! `intent::Disconnected`.
+//! Makes the app connect to its attached HelmR host (or saved remote environments), signs in, and
+//! keeps every environment's socket open. An open one is in `app.environments`, announced by
+//! `intent::Connected` and `intent::Disconnected`. There is no bundled T3 Node server: the desktop
+//! launcher always starts `helmr-host` + `helmr-t3shim` and supplies `T3_URL`/`T3_TOKEN`, or an
+//! explicit developer attach points at an existing shim/host.
 //!
 //! A connection is named by its id: [`LOCAL`], [`WSL`], a saved environment's own id, or what a
 //! [`Connector`] was added under. Every function here also takes the environment id.
@@ -14,20 +16,16 @@
 //! - Quitting: `rune_app.on_quit_cleanup(t3_backend::QUIT_LIMIT, t3_backend::quit)`.
 //!
 //! Work happens on background threads and results come back through `app.handle`. Debug builds use
-//! their own T3 home (`$T3CODE_RUNE_HOME`, or a temp folder per program) and never `~/.t3`. With
-//! `T3_URL` and `T3_TOKEN` set, a debug build attaches to that server instead of starting one.
+//! their own T3 home (`$T3CODE_RUNE_HOME`, or a temp folder per program) and never `~/.t3`.
 
 mod catalog;
 mod connection;
 mod connectors;
 mod http;
-mod manifest;
 mod message;
-mod own_server;
 mod pairing;
 mod paths;
 mod random;
-mod server;
 mod settings;
 mod ssh;
 mod state;
@@ -44,7 +42,6 @@ pub use connection::{
 pub use message::Message;
 pub use pairing::PairingTarget;
 use rune::{QuitCleanup, Tx};
-pub use server::{FailureKind as StartupFailureKind, ServerPhase, ServerStatus, StartupFailure};
 pub use settings::DesktopSettings;
 pub use ssh::SshTarget;
 pub use ssh::config::{SshHost, SshHostSource};
@@ -53,10 +50,49 @@ pub use state::{Changed, ConnectionInfo, ConnectionKind, Shutdown};
 use t3_core::{App, EnvironmentId, Slot};
 pub use wsl::WslDistro;
 
-/// The server this app runs on this computer.
+/// The HelmR host environment on this computer.
 pub const LOCAL: &str = "local";
-/// The server this app runs inside WSL on Windows.
+/// Compatibility id for older saved WSL environments; no local WSL server is spawned.
 pub const WSL: &str = "wsl";
+
+/// Compatibility status type for UI that can render a managed server. HelmR hosts are attached
+/// connections, so [`server`] always returns `None`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum ServerPhase {
+    #[default]
+    Off,
+    Starting,
+    Ready,
+    Restarting,
+    Stopped,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum StartupFailureKind {
+    Startup,
+    NotReady,
+    ManagedPolicy,
+    IncompatibleDatabase,
+    HomeInUse,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct StartupFailure {
+    pub kind: StartupFailureKind,
+    pub reason: Message,
+    pub output: String,
+    pub retrying: bool,
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct ServerStatus {
+    pub phase: ServerPhase,
+    pub pid: Option<u32>,
+    pub http_base: Option<String>,
+    pub restarts: u32,
+    pub progress: Option<String>,
+    pub failure: Option<StartupFailure>,
+}
 /// How long a clean stop may take, for `rune::App::on_quit_cleanup`.
 pub const QUIT_LIMIT: Duration = Duration::from_secs(8);
 
@@ -78,9 +114,9 @@ pub fn connection<'a>(app: &'a App, id: &str) -> Option<&'a ConnectionInfo> {
         .or_else(|| connections(app).find(|info| info.environment.as_deref() == Some(id)))
 }
 
-/// The server process behind [`LOCAL`] or [`WSL`]. `None` for servers this app does not run.
-pub fn server<'a>(app: &'a App, id: &str) -> Option<&'a ServerStatus> {
-    Some(&app.get::<Backend>().entry(id)?.server.as_ref()?.status)
+/// This app no longer spawns or manages a T3 Node server.
+pub fn server<'a>(_app: &'a App, _id: &str) -> Option<&'a ServerStatus> {
+    None
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -93,14 +129,8 @@ pub struct ServerLog {
     pub output: String,
 }
 
-pub fn server_log(app: &App, id: &str) -> Option<ServerLog> {
-    let backend = app.get::<Backend>();
-    let running = backend.entry(id)?.server.as_ref()?;
-    Some(ServerLog {
-        path: running.process.log().clone(),
-        folder: backend.home.as_ref().ok()?.logs(),
-        output: running.process.output(),
-    })
+pub fn server_log(_app: &App, _id: &str) -> Option<ServerLog> {
+    None
 }
 
 /// The last lines of the server log on an SSH host.
@@ -141,9 +171,9 @@ pub fn set_enabled(app: &mut App, tx: &mut Tx, id: &str, enabled: bool) {
     state::set_enabled(app, tx, id, enabled);
 }
 
-/// Stops the server this app runs and starts it again, or starts one that had given up.
+/// Retries the attached connection when the old dialog asks to try again.
 pub fn restart_server(app: &mut App, tx: &mut Tx, id: &str) {
-    own_server::restart_server(app, tx, id);
+    state::restart(app, tx, id);
 }
 
 /// Forgets a saved environment and its token. The local server can only be turned off.
@@ -212,9 +242,9 @@ pub fn settings(app: &App) -> &DesktopSettings {
     &app.get::<Backend>().settings
 }
 
-/// Saves the change and restarts the server when it affects it.
+/// Saves desktop compatibility settings; there is no spawned server to restart.
 pub fn update_settings(app: &mut App, tx: &mut Tx, change: impl FnOnce(&mut DesktopSettings)) {
-    own_server::update_settings(app, tx, change);
+    state::update_settings(app, tx, change);
 }
 
 /// The WSL distros on this computer, or why there are none to list.

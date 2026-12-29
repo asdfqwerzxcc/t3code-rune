@@ -73,6 +73,19 @@ pub struct Chat {
     pub read_until: Option<i64>,
     pub draft: TextEdit,
     pub reply: Option<Reply>,
+    /// Dori DM message threads: reply counts, last reply time and unread per parent message.
+    pub threads: Vec<BotThread>,
+    /// The parent item id of the thread panel open beside the chat.
+    pub open_thread: Option<Id>,
+    /// Draft text of the thread panel's reply composer.
+    pub thread_draft: TextEdit,
+    /// Unsent drafts kept per parent item across closing and reopening a thread.
+    pub thread_drafts: HashMap<Id, TextEdit>,
+    /// Monotonic counter for locally generated thread reply message ids.
+    pub thread_seq: u64,
+    pub inbound: Vec<InboundItem>,
+    pub inbound_selected: Option<Id>,
+    pub inbound_reply: TextEdit,
     pub selected_message: Option<Id>,
     /// Failures whose message is shown.
     pub explained: HashSet<Id>,
@@ -94,6 +107,8 @@ pub struct Bots {
     pub selected: Option<BotRef>,
     pub chat: Option<Chat>,
     pub drafts: HashMap<ThreadRef, String>,
+    /// Thread reply drafts and open thread panels kept per bot chat across leaving it.
+    pub thread_drafts: crate::threads::ThreadDraftStore,
     pub details: Details,
     pub dialogs: Dialogs,
     pub expanded: HashSet<BotRef>,
@@ -193,6 +208,13 @@ pub fn register(app: &mut App) {
         crate::notices::chat_changed(app, tx, &changed.0);
         read_what_ended(app, tx, &changed.0);
         crate::details::run_changed(app, &changed.0);
+    });
+    app.on::<t3_store::ShellChanged>(|app, tx, _| {
+        // Some servers report a finished run on the shell row after the detail update, so the open
+        // chat checks again here; a run that ended in front of the user is read.
+        if let Some(thread) = bots(app).chat.as_ref().map(|chat| chat.thread.clone()) {
+            read_what_ended(app, tx, &thread);
+        }
     });
 }
 
@@ -392,16 +414,29 @@ pub fn sync_chat(app: &mut App, tx: &mut Tx) {
     }
     if let Some(chat) = state(app).chat.take() {
         let draft = chat.draft.text.clone();
+        let bots = state(app);
         if draft.trim().is_empty() {
-            state(app).drafts.remove(&chat.thread);
+            bots.drafts.remove(&chat.thread);
         } else {
-            state(app).drafts.insert(chat.thread.clone(), draft);
+            bots.drafts.insert(chat.thread.clone(), draft);
         }
+        crate::threads::save_chat_drafts(
+            &mut bots.thread_drafts,
+            &chat.thread,
+            chat.open_thread.as_ref(),
+            &chat.thread_draft,
+            &chat.thread_drafts,
+        );
         t3_store::close_thread(app, &chat.thread);
     }
     let Some((at, thread)) = wanted else { return };
     let read_until = app.get::<Store>().thread(&thread).and_then(|it| it.last_visited_at);
     let draft = bots(app).drafts.get(&thread).cloned().unwrap_or_default();
+    let saved = {
+        let store = &mut state(app).thread_drafts;
+        crate::threads::take_chat_drafts(store, &thread)
+    };
+    let (thread_drafts, open_thread, thread_draft) = crate::threads::restore_chat_threads(saved);
     state(app).chat = Some(Chat {
         at,
         thread: thread.clone(),
@@ -412,6 +447,14 @@ pub fn sync_chat(app: &mut App, tx: &mut Tx) {
         read_until: read_until.map(|at| at.0),
         draft: TextEdit::new(draft),
         reply: None,
+        threads: Vec::new(),
+        open_thread,
+        thread_draft,
+        thread_drafts,
+        thread_seq: 0,
+        inbound: Vec::new(),
+        inbound_selected: None,
+        inbound_reply: TextEdit::default(),
         selected_message: None,
         explained: HashSet::new(),
         asked: HashSet::new(),
@@ -433,9 +476,16 @@ pub fn sync_chat(app: &mut App, tx: &mut Tx) {
 }
 
 fn follow_chat(app: &mut App) {
-    for method in
-        ["bots.subscribeHiddenRuns", "bots.subscribeMessageReactions", "bots.subscribeOkCards"]
-    {
+    let mut methods = vec![
+        "bots.subscribeHiddenRuns",
+        "bots.subscribeMessageReactions",
+        "bots.subscribeOkCards",
+        "bots.subscribeInbound",
+    ];
+    if t3_prefs::server::is_helmr(app) {
+        methods.push("bots.subscribeThreads");
+    }
+    for method in methods {
         follow_in_chat(app, method);
     }
 }
@@ -443,18 +493,40 @@ fn follow_chat(app: &mut App) {
 fn follow_in_chat(app: &mut App, method: &'static str) {
     let Some(chat) = &bots(app).chat else { return };
     let thread = chat.thread.clone();
-    let payload = json!({ "threadId": thread.thread });
+    let payload = json!({ "threadId": thread.thread, "botId": chat.at.bot });
     let environment = thread.environment.clone();
     let stream = app.subscribe(&environment, method, payload, move |app, tx, event| {
         let Some(chat) = state(app).chat.as_mut().filter(|chat| chat.thread == thread) else {
             return;
         };
+        let mut visit_thread: Option<(BotRef, Id)> = None;
         match event {
             StreamEvent::Values(values) => {
                 let Some(mut value) = values.into_iter().next_back() else { return };
                 match method {
                     "bots.subscribeHiddenRuns" => chat.hidden = read(value),
                     "bots.subscribeOkCards" => chat.cards = read_list(&mut value, "cards"),
+                    "bots.subscribeInbound" => {
+                        chat.inbound = read_list(&mut value, "inbound");
+                        if chat
+                            .inbound_selected
+                            .as_ref()
+                            .is_some_and(|id| !chat.inbound.iter().any(|item| &item.id == id))
+                        {
+                            chat.inbound_selected = None;
+                        }
+                    }
+                    "bots.subscribeThreads" => {
+                        let incoming = read_list(&mut value, "threads");
+                        crate::threads::merge_threads(&mut chat.threads, incoming);
+                        // A reply arriving in the thread panel on screen is read at once.
+                        visit_thread = chat.open_thread.as_ref().and_then(|item_id| {
+                            chat.threads
+                                .iter()
+                                .find(|group| group.parent_item_id == *item_id && group.unread > 0)
+                                .map(|group| (chat.at.clone(), group.parent_id.clone()))
+                        });
+                    }
                     _ => {
                         chat.reactions.clear();
                         for reaction in read_list::<Reaction>(&mut value, "reactions") {
@@ -479,6 +551,9 @@ fn follow_in_chat(app: &mut App, method: &'static str) {
                     }
                 });
             }
+        }
+        if let Some((at, parent_id)) = visit_thread {
+            crate::threads::visit(app, tx, &at, &parent_id);
         }
     });
     if let Some(stream) = stream

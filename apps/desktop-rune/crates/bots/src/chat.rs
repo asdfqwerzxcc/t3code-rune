@@ -6,11 +6,11 @@ use rune::{Cx, El, GrowthSpec, ScrollSpec, TextStyle, Transition, Tx, col, el, r
 use t3_core::App;
 use t3_prefs::{Arg, t, tr};
 use t3_store::Store;
-use t3_ui::{Button, ButtonSize, Icon, busy, error_state, font, motion};
+use t3_ui::{Button, ButtonSize, Icon, busy, error_state, font, icon, motion};
 
 use crate::data::{BotRef, Chat, bot, bots, state};
 use crate::model::Bot;
-use crate::rows::{self, Row};
+use crate::rows::{self, BridgeState, Row};
 use crate::{bubbles, composer, events, ok_card, pets, rules};
 
 pub const LIST: &str = "bot-chat";
@@ -185,7 +185,66 @@ fn draw(app: &App, cx: &mut Cx<App>, rows: &[(String, Row)], index: usize) -> El
         }
         Row::Sessions(threads) => events::sessions(app, chat, threads),
         Row::Status { step, failed } => events::status(app, chat, step.as_ref(), failed.as_ref()),
+        Row::DoriStatus => {
+            bot(app, &chat.at).map_or_else(el, |bot| crate::dori_status::card(app, bot))
+        }
+        Row::Bridge(state) => bridge(app, chat, state),
         Row::Choices(run, choices) => events::choices(app, run, choices),
+    }
+}
+
+/// The HelmR bridge send state under the latest message: a typing placeholder while waiting, or
+/// the honest reason a message was not sent.
+fn bridge(app: &App, chat: &Chat, state: &BridgeState) -> El {
+    let c = &app.colors;
+    let Some(bot) = bot(app, &chat.at) else { return el() };
+    match state {
+        BridgeState::Waiting => {
+            let pet = rules::pet_state(app, &chat.at, bot, false);
+            row()
+                .key("dori-bridge")
+                .w_full()
+                .pb(16.0)
+                .role("status")
+                .label(t(app, "Waiting for Dori", &[]))
+                .child(
+                    row()
+                        .min_h(32.0)
+                        .items_center()
+                        .gap(8.0)
+                        .px(12.0)
+                        .radius(16.0)
+                        .fill(c.hover())
+                        .child(pets::of_bot(app, &chat.at, &bot.pet, &pet, 22.0))
+                        .child(motion::label(
+                            t(app, "Waiting for Dori…", &[]),
+                            font::ROW,
+                            c.text_muted,
+                        )),
+                )
+        }
+        BridgeState::Failed(error) => col()
+            .key("dori-bridge")
+            .w_full()
+            .pb(16.0)
+            .gap(4.0)
+            .items_start()
+            .child(
+                row()
+                    .min_h(32.0)
+                    .items_center()
+                    .gap(8.0)
+                    .px(12.0)
+                    .radius(16.0)
+                    .fill(c.hover())
+                    .role("status")
+                    .label(t(app, "Not sent to Dori", &[]))
+                    .child(icon(Icon::TriangleAlert, 16.0).color(c.attention))
+                    .child(text(t(app, "Not sent to Dori", &[])).font(font::ROW).color(c.text)),
+            )
+            .children(error.as_ref().map(|why| {
+                text(why.clone()).font(font::SMALL).color(c.error).pl(12.0).wrap_anywhere()
+            })),
     }
 }
 

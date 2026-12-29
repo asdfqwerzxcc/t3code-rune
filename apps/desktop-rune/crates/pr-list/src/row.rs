@@ -50,8 +50,10 @@ pub fn status(app: &App, row: &Entry) -> Option<(Icon, String, Tone)> {
         say(Icon::PenLine, "Changes requested", Tone::Warning)
     } else if row.is_draft {
         say(Icon::GitPullRequestDraft, "Draft", Tone::Neutral)
-    } else if row.viewer_review_requested {
+    } else if row.viewer_review_requested == Some(true) {
         say(Icon::Eye, "Your review", Tone::Warning)
+    } else if row.review_state_unavailable && row.viewer_review_requested.is_none() {
+        say(Icon::CircleHelp, "Review state unavailable", Tone::Neutral)
     } else if checks(Checks::Pending) {
         say(Icon::Clock, "Checks running", Tone::Neutral)
     } else if decided(Review::Required) {

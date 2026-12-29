@@ -13,7 +13,6 @@ use crate::message::Message;
 
 /// `ORCHESTRATION_PROTOCOL_VERSION` in `packages/contracts/src/environment.ts`.
 const PROTOCOL: u32 = 2;
-const PROBE_LIMIT: Duration = Duration::from_secs(1);
 const REQUEST_LIMIT: Duration = Duration::from_secs(10);
 /// From the first request to an open socket.
 const CONNECT_LIMIT: Duration = Duration::from_secs(15);
@@ -59,14 +58,6 @@ impl Descriptor {
         };
         Err(Failure::blocked(Blocked::Unsupported, Message::new(text).with("host", &self.label)))
     }
-}
-
-/// Whether the server at this address answers and is the one started with `secret`.
-pub fn is_ready(http_base: &str, secret: &str) -> bool {
-    let challenge = crate::random::hex::<16>();
-    let url = format!("{http_base}/.well-known/t3/desktop-readiness?challenge={challenge}");
-    let ask = || agent(PROBE_LIMIT).get(url).call()?.into_body().read_to_string();
-    ask().is_ok_and(|reply| reply.contains(&crate::random::readiness_proof(secret, &challenge)))
 }
 
 /// Whether anything answers as a T3 server.

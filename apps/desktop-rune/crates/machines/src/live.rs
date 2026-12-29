@@ -27,6 +27,9 @@ const RECONNECT_GRACE: i64 = 20_000;
 pub const HOSTS: &str = "machineHosts";
 const SAMPLE_EVERY: Duration = Duration::from_secs(15);
 const LOOK_AGAIN: Duration = Duration::from_secs(3);
+/// Paired LAN devices can connect, drop and reconnect at any time; keep their cards live while
+/// the Machines page is visible.
+const STATUS_POLL: Duration = Duration::from_secs(2);
 
 /// A machine in the list.
 pub struct Machine {
@@ -61,7 +64,14 @@ pub struct Machines {
     pub placed: RefCell<HashMap<String, usize>>,
     pub details: Option<Details>,
     pub adding: AddForm,
+    /// Real HelmR LAN direct pairing dialog state.
+    pub pairing: crate::pair::Pairing,
+    /// A status request is on its way and no answer has arrived yet.
+    pub waiting: bool,
+    /// The status source's own error, shown instead of stale or fabricated rows.
+    pub error: Option<String>,
     showing: bool,
+    poll_generation: u64,
     /// Nobody can see the window, so the servers are not followed.
     hidden: bool,
     recheck_at: Option<i64>,
@@ -165,8 +175,11 @@ pub fn register(app: &mut App) {
 
 /// The page is on screen: follow every server.
 pub fn start(app: &mut App, tx: &mut Tx) {
-    app.get_mut::<Machines>().showing = true;
-    app.get_mut::<Machines>().hidden = false;
+    let machines = app.get_mut::<Machines>();
+    machines.showing = true;
+    machines.hidden = false;
+    machines.poll_generation = machines.poll_generation.wrapping_add(1);
+    let generation = machines.poll_generation;
     for environment in app.environments.keys().cloned().collect::<Vec<_>>() {
         if !app.get::<Machines>().is_connected(&environment) {
             meet(app, &environment);
@@ -174,12 +187,25 @@ pub fn start(app: &mut App, tx: &mut Tx) {
         follow(app, &environment);
     }
     refresh(app, tx);
+    poll_status(app, generation);
+}
+
+fn poll_status(app: &mut App, generation: u64) {
+    after(app, STATUS_POLL, move |app, tx| {
+        let machines = app.get_mut::<Machines>();
+        if !machines.showing || machines.hidden || machines.poll_generation != generation {
+            return;
+        }
+        refresh_now(app, tx);
+        poll_status(app, generation);
+    });
 }
 
 /// The page is gone. Servers stop reaching machines that nobody follows.
 pub fn stop(app: &mut App) {
     let machines = app.get_mut::<Machines>();
     machines.showing = false;
+    machines.poll_generation = machines.poll_generation.wrapping_add(1);
     machines.servers.values_mut().for_each(unfollow);
 }
 
@@ -294,7 +320,8 @@ fn hear_machines(server: &mut Server, event: StreamEvent) {
     match event {
         StreamEvent::Values(values) => {
             for event in values.into_iter().filter_map(|it| MachinesEvent::deserialize(it).ok()) {
-                server.answered |= matches!(event, MachinesEvent::Cards { .. });
+                server.answered |=
+                    matches!(event, MachinesEvent::Cards { .. } | MachinesEvent::Error { .. });
                 if server.answered {
                     apply(&mut server.machines, event);
                 }
@@ -363,6 +390,23 @@ pub fn refresh(app: &mut App, tx: &mut Tx) {
                 machines.recheck_at = None;
                 refresh(app, tx);
             }
+        });
+    }
+    tx.animated();
+}
+
+/// Asks each connected server for a fresh machine-status read, once per call.
+pub fn refresh_now(app: &mut App, tx: &mut Tx) {
+    let environments: Vec<_> = app
+        .get::<Machines>()
+        .servers
+        .iter()
+        .filter(|(_, server)| server.connected)
+        .map(|(id, _)| id.clone())
+        .collect();
+    for environment in environments {
+        app.call(&environment, "machines.refreshStatus", json!({}), |app, tx, _| {
+            refresh(app, tx);
         });
     }
     tx.animated();
@@ -438,9 +482,13 @@ impl Machines {
         };
 
         let mut sources = Vec::new();
+        let mut source_error: Option<String> = None;
         for (environment, server) in &mut self.servers {
             if server.answered {
                 server.answered_at = Some(now);
+            }
+            if source_error.is_none() {
+                source_error = server.machines.as_ref().and_then(|cards| cards.error.clone());
             }
             let recent = !server.answered && server.answered_at.is_some_and(&mut is_recent);
             sources.push(Source {
@@ -452,6 +500,8 @@ impl Machines {
                 linked: server.linked.clone(),
             });
         }
+        self.waiting = self.servers.values().any(|server| server.connected && !server.answered);
+        self.error = source_error;
         // Connected ones first: they report their own machines and relay the rest.
         sources.sort_by_cached_key(|source| (!source.connected, source.label.to_lowercase()));
 
@@ -496,7 +546,11 @@ impl Machines {
             let seen_at = held
                 .filter(|held| sampled_at(&held.entry) == sampled_at(&entry))
                 .map_or(now, |held| held.seen_at);
-            let icon = look.map_or_else(|| "server".to_owned(), |look| look.icon.clone());
+            let icon = if entry.card.as_ref().is_some_and(|card| card.kind == CardKind::Lan) {
+                "laptop".to_owned()
+            } else {
+                look.map_or_else(|| "server".to_owned(), |look| look.icon.clone())
+            };
             machines.push(Arc::new(Machine { entry, icon, health, seen_at }));
         }
         self.groups = group(machines, &self.groups.attention);

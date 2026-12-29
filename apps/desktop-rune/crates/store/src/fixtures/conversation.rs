@@ -487,3 +487,112 @@ pub(super) fn asking(now: Timestamp) -> Value {
     );
     it.into_projection(json!({ "thread": thread, "runtimeRequests": requests }))
 }
+
+/// A waiting design-review card: versioned choices with shot groups, a recommended choice and a
+/// reference-only one, with no answer yet.
+pub(super) fn review(now: Timestamp) -> Value {
+    review_at(now, "v2")
+}
+
+pub(super) fn review_at(now: Timestamp, version: &str) -> Value {
+    review_projection(now, review_questions(version, true))
+}
+
+/// The same review card, but a single-select question, so "None of these" is still reachable.
+pub(super) fn review_single_at(now: Timestamp, version: &str) -> Value {
+    review_projection(now, review_questions(version, false))
+}
+
+/// A two-question review card, for header/footer counts when a new card version arrives.
+pub(super) fn review_two_at(now: Timestamp, version: &str) -> Value {
+    let mut questions = review_questions(version, true);
+    questions.as_array_mut().expect("questions").push(json!({
+        "id": "density",
+        "header": "Density",
+        "question": "How dense should the account list be?",
+        "version": version,
+        "multiSelect": true,
+        "allowCustomAnswer": true,
+        "options": [
+            { "label": "Comfortable", "description": "More room per row", "value": "comfortable" },
+            { "label": "Compact", "description": "More accounts at once", "value": "compact" }
+        ]
+    }));
+    review_projection(now, questions)
+}
+
+fn review_questions(version: &str, multi_select: bool) -> Value {
+    json!([{
+        "id": "design",
+        "header": "Design review",
+        "question": "Compare account picker designs",
+        "version": version,
+        "multiSelect": multi_select,
+        "allowCustomAnswer": true,
+        "options": [
+            {
+                "label": "A. Auto account", "description": "One suggested account, filled in by default",
+                "value": "A", "recommended": true,
+                "shots": [
+                    { "id": "a-desktop", "group": "Desktop", "label": "A desktop",
+                      "caption": "1440\u{d7}900", "attachmentId": "att-review-a-desktop",
+                      "alt": "Auto account desktop mock with one suggested account" },
+                    { "id": "a-mobile", "group": "Mobile", "label": "A mobile",
+                      "caption": "390\u{d7}844", "attachmentId": "att-review-a-mobile" }
+                ]
+            },
+            {
+                "label": "B. One picker", "description": "A single picker for every account",
+                "value": "B",
+                "shots": [
+                    { "id": "b-light", "group": "Light", "label": "B light",
+                      "caption": "1440\u{d7}900", "attachmentId": "att-review-b-light" },
+                    { "id": "b-dark", "group": "Dark", "label": "B dark",
+                      "caption": "1440\u{d7}900", "attachmentId": "att-review-b-dark" }
+                ]
+            },
+            {
+                "label": "C. Account pools", "description": "Grouped accounts sharing one pool",
+                "value": "C",
+                "shots": [
+                    { "id": "c-desktop", "group": "Desktop", "label": "C desktop",
+                      "caption": "1440\u{d7}900", "attachmentId": "att-review-c-desktop" }
+                ]
+            },
+            {
+                "label": "D. Moving mid-thread", "description": "Reference only: keeps the dialog open",
+                "value": "D", "reference": true
+            }
+        ]
+    }])
+}
+
+/// The same review card with custom answers disabled (no shared comment or per-choice notes).
+pub(super) fn review_no_custom_at(now: Timestamp, version: &str) -> Value {
+    let mut questions = review_questions(version, true);
+    for question in questions.as_array_mut().into_iter().flatten() {
+        question["allowCustomAnswer"] = json!(false);
+    }
+    review_projection(now, questions)
+}
+
+fn review_projection(now: Timestamp, questions: Value) -> Value {
+    let mut it = Script::new("review", now.plus(-6 * MINUTE));
+    it.ask("Show me a few directions for the account picker.", "running", json!({}));
+    it.say("I put three directions side by side, with a fourth for reference.", "commentary");
+    let asked = it.at;
+    it.item(
+        "user_input_request",
+        "waiting",
+        json!({
+            "requestId": "review",
+            "questions": questions
+        }),
+    );
+    let requests = json!([{
+        "id": "review", "nodeId": "node", "kind": "user_input", "status": "pending",
+        "createdAt": asked, "responseCapability": { "type": "live" },
+    }]);
+    let thread = settings(now, "review", "Compare account picker designs", json!({}));
+    it.into_projection(json!({ "thread": thread, "runtimeRequests": requests }))
+}

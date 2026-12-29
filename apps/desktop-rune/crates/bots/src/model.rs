@@ -51,6 +51,87 @@ records! {
         notice: Option<BotNotice>,
         /// The approval or question its own chat waits on.
         asking: Option<BotNotice>,
+        /// What the HelmR Dori adapter reports about local Dori state; absent on other bots.
+        dori_status: Option<DoriStatus>,
+    }
+    /// Compact human Dori state for the HelmR bot surfaces (no transport refs, pids or units).
+    DoriStatus {
+        available: bool,
+        /// `active`, `configured` or `not_set`.
+        lead: Id,
+        duty: Id,
+        /// `up`, `stale` or `down`.
+        supervisor: Id,
+        lanes_open: u64,
+        lanes_total: u64,
+        backlog_open: u64,
+        backlog_decide: u64,
+        approvals_pending: u64,
+        inbound_files: u64,
+        /// The HelmR bridge send state: `idle`, `waiting` or `failed`.
+        bridge: Id,
+        bridge_error: Option<String>,
+        backlog_items: Vec<DoriBacklogItem>,
+        /// Recent Dori lanes shown read-only in the HelmR details Sessions section.
+        sessions: Vec<DoriSession>,
+        /// Dori replies the host has not seen read yet.
+        unread: u64,
+    }
+    DoriBacklogItem {
+        id: Id,
+        title: String,
+        decision: String,
+    }
+    /// One real Dori lane, read from the local Dori state without writing it.
+    DoriSession {
+        id: Id,
+        title: String,
+        /// `working`, `done`, `dropped` or `lost`.
+        status: Id,
+        started_at: Timestamp,
+        last_activity_at: Option<Timestamp>,
+    }
+    /// One real Dori loop pass from the local Dori state, read-only.
+    DoriActivity {
+        id: Id,
+        at: Timestamp,
+        started: Vec<String>,
+        held: Vec<String>,
+        asked: Vec<String>,
+        synced: Vec<String>,
+        findings: Vec<String>,
+        reclaimed: Vec<String>,
+        lanes_open: u64,
+        backlog_open: u64,
+        backlog_decide: u64,
+        running: u64,
+    }
+    /// One inbound message in the bot's persistent HelmR Inbound store.
+    InboundItem {
+        id: Id,
+        bot_id: Id,
+        source: String,
+        channel: String,
+        sender: String,
+        text: String,
+        received_at: Timestamp,
+        dedupe_key: String,
+        status: Id,
+        seen_at: Option<Timestamp>,
+        reply: Option<String>,
+        replied_at: Option<Timestamp>,
+        reply_status: Option<Id>,
+        reply_error: Option<String>,
+        reply_action: Option<Id>,
+        origin_device_id: Option<Id>,
+        origin_address: Option<String>,
+        origin_message_id: Option<Id>,
+        /// The Dori DM message this inbound is a thread reply to, when it was sent in a thread.
+        parent_id: Option<Id>,
+        dori_push_status: Option<Id>,
+        dori_push_error: Option<String>,
+        dori_pushed_at: Option<Timestamp>,
+        duplicate: Option<bool>,
     }
     BotNotice { at: Timestamp, run_id: Option<Id>, notice: RunNotice, }
     /// What a run is to tell the user, by `tag`.
@@ -84,6 +165,26 @@ records! {
     QuietHours { from: String, to: String, time_zone: String, }
     ReplyChoices { run_id: Id, choices: Vec<String>, }
     LastReply { text: String, at: Timestamp, }
+    /// One message thread under the Dori DM: its parent message and the replies in order.
+    BotThread {
+        /// Host message id of the parent, used for thread visit/reply calls.
+        parent_id: Id,
+        parent_item_id: Id,
+        parent_message_id: Id,
+        read_at: u64,
+        unread: u64,
+        reply_count: u64,
+        last_reply_at: u64,
+        replies: Vec<BotThreadReply>,
+    }
+    BotThreadReply {
+        id: Id,
+        item_id: Id,
+        message_id: Id,
+        parent_id: Id,
+        role: Id,
+        at: u64,
+    }
     BotRun {
         run_id: Id,
         trigger: Option<Id>,

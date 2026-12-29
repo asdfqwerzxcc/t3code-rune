@@ -31,6 +31,8 @@ pub(crate) enum How {
     Background,
     AndNew,
     AndNext,
+    /// Stops the current turn and sends this message as its replacement.
+    Restart,
 }
 
 /// What the main button does now.
@@ -125,11 +127,14 @@ pub(crate) fn resume(app: &mut App, tx: &mut Tx, thread: &ThreadRef) {
         return;
     }
     let is_held = t3_queue::is_held(app, thread);
+    if is_held {
+        // A stopped run with a held queue resumes the queue directly; do not send a synthetic
+        // "continue" prompt that would still leave the held entries behind it.
+        app.emit(tx, t3_store::MessageSending(thread.clone()));
+        t3_queue::resume(app, tx, thread);
+        return;
+    }
     let Some(run) = cut_off_run(app, thread) else {
-        if is_held {
-            app.emit(tx, t3_store::MessageSending(thread.clone()));
-            t3_queue::resume(app, tx, thread);
-        }
         return;
     };
     let choice = t3_model_picker::prepare_send(app, tx, thread);
@@ -157,6 +162,14 @@ pub(crate) fn resume(app: &mut App, tx: &mut Tx, thread: &ThreadRef) {
         }
     });
     tx.animated();
+}
+
+/// Stops the active run and sends the written message as its replacement.
+pub(crate) fn restart_send(app: &mut App, tx: &mut Tx, thread: &ThreadRef) {
+    if !stop::can_stop(app, thread) || t3_queue::is_editing(app, thread) {
+        return;
+    }
+    send(app, tx, thread, How::Restart);
 }
 
 /// Sends what is written, or says why it cannot. The composer is empty at once; a failure brings
@@ -366,7 +379,11 @@ fn words(error: &RpcError) -> String {
 fn dispatch(app: &mut App, tx: &mut Tx, thread: &ThreadRef, sent: Sent, how: How) {
     let choice = t3_model_picker::prepare_send(app, tx, thread);
     let message = NewMessage {
-        mode: mode(app, thread, how == How::Alternate),
+        mode: if how == How::Restart {
+            SendMode::Restart
+        } else {
+            mode(app, thread, how == How::Alternate)
+        },
         model_selection: Some(choice.model.clone()),
         fresh_context: sent.fresh,
         ..sent.message()

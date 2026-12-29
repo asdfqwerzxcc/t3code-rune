@@ -8,9 +8,11 @@ mod copy;
 mod data;
 mod details;
 mod dialogs;
+mod dori_status;
 mod events;
 mod files;
 mod header;
+mod inbound;
 mod list;
 mod model;
 pub mod notices;
@@ -24,6 +26,7 @@ mod rows;
 mod rules;
 mod started_by;
 mod strip;
+mod threads;
 
 use std::collections::BTreeSet;
 
@@ -87,7 +90,10 @@ pub fn open_settings(app: &mut App, tx: &mut Tx, environment: &EnvironmentId, bo
 /// A bot's own chat is not watched. Scenes may run without bots.
 pub fn watch_item(app: &App, thread: &ThreadRef) -> Option<t3_ui::MenuItem> {
     app.try_get::<data::Bots>()?;
-    if is_bot_thread(app, thread) || data::all(app).next().is_none() {
+    if t3_prefs::server::is_helmr(app)
+        || is_bot_thread(app, thread)
+        || data::all(app).next().is_none()
+    {
         return None;
     }
     let thread = thread.clone();

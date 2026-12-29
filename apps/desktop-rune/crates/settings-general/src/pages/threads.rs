@@ -21,18 +21,22 @@ const TITLES: &str = "thread-title-instructions";
 
 pub fn view(app: &App, _cx: &mut Cx<App>) -> El {
     let scoped = Scoped::new(app);
-    let mut sections = vec![
-        section(app, "New projects", new_projects(app, &scoped)),
-        section(app, "New threads", new_threads(app, &scoped)).key("project-defaults"),
-    ];
-    if !scoped.in_project() {
-        sections.push(section(app, "Snooze", [snooze::view(app, &scoped)]));
+    let helmr = t3_prefs::server::is_helmr(app);
+    let mut sections = Vec::new();
+    if !helmr {
+        sections.push(section(app, "New projects", new_projects(app, &scoped)));
     }
-    sections.push(section(app, "Usage limits", usage_limits(app, &scoped)));
-    if !scoped.targets.is_empty() {
-        sections.push(section(app, "Auto-settle", auto_settle(app, &scoped)));
+    sections.push(section(app, "New threads", new_threads(app, &scoped)).key("project-defaults"));
+    if !helmr {
+        if !scoped.in_project() {
+            sections.push(section(app, "Snooze", [snooze::view(app, &scoped)]));
+        }
+        sections.push(section(app, "Usage limits", usage_limits(app, &scoped)));
+        if !scoped.targets.is_empty() {
+            sections.push(section(app, "Auto-settle", auto_settle(app, &scoped)));
+        }
+        sections.push(section(app, "Text generation", text_generation(app, &scoped)));
     }
-    sections.push(section(app, "Text generation", text_generation(app, &scoped)));
     page(sections)
 }
 
@@ -105,7 +109,7 @@ fn nothing(app: &App, words: &str) -> El {
 fn new_threads(app: &App, scoped: &Scoped) -> Vec<El> {
     let environments = environments(scoped);
     let mut rows = vec![default_model(app, scoped, &environments)];
-    if !scoped.in_project() {
+    if !scoped.in_project() && !t3_prefs::server::is_helmr(app) {
         rows.push(fallback_model(app, scoped, &environments));
     }
     rows.push(permissions(app, scoped));

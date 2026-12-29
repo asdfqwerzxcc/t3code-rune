@@ -1,0 +1,28 @@
+[package]
+name = "helmr-t3shim"
+version = "0.1.0"
+edition = "2024"
+publish = false
+license = "MIT"
+
+[lib]
+name = "helmr_t3shim"
+path = "src/lib.rs"
+test = false
+doctest = false
+
+[[bin]]
+name = "helmr-t3shim"
+path = "src/main.rs"
+
+[dependencies]
+serde_json = { workspace = true }
+tungstenite = "0.30"
+
+[dev-dependencies]
+rune = { workspace = true }
+t3-attachments = { path = "../attachments" }
+t3-core = { path = "../core" }
+t3-prefs = { path = "../prefs" }
+t3-store = { path = "../store" }
+t3-ui = { path = "../ui" }

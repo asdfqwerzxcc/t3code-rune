@@ -1,20 +1,25 @@
 //! What the bot did on its own, newest first.
 
-use rune::{El, Tx, col, row, text};
+use rune::{El, Tx, col, el, row, text};
 use t3_core::App;
-use t3_prefs::{Arg, t, t_in, tr};
+use t3_prefs::{Arg, server, t, t_in, tr};
 use t3_ui::{Button, ButtonKind, ButtonSize, font};
 
 use super::{Part, details, details_mut, listed, opens, read_part, small};
 use crate::chat;
 use crate::data::all;
-use crate::model::ActivityEntry;
+use crate::model::{ActivityEntry, DoriActivity};
 
 pub const PAGE: u32 = 50;
 /// The most runs the server lists at once.
 const MOST: u32 = 500;
 
 pub fn view(app: &App) -> El {
+    if server::is_helmr(app) {
+        return listed(app, Part::Activity, &details(app).dori_activity, |runs| {
+            helmr_view(app, runs)
+        });
+    }
     listed(app, Part::Activity, &details(app).activity, |runs| {
         if runs.is_empty() {
             return small(app, t(app, "No runs on its own yet.", &[]));
@@ -35,6 +40,58 @@ pub fn view(app: &App) -> El {
         let rows = merged(runs).into_iter().map(|(run, quiet)| entry(app, run, quiet));
         col().w_full().gap(8.0).children(rows).child(row().children(more))
     })
+}
+
+/// Real Dori loop passes, newest first; read-only, with the counts the loop itself reported.
+fn helmr_view(app: &App, runs: &[DoriActivity]) -> El {
+    if runs.is_empty() {
+        return small(app, t(app, "No runs on its own yet.", &[]));
+    }
+    let c = &app.colors;
+    let now = t3_prefs::now_ms();
+    let tr = tr(app);
+    let rows = runs.iter().map(|run| {
+        let mut parts: Vec<String> = Vec::new();
+        if !run.started.is_empty() {
+            parts.push(format!("Started {}", run.started.join(", ")));
+        }
+        if !run.reclaimed.is_empty() {
+            parts.push(format!("Reclaimed {}", run.reclaimed.join(", ")));
+        }
+        if !run.synced.is_empty() {
+            parts.push(format!("Synced {}", run.synced.join(", ")));
+        }
+        if !run.held.is_empty() {
+            parts.push(format!("Held {}", run.held.len()));
+        }
+        if !run.asked.is_empty() {
+            parts.push(format!("{} awaiting a decision", run.asked.len()));
+        }
+        if !run.findings.is_empty() {
+            parts.push(format!("Findings: {}", run.findings.join("; ")));
+        }
+        let summary =
+            if parts.is_empty() { t(app, "Nothing to report", &[]) } else { parts.join(" · ") };
+        let counts = format!(
+            "Lanes {} · Backlog {} open ({} to decide) · {} running",
+            run.lanes_open, run.backlog_open, run.backlog_decide, run.running
+        );
+        col()
+            .key(format!("dori-run-{}", run.id))
+            .w_full()
+            .gap(2.0)
+            .child(
+                row()
+                    .w_full()
+                    .min_w(0.0)
+                    .gap(6.0)
+                    .child(text(summary).font(font::SMALL_MEDIUM).color(c.text).truncate().shrink())
+                    .child(el().grow(1.0))
+                    .child(text(tr.day_time(run.at.0, now)).font(font::SMALL).color(c.text_faint)),
+            )
+            .child(text(counts).font(font::SMALL).color(c.text_muted).truncate())
+    });
+    col().w_full().gap(8.0).children(rows)
 }
 
 /// Runs in a row that had nothing to report, as one: the newest, and how many there were.

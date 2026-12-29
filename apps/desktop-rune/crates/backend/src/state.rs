@@ -1,8 +1,8 @@
 //! The environments and servers behind the public functions.
 
 use std::collections::VecDeque;
+use std::sync::Arc;
 use std::sync::mpsc::{Receiver, Sender, channel};
-use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use rune::Tx;
@@ -12,16 +12,12 @@ use crate::catalog::{Catalog, Route, Saved, Secrets};
 use crate::connection::{
     Blocked, Connection, ConnectionStatus, Connector, Failure, Link, Phase, Update,
 };
-use crate::connectors::{Credential, OwnServer, Paired, attached_server};
+use crate::connectors::{OwnServer, Paired, attached_server};
 use crate::http::Descriptor;
 use crate::message::Message;
-use crate::own_server::{add_own_server, save_settings, start_server, stop_server};
-use crate::paths::Home;
-use crate::server::launch::persistent_id;
-use crate::server::{Server, ServerPhase, ServerStatus};
+use crate::paths::{Home, persistent_id};
 use crate::settings::DesktopSettings;
 use crate::ssh::{Ask, PasswordQuestion, Passwords, Ssh, SshTarget};
-use crate::wsl;
 use crate::{LOCAL, QUIT_LIMIT, WSL};
 
 /// Emitted when a connection or server is added, removed or changes its status.
@@ -58,10 +54,7 @@ pub struct Entry {
     /// Tells late news from a connection that was replaced under the same id.
     pub serial: u64,
     pub connection: Option<Connection>,
-    pub server: Option<Running>,
-    /// Where the connector finds the server this app runs.
-    pub address: Arc<Mutex<Option<String>>>,
-    /// The connection's own view, before the server's state is taken into account.
+    /// The connection's own view.
     pub status: ConnectionStatus,
 }
 
@@ -70,39 +63,10 @@ impl Entry {
         self.connection.as_ref()
     }
 
-    /// A server that is still starting is not a connection that is turned off.
+    /// The attached connection's status is the only status.
     pub fn settle(&mut self) {
         self.info.status = self.status.clone();
-        let Some(server) = &self.server else { return };
-        if self.status.phase != Phase::Available || !self.info.enabled {
-            return;
-        }
-        let status = &server.status;
-        self.info.status = match status.phase {
-            ServerPhase::Off => return,
-            ServerPhase::Stopped => ConnectionStatus {
-                phase: Phase::Blocked,
-                failure: status.failure.as_ref().map(|failure| {
-                    Failure::blocked(Blocked::Configuration, failure.reason.clone())
-                }),
-                ..Default::default()
-            },
-            _ => ConnectionStatus {
-                phase: Phase::Connecting,
-                attempt: status.restarts + 1,
-                failure: status
-                    .failure
-                    .as_ref()
-                    .map(|failure| Failure::transient(failure.reason.clone())),
-                retry_at_ms: None,
-            },
-        };
     }
-}
-
-pub struct Running {
-    pub process: Server,
-    pub status: ServerStatus,
 }
 
 type Job = Box<dyn FnOnce() + Send>;
@@ -110,10 +74,6 @@ type Job = Box<dyn FnOnce() + Send>;
 pub struct Backend {
     pub home: Result<Home, String>,
     pub settings: DesktopSettings,
-    /// What the running server was started with.
-    pub server_settings: Arc<Mutex<DesktopSettings>>,
-    /// Signs the bootstrap credentials of this run.
-    pub secret: String,
     catalog: Catalog,
     pub secrets: Result<Secrets, String>,
     pub passwords: Passwords,
@@ -131,9 +91,7 @@ impl Backend {
         let (writer, jobs) = channel::<Job>();
         std::thread::spawn(move || jobs.into_iter().for_each(|job| job()));
         Self {
-            server_settings: Arc::new(Mutex::new(settings.clone())),
             settings,
-            secret: crate::random::hex::<32>(),
             catalog: home.as_ref().map(Catalog::load).unwrap_or_default(),
             secrets: home.as_ref().map(Secrets::new).map_err(Clone::clone),
             passwords: Passwords::default(),
@@ -191,30 +149,15 @@ pub fn background<T: Send + 'static>(
 
 pub fn start(app: &mut App) {
     if let Some((url, token)) = attached_server() {
-        let connector = OwnServer {
-            address: Arc::new(Mutex::new(Some(url.clone()))),
-            credential: Credential::Once(token),
-            token: None,
-        };
+        let connector = OwnServer { url: url.clone(), token };
         let info = info(LOCAL, ConnectionKind::Local, "Local environment", Some(url), true);
         add_entry(app, info, Some(Box::new(connector)));
-        return;
-    }
-    let settings = app.get::<Backend>().settings.clone();
-    let wsl_only = cfg!(windows) && settings.wsl_only;
-    if !wsl_only {
+    } else {
+        // No bundled Node server exists to start. Without T3_URL/T3_TOKEN (normally supplied by
+        // the HelmR launcher), show an honest disabled local environment.
         let label = if cfg!(windows) { "Windows" } else { "Local environment" };
-        add_own_server(
-            app,
-            LOCAL,
-            ConnectionKind::Local,
-            label,
-            settings.local_environment_enabled,
-        );
-    }
-    if cfg!(windows) && (wsl_only || settings.wsl_backend_enabled) {
-        let label = wsl::label(settings.wsl_distro.as_deref(), !wsl_only);
-        add_own_server(app, WSL, ConnectionKind::Wsl, &label, true);
+        let info = info(LOCAL, ConnectionKind::Local, label, None, false);
+        add_entry(app, info, None);
     }
     for saved in app.get::<Backend>().catalog.environments.clone() {
         add_saved(app, saved);
@@ -253,14 +196,7 @@ pub fn add_entry(app: &mut App, info: ConnectionInfo, connector: Option<Box<dyn 
                 .update(move |app: &mut App, tx: &mut Tx| on_update(app, tx, &id, serial, update));
         })
     });
-    let entry = Entry {
-        info,
-        serial,
-        connection,
-        server: None,
-        address: Arc::default(),
-        status: ConnectionStatus::default(),
-    };
+    let entry = Entry { info, serial, connection, status: ConnectionStatus::default() };
     match backend.entries.iter_mut().find(|old| old.info.id == entry.info.id) {
         Some(old) => *old = entry,
         None => backend.entries.push(entry),
@@ -438,12 +374,10 @@ pub fn set_enabled(app: &mut App, tx: &mut Tx, id: &str, enabled: bool) {
     }
     entry.info.enabled = enabled;
     let id = Arc::clone(&entry.info.id);
+    if let Some(connection) = &entry.connection {
+        connection.enable(enabled);
+    }
     if &*id == LOCAL || &*id == WSL {
-        if enabled {
-            start_server(app, &id);
-        } else {
-            stop_server(app, tx, &id);
-        }
         let settings = &mut app.get_mut::<Backend>().settings;
         let field = if &*id == LOCAL {
             &mut settings.local_environment_enabled
@@ -453,9 +387,6 @@ pub fn set_enabled(app: &mut App, tx: &mut Tx, id: &str, enabled: bool) {
         *field = enabled;
         save_settings(app);
     } else {
-        if let Some(connection) = &entry.connection {
-            connection.enable(enabled);
-        }
         let known = backend.catalog.environments.iter_mut();
         if let Some(saved) = known.into_iter().find(|saved| *saved.environment_id == *id) {
             saved.enabled = enabled;
@@ -463,6 +394,35 @@ pub fn set_enabled(app: &mut App, tx: &mut Tx, id: &str, enabled: bool) {
         }
     }
     app.emit(tx, Changed);
+}
+
+pub fn restart(app: &mut App, _tx: &mut Tx, id: &str) {
+    if let Some(connection) = app.get::<Backend>().entry(id).and_then(Entry::worker) {
+        connection.retry();
+    }
+}
+
+pub fn update_settings(app: &mut App, tx: &mut Tx, change: impl FnOnce(&mut DesktopSettings)) {
+    let backend = app.get_mut::<Backend>();
+    let before = backend.settings.clone();
+    change(&mut backend.settings);
+    let now = backend.settings.clone();
+    if now == before {
+        return;
+    }
+    save_settings(app);
+    app.emit(tx, Changed);
+}
+
+pub fn save_settings(app: &App) {
+    let backend = app.get::<Backend>();
+    let settings = backend.settings.clone();
+    let Ok(home) = backend.home.clone() else { return };
+    backend.write(move || {
+        if let Err(error) = settings.save(&home) {
+            eprintln!("could not save the desktop settings: {error}");
+        }
+    });
 }
 
 pub fn remove(app: &mut App, tx: &mut Tx, id: &str) {
@@ -516,7 +476,6 @@ pub fn shutdown(app: &mut App) -> Shutdown {
     let mut closing = Vec::new();
     for entry in std::mem::take(&mut backend.entries) {
         closing.extend(entry.connection.map(|connection| connection.end()));
-        closing.extend(entry.server.map(|server| server.process.stop()));
     }
     let (done, written) = channel();
     backend.write(move || {

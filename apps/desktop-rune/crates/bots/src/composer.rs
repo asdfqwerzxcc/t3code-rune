@@ -137,6 +137,7 @@ pub fn view(app: &App, cx: &mut rune::Cx<App>, chat: &Chat) -> El {
                 Paste { text_chars: length, as_text: false },
             )
         });
+    let helmr = t3_prefs::server::is_helmr(app);
     let empty = chat.draft.text.trim().is_empty() && t3_attachments::count(app, &chat.thread) == 0;
     let send_button = Button::icon(Icon::ArrowUp, t(app, "Send", &[]))
         .key("send")
@@ -151,7 +152,7 @@ pub fn view(app: &App, cx: &mut rune::Cx<App>, chat: &Chat) -> El {
         .items_end()
         .gap(6.0)
         .padding(8.0)
-        .child(t3_attachments::attach_button(app, &chat.thread))
+        .children((!helmr).then(|| t3_attachments::attach_button(app, &chat.thread)))
         .child(el().grow(1.0).shrink().min_w(0.0).py(4.0).child(rune::auto_grow(editor, 1, 10)))
         .child(send_button);
     let field = col()
@@ -162,7 +163,7 @@ pub fn view(app: &App, cx: &mut rune::Cx<App>, chat: &Chat) -> El {
         .children(chat.reply.as_ref().map(|reply| answering(app, reply)))
         .child(el().w_full().px(8.0).child(t3_attachments::strip(app, cx, &chat.thread)))
         .child(line);
-    t3_attachments::drop_target(app, &chat.thread, field)
+    if helmr { field } else { t3_attachments::drop_target(app, &chat.thread, field) }
 }
 
 fn leave(app: &mut App, key: &KeyEvent, tx: &mut Tx) -> bool {

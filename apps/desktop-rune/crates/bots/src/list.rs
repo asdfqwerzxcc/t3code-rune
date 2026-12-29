@@ -22,6 +22,7 @@ const PET: f32 = 24.0;
 /// it is closed. None when no connected server has bots turned on.
 pub fn section(app: &App) -> Option<El> {
     let c = &app.colors;
+    let helmr = t3_prefs::server::is_helmr(app);
     let bots = bots(app);
     if bots.machines.is_empty() {
         return None;
@@ -51,10 +52,10 @@ pub fn section(app: &App) -> Option<El> {
         .child(text(title).font(font::SMALL_MEDIUM).color(c.text_muted).group_color(c.text))
         .child(el().grow(1.0))
         .children((!open).then(|| crate::strip::view(app, &order, shown.as_ref())))
-        .child(new_bot(app))
+        .children((!helmr).then(|| new_bot(app)))
         .child(row().h(16.0).w(12.0).center().child(disclosure_chevron(app, open, 12.0)));
     let content = if order.is_empty() {
-        answered.then(|| make_first(app))
+        (answered && !helmr).then(|| make_first(app))
     } else {
         let rows = order.iter().enumerate().filter_map(|(index, at)| {
             let row = bot_row(app, at, bot(app, at)?, shown.as_ref() == Some(at) && open);
@@ -139,14 +140,24 @@ fn pressable(app: &App, label: String, open: bool) -> El {
 
 fn bot_row(app: &App, at: &BotRef, bot: &Bot, open: bool) -> El {
     let c = &app.colors;
+    let helmr_dori = t3_prefs::server::is_helmr(app) && &*bot.id == "dori";
     let status = rules::status(app, at, bot);
     let needs_you = status == BotStatus::NeedsYou;
     let sessions = sessions_of(app, at, bot);
     let running = sessions.iter().filter(|it| it.status == SessionStatus::Working).count();
-    let label = copy::status(app, at, &status).or_else(|| {
+    // The HelmR Dori adapter reports its bridge state, real last reply and own reply count.
+    let dori_bridge =
+        helmr_dori.then(|| bot.dori_status.as_ref().map(|status| &*status.bridge)).flatten();
+    let dori_label = bot
+        .dori_status
+        .as_ref()
+        .filter(|_| helmr_dori && status != BotStatus::Offline)
+        .and_then(|dori| crate::dori_status::bridge_label(app, dori));
+    let status_label = copy::status(app, at, &status).or_else(|| {
         let count = [("count", Arg::from(running as i64))];
         (running > 0).then(|| t(app, "{count} running", &count))
     });
+    let label = if helmr_dori && status != BotStatus::Offline { dori_label } else { status_label };
     let machine = has_namesake(app, at, bot).then(|| copy::machine(app, at)).flatten();
     let unread = rules::unread_of(app, at, bot);
     let new = || t(app, "{count} new", &[("count", Arg::from(unread as i64))]);
@@ -170,6 +181,8 @@ fn bot_row(app: &App, at: &BotRef, bot: &Bot, open: bool) -> El {
     let tint = match status {
         BotStatus::Working { .. } => c.link,
         _ if running > 0 => c.link,
+        _ if dori_bridge == Some("failed") => c.error,
+        _ if dori_bridge == Some("waiting") => c.link,
         _ => c.text_muted,
     };
     let label = label.filter(|_| !needs_you);

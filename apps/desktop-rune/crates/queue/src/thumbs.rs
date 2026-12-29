@@ -84,21 +84,26 @@ pub fn fetch(
     let (Some(base), Some(handle)) = (base, app.handle.clone()) else { return };
     app.get_mut::<Thumbs>().images.entry(attachment.clone()).or_insert(None);
     let resource = json!({ "resource": { "_tag": "attachment", "attachmentId": attachment } });
+    let auth_environment = environment.clone();
     app.call(environment, "assets.createUrl", resource, move |app, _, result| {
         let url = result.ok().and_then(|url| {
             Some(format!("{}{}", base.trim_end_matches('/'), url["relativeUrl"].as_str()?))
         });
         let Some(url) = url else { return done(app, None) };
+        let headers = app.server_headers(&auth_environment, "GET", &url);
         std::thread::spawn(move || {
-            let bytes = download(&url);
+            let bytes = download(&url, headers);
             handle.update(move |app: &mut App, _| done(app, bytes));
         });
     });
 }
 
-fn download(url: &str) -> Option<Vec<u8>> {
+fn download(url: &str, headers: Vec<(&'static str, String)>) -> Option<Vec<u8>> {
+    let request = headers
+        .into_iter()
+        .fold(ureq::get(url), |request, (name, value)| request.header(name, value));
     let mut bytes = Vec::new();
-    let mut body = ureq::get(url).call().ok()?.into_body().into_reader();
+    let mut body = request.call().ok()?.into_body().into_reader();
     body.read_to_end(&mut bytes).ok()?;
     Some(bytes)
 }

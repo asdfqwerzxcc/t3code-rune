@@ -379,11 +379,15 @@ fn render(script: &str, target: &SshTarget) -> String {
         }
     }
     let quoted = |value: &str| value.replace('\'', r"'\''");
+    // Compatibility constants for the existing remote-server launcher script; the desktop app
+    // no longer bundles or reads a local apps/server/package.json.
+    const REMOTE_SERVER_VERSION: &str = "0.1.17";
+    const REMOTE_SERVER_NODE_RANGE: &str = "^22.16 || ^23.11 || >=24.10";
     let mut script = script
         .replace("@@RELEASE_URL@@", &quoted(&mirror))
         .replace("@@RELEASE_URL_SHOWN@@", &quoted(&shown))
         .replace("@@STATE_KEY@@", &target.state_key())
-        .replace("@@ENGINE_RANGE@@", &quoted(&crate::manifest::SERVER.node_range));
+        .replace("@@ENGINE_RANGE@@", &quoted(REMOTE_SERVER_NODE_RANGE));
     let checkout = from_env("T3CODE_DEV_REMOTE_T3_SERVER_ENTRY_PATH");
     if let Some(entry) = checkout.filter(|_| cfg!(debug_assertions)) {
         script = script
@@ -394,7 +398,7 @@ fn render(script: &str, target: &SshTarget) -> String {
                 &format!("T3_NODE_SCRIPT_PATH={}", quote(entry.trim())),
             );
     }
-    script.replace("@@VERSION@@", &crate::manifest::SERVER.version)
+    script.replace("@@VERSION@@", REMOTE_SERVER_VERSION)
 }
 
 /// Login shells can print greetings, so the reply is the last line that is an object.

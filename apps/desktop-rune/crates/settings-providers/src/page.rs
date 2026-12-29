@@ -1,13 +1,16 @@
 //! The Providers page.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-use rune::{Cx, El, ScrollSpec, Tx, col, el, row};
+use rune::{Cx, El, ScrollSpec, Tx, col, el, row, text};
 use t3_core::{App, EnvironmentId, Route, intent};
 use t3_prefs::{next_ago_change, now_ms, server, t};
 use t3_settings_general::scope;
-use t3_ui::{Button, ButtonKind, ButtonSize, Empty, Icon, Tone, after, font, settings_card};
+use t3_ui::{
+    Button, ButtonKind, ButtonSize, Empty, Icon, SettingsRow, SettingsSection, Tone, after, font,
+    settings_card,
+};
 
 use crate::instances::{self, Row, Target, is_managed_codex};
 use crate::setup::{Kind, kind};
@@ -24,6 +27,8 @@ pub struct Page {
     is_shown: bool,
     detail: bool,
     saves: HashMap<Target, (i64, Option<bool>)>,
+    /// Catalog rows whose model list is expanded, by environment and provider instance.
+    models_open: HashSet<String>,
     /// The next change of "Checked 2m ago" is on its way.
     ticking: bool,
 }
@@ -190,6 +195,9 @@ fn content(app: &App, window: f32) -> Vec<El> {
     }
     add_view::dialog(app);
     chatgpt::dialog(app);
+    if t3_prefs::server::is_helmr(app) {
+        return vec![helmr_catalog(app, &env)];
+    }
     let mut sections = vec![providers(app, &env, window)];
     if server::has_setting(app, &env, "usageLimitSources") {
         sections.push(usage_sources::view(app, &env));
@@ -199,6 +207,79 @@ fn content(app: &App, window: f32) -> Vec<El> {
     }
     sections.push(advanced::view(app, &env));
     sections
+}
+
+fn helmr_catalog(app: &App, env: &EnvironmentId) -> El {
+    let providers = server::providers(app, env);
+    let mut rows = Vec::new();
+    for provider in providers {
+        let title = provider
+            .display_name
+            .clone()
+            .filter(|name| !name.trim().is_empty())
+            .unwrap_or_else(|| provider.instance_id.clone());
+        let auth = match provider.auth.status {
+            server::AuthStatus::Authenticated => "Authenticated",
+            server::AuthStatus::Unauthenticated => "Not authenticated",
+            server::AuthStatus::Unknown => "Auth unknown",
+        };
+        let count = provider.models.len();
+        let models = match count {
+            0 => "No models listed".to_string(),
+            1 => "1 model".to_string(),
+            count => format!("{count} models"),
+        };
+        let row_state = format!("{}:{}", env, provider.instance_id);
+        let open = app.get::<Page>().models_open.contains(&row_state);
+        let toggle_state = row_state.clone();
+        let toggle = Button::new(t!(app, "Models"))
+            .key(format!("provider-models-toggle-{}", provider.instance_id))
+            .kind(ButtonKind::GhostMuted)
+            .size(ButtonSize::Xs)
+            .chevron()
+            .expanded(open)
+            .on_press(move |app: &mut App, tx: &mut Tx| {
+                let open = &mut app.get_mut::<Page>().models_open;
+                if !open.remove(&toggle_state) {
+                    open.insert(toggle_state.clone());
+                }
+                tx.animated();
+            })
+            .build(app);
+        let mut row = SettingsRow::new(format!("provider:{}", provider.instance_id), title)
+            .description(format!("{auth} · {models}"))
+            .control(toggle);
+        if open && !provider.models.is_empty() {
+            row = row.below(model_chips(app, &provider));
+        }
+        rows.push(row.build(app));
+    }
+    let catalog = if rows.is_empty() {
+        SettingsRow::new("providers-empty", t!(app, "No providers")).build(app)
+    } else {
+        rows.remove(0)
+    };
+    let mut section = SettingsSection::new(t!(app, "Providers")).row(catalog);
+    for row in rows {
+        section = section.row(row);
+    }
+    let note =
+        rune::text(t!(app, "Read-only")).font(font::SMALL).color(app.colors.text_muted).wrap();
+    col().key("providers-helmr-readonly").w_full().gap(12.0).child(section.build(app)).child(note)
+}
+
+/// The provider's model slugs as a wrapped chip list, shown only once the row is expanded.
+fn model_chips(app: &App, provider: &server::ServerProvider) -> El {
+    let c = &app.colors;
+    let chips = provider.models.iter().map(|model| {
+        row()
+            .px(7.0)
+            .py(2.0)
+            .radius(6.0)
+            .fill(c.text.alpha(0.06))
+            .child(text(model.slug.clone()).font(font::SMALL).color(c.text_muted))
+    });
+    row().w_full().flex_wrap().gap(4.0).children(chips)
 }
 
 fn providers(app: &App, env: &EnvironmentId, window: f32) -> El {

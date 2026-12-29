@@ -1,57 +1,18 @@
 //! How this app reaches its own server and paired ones. SSH has its own module.
 
-use std::sync::{Arc, Mutex, PoisonError};
-
 use crate::catalog::Secrets;
-use crate::connection::{
-    Blocked, ConnectionEvents, Connector, Failure, FailureKind, Link, OnClose,
-};
+use crate::connection::{Blocked, ConnectionEvents, Connector, Failure, Link, OnClose};
 use crate::http;
 
-/// Signs in to a server this app started, or was told to use while developing.
+/// Connects to the local HelmR shim attached by the launcher (`T3_URL`/`T3_TOKEN`).
 pub struct OwnServer {
-    pub address: Arc<Mutex<Option<String>>>,
-    pub credential: Credential,
-    pub token: Option<String>,
-}
-
-pub enum Credential {
-    /// Derives a fresh credential for each sign-in.
-    Secret(String),
-    Once(String),
+    pub url: String,
+    pub token: String,
 }
 
 impl Connector for OwnServer {
     fn open(&mut self, on_close: OnClose, events: &mut ConnectionEvents) -> Result<Link, Failure> {
-        let address = self.address.lock().unwrap_or_else(PoisonError::into_inner).clone();
-        let base = address.ok_or_else(|| Failure::transient("The machine did not answer."))?;
-        let token = match &self.token {
-            Some(token) => token.clone(),
-            None => {
-                let credential = match &self.credential {
-                    Credential::Secret(secret) => crate::random::bootstrap_token(secret),
-                    Credential::Once(token) => token.clone(),
-                };
-                // A one-time token cannot be exchanged again if we abandon its reply.
-                let interruptible = matches!(self.credential, Credential::Secret(_));
-                http::sign_in(&base, &credential, interruptible.then_some(&mut *events))?
-            }
-        };
-        self.token = Some(token.clone());
-        http::open(&base, &token, None, on_close, events)
-            .inspect_err(|failure| {
-                if failure.is_sign_in() {
-                    self.token = None;
-                }
-            })
-            .map_err(|failure| {
-                // The next try signs in again, so this one is not the user's to fix.
-                if failure.is_sign_in() {
-                    Failure { kind: FailureKind::Transient, ..failure }
-                } else {
-                    failure
-                }
-            })
+        http::open(&self.url, &self.token, Some("helmr-host"), on_close, events)
     }
 }
 
@@ -81,7 +42,7 @@ impl Connector for Paired {
 
 /// `T3_URL` and `T3_TOKEN`: a throwaway server for development.
 pub fn attached_server() -> Option<(String, String)> {
-    if !cfg!(debug_assertions) {
+    if !cfg!(debug_assertions) && std::env::var("HELMR_ACTIVE").as_deref() != Ok("1") {
         return None;
     }
     let url = std::env::var("T3_URL").ok()?;

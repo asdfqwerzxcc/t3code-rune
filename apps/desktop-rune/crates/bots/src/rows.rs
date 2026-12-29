@@ -9,8 +9,15 @@ use t3_prefs::tr;
 use t3_store::{Attachment, Id, Item, ItemBody, Status, Store};
 
 use crate::data::{Chat, bot, bots};
-use crate::model::{Bot, HiddenRuns, OkCard, RunFailure};
+use crate::model::{Bot, BotThread, HiddenRuns, OkCard, RunFailure};
 use crate::rules::{self, SessionStatus, Step, session_status};
+
+/// The HelmR bridge state of the latest message sent from the Dori chat.
+#[derive(Clone, Debug, PartialEq)]
+pub enum BridgeState {
+    Waiting,
+    Failed(Option<String>),
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Row {
@@ -37,6 +44,10 @@ pub enum Row {
         step: Option<Step>,
         failed: Option<Id>,
     },
+    /// The HelmR Dori status seed, drawn as a compact card instead of a markdown bubble.
+    DoriStatus,
+    /// The HelmR bridge send state: a typing placeholder, or why the message was not sent.
+    Bridge(BridgeState),
     Choices(Id, Vec<String>),
 }
 
@@ -49,6 +60,82 @@ pub struct Bubble {
     pub joins_above: bool,
     pub joins_below: bool,
     pub seen: bool,
+    /// The thread under this message, when it has replies.
+    pub thread: Option<ThreadInfo>,
+    /// Drawn inside a thread panel (no reply-in-thread action on its own bubbles).
+    pub in_thread: bool,
+}
+
+/// A parent message's thread summary, shown on its bubble in the main timeline.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct ThreadInfo {
+    pub parent_id: Id,
+    pub reply_count: u64,
+    pub last_reply_at: i64,
+    pub unread: u64,
+}
+
+/// The thread group whose parent is this item (matched by T3 item id or its message id).
+pub fn thread_group<'a>(
+    threads: &'a [BotThread],
+    item: &Id,
+    message: &Id,
+) -> Option<&'a BotThread> {
+    threads.iter().find(|group| {
+        group.parent_item_id == *item
+            || (!group.parent_message_id.is_empty() && group.parent_message_id == *message)
+    })
+}
+
+/// The thread under the item, matched by T3 item id (or its message id as a fallback).
+pub fn thread_info(threads: &[BotThread], item: &Id, message: &Id) -> Option<ThreadInfo> {
+    let group = thread_group(threads, item, message)?;
+    Some(ThreadInfo {
+        parent_id: group.parent_id.clone(),
+        reply_count: group.reply_count,
+        last_reply_at: group.last_reply_at as i64,
+        unread: group.unread,
+    })
+}
+
+/// The parent message id carried by a T3 message item, when it is a thread reply.
+pub fn reply_parent(item: &Item) -> Option<&Id> {
+    match &item.body {
+        ItemBody::UserMessage(message) => message.parent_id.as_ref(),
+        ItemBody::AssistantMessage(message) => message.parent_id.as_ref(),
+        _ => None,
+    }
+}
+
+/// Whether an item belongs to a message thread rather than the main DM timeline. The parent link
+/// on the item itself covers the first frame after reopening cached detail, before the thread
+/// snapshot arrives; the snapshot ids cover older shims that did not send `parentId`.
+pub fn is_thread_reply(item: &Item, reply_items: &HashSet<Id>) -> bool {
+    reply_parent(item).is_some() || reply_items.contains(&item.id)
+}
+
+pub fn main_timeline_item(item: &Item, reply_items: &HashSet<Id>) -> bool {
+    !is_thread_reply(item, reply_items)
+}
+
+/// The active run's step, unless that run belongs to a thread reply: its working state belongs in
+/// the thread panel, not the main DM status pill.
+pub fn scope_step_to_main(
+    step: Option<Step>,
+    active_run: Option<&Id>,
+    reply_runs: &HashSet<Id>,
+) -> Option<Step> {
+    if active_run.is_some_and(|run| reply_runs.contains(run)) { None } else { step }
+}
+
+/// Every T3 item id that is a reply inside some message thread.
+pub fn thread_reply_items(threads: &[BotThread]) -> HashSet<Id> {
+    threads
+        .iter()
+        .flat_map(|group| group.replies.iter())
+        .filter(|reply| !reply.item_id.is_empty())
+        .map(|reply| reply.item_id.clone())
+        .collect()
 }
 
 /// A run of the bot's own that failed.
@@ -148,18 +235,36 @@ fn derive(app: &App, chat: &Chat, bot: &Bot) -> Vec<(String, Row)> {
         Some(hidden) => hidden,
         None => &from_runs,
     };
-    let said = shown_items(|| detail.items(), hidden);
+    let replies = thread_reply_items(&chat.threads);
+    let mut said = shown_items(|| detail.items(), hidden);
+    // Thread replies live in their thread panel, never in the main DM timeline.
+    said.retain(|(item, _)| main_timeline_item(item, &replies));
+    let reply_runs: HashSet<Id> = detail
+        .items()
+        .filter(|item| is_thread_reply(item, &replies))
+        .filter_map(|item| item.run_id.clone())
+        .collect();
     let sending: Vec<Id> = store.sending(&chat.thread).map(|it| it.id.clone()).collect();
 
     let mut placed: Vec<(i64, Row)> = Vec::new();
     let mut cards = chat.cards.iter().peekable();
+    let mut status_seed = bot.dori_status.is_some();
     for (item, mine) in &said {
         let at = said_at(item);
         while let Some(card) = cards.next_if(|card| card.created_at.0 <= at) {
             placed.push((card.created_at.0, Row::Card(card.clone())));
         }
+        if !mine && status_seed {
+            status_seed = false;
+            if words(item).is_some_and(|it| crate::dori_status::is_summary(it.text)) {
+                placed.push((at, Row::DoriStatus));
+                continue;
+            }
+        }
         let message = words(item).map(|it| it.message.clone()).unwrap_or_default();
-        let bubble = Bubble { item: item.id.clone(), message, mine: *mine, ..Bubble::default() };
+        let thread = thread_info(&chat.threads, &item.id, &message);
+        let bubble =
+            Bubble { item: item.id.clone(), message, mine: *mine, thread, ..Bubble::default() };
         placed.push((at, Row::Message(bubble)));
     }
     placed.extend(cards.map(|card| (card.created_at.0, Row::Card(card.clone()))));
@@ -199,16 +304,26 @@ fn derive(app: &App, chat: &Chat, bot: &Bot) -> Vec<(String, Row)> {
         rows.push(Row::Sessions(trailing));
     }
 
-    let latest = detail.latest_run();
-    let step = rules::step(detail);
+    let latest = detail.latest_run().filter(|run| !reply_runs.contains(&run.id));
+    let step = scope_step_to_main(
+        rules::step(detail),
+        detail.active_run().map(|run| &run.id),
+        &reply_runs,
+    );
     let last = said.last();
     let is_working = step.is_some();
+    let helmr_dori = t3_prefs::server::is_helmr(app) && bot.dori_status.is_some();
+    let bridge = if sending.is_empty() && helmr_dori { dori_bridge(&chat.inbound) } else { None };
     if sending.is_empty()
+        && bridge.is_none()
         && let Some(status) = status_row(&rows, last.copied(), latest, step)
     {
         rows.push(status);
     }
     rows.extend(sending.into_iter().map(Row::Sending));
+    if let Some(state) = bridge {
+        rows.push(Row::Bridge(state));
+    }
 
     if let (Some(offered), Some(latest)) = (&bot.reply_choices, latest)
         && offered.run_id == latest.id
@@ -241,6 +356,23 @@ fn shown_items<'a, I: Iterator<Item = &'a std::sync::Arc<Item>>>(
         .filter(|item| rules::is_shown(item, hidden, &typed))
         .filter_map(|item| Some((&**item, words(item)?.mine)))
         .collect()
+}
+
+/// The HelmR bridge state of the newest HelmR-sourced inbound row: waiting while Dori has not
+/// answered, failed with the real reason when the push failed, and nothing once it was answered.
+fn dori_bridge(inbound: &[crate::model::InboundItem]) -> Option<BridgeState> {
+    let latest = inbound
+        .iter()
+        .filter(|item| &*item.source == "helmr" && item.parent_id.is_none())
+        .max_by_key(|item| item.received_at.0)?;
+    if matches!(&*latest.status, "answered" | "ignored") {
+        return None;
+    }
+    if latest.dori_push_status.as_deref() == Some("failed") {
+        let error = latest.dori_push_error.clone().filter(|error| !error.trim().is_empty());
+        return Some(BridgeState::Failed(error));
+    }
+    Some(BridgeState::Waiting)
 }
 
 /// The line for what the bot does now. The reply takes its place in the same frame, and a line
@@ -301,6 +433,8 @@ fn key(row: &Row) -> String {
         Row::Stopped(at) => format!("stopped-{at}"),
         Row::Sessions(threads) => format!("sessions-{}", threads[0]),
         Row::Status { .. } => "status".into(),
+        Row::DoriStatus => "dori-status".into(),
+        Row::Bridge(_) => "dori-bridge".into(),
         Row::Choices(run, _) => format!("choices-{run}"),
     }
 }
@@ -474,6 +608,35 @@ mod tests {
     }
 
     #[test]
+    fn dori_bridge_states_follow_the_newest_helmr_inbound_row() {
+        use crate::model::InboundItem;
+        let item =
+            |source: &str, status: &str, push: Option<&str>, error: Option<&str>| InboundItem {
+                source: source.into(),
+                status: status.into(),
+                dori_push_status: push.map(Into::into),
+                dori_push_error: error.map(str::to_string),
+                received_at: t3_store::Timestamp(1),
+                ..InboundItem::default()
+            };
+        assert_eq!(dori_bridge(&[]), None);
+        assert_eq!(dori_bridge(&[item("dori", "new", None, None)]), None);
+        assert_eq!(
+            dori_bridge(&[item("helmr", "seen", Some("queued"), None)]),
+            Some(BridgeState::Waiting)
+        );
+        assert_eq!(
+            dori_bridge(&[item("helmr", "seen", Some("failed"), Some("dori send failed"))]),
+            Some(BridgeState::Failed(Some("dori send failed".into())))
+        );
+        assert_eq!(dori_bridge(&[item("helmr", "answered", Some("queued"), None)]), None);
+        // A thread reply's pending/failed push belongs to its thread panel, not the main timeline.
+        let mut threaded = item("helmr", "seen", Some("failed"), Some("dori send failed"));
+        threaded.parent_id = Some("parent-1".into());
+        assert_eq!(dori_bridge(&[threaded]), None);
+    }
+
+    #[test]
     fn the_status_line_waits_under_the_users_message_unless_they_stopped_it() {
         let mut item = Item::default();
         item.id = "m".into();
@@ -483,5 +646,66 @@ mod tests {
         assert_eq!(status_row(&[Row::Stopped(1)], asked, None, None), None);
         let working = status_row(&[Row::Stopped(1)], asked, None, Some(Step::Thinking));
         assert_eq!(working, Some(Row::Status { step: Some(Step::Thinking), failed: None }));
+    }
+
+    fn message_item(id: &str, parent: Option<&str>, run: Option<&str>) -> Item {
+        let mut item = Item::default();
+        item.id = id.into();
+        item.run_id = run.map(Into::into);
+        match parent {
+            Some(parent) => {
+                item.body = ItemBody::AssistantMessage(t3_store::AssistantMessage {
+                    parent_id: Some(parent.into()),
+                    ..Default::default()
+                });
+            }
+            None => {
+                item.body = ItemBody::UserMessage(Box::new(t3_store::UserMessage {
+                    parent_id: None,
+                    ..Default::default()
+                }));
+            }
+        }
+        item
+    }
+
+    #[test]
+    fn thread_reply_items_never_reach_main_rows_before_the_snapshot_arrives() {
+        // Reopening cached detail: chat.threads is still empty on the first frame, so the parent
+        // link carried by the item itself must keep replies out of the main timeline.
+        let snapshot = HashSet::new();
+        let root = message_item("i-root", None, Some("r-main"));
+        let reply = message_item("i-reply", Some("root-1"), Some("r-thread"));
+        let user_reply = {
+            let mut item = Item::default();
+            item.id = "i-user-reply".into();
+            item.body = ItemBody::UserMessage(Box::new(t3_store::UserMessage {
+                parent_id: Some("root-1".into()),
+                ..Default::default()
+            }));
+            item
+        };
+        assert!(main_timeline_item(&root, &snapshot), "root stays in the main timeline");
+        assert!(!main_timeline_item(&reply, &snapshot), "cached Dori thread answer is hidden");
+        assert!(!main_timeline_item(&user_reply, &snapshot), "cached thread reply is hidden");
+        assert_eq!(reply_parent(&reply), Some(&"root-1".into()));
+        assert_eq!(reply_parent(&root), None);
+    }
+
+    #[test]
+    fn thread_reply_run_does_not_show_main_status_pill() {
+        let reply_run: Id = "r-thread".into();
+        let main_run: Id = "r-main".into();
+        let reply_runs: HashSet<Id> = [reply_run.clone()].into_iter().collect();
+        assert_eq!(
+            scope_step_to_main(Some(Step::Thinking), Some(&reply_run), &reply_runs),
+            None,
+            "a running thread reply must not show Thinking in the main timeline"
+        );
+        assert_eq!(
+            scope_step_to_main(Some(Step::Thinking), Some(&main_run), &reply_runs),
+            Some(Step::Thinking)
+        );
+        assert_eq!(scope_step_to_main(None, Some(&reply_run), &reply_runs), None);
     }
 }

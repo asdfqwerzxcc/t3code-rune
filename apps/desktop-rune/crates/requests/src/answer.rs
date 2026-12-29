@@ -15,6 +15,10 @@ pub struct Draft {
     selected: Vec<String>,
     pub text: TextEdit,
     pub keys: crate::pasted::Keys,
+    /// Per-choice comments on a review card, by the option's answer value.
+    pub notes: HashMap<String, TextEdit>,
+    /// "None of these" was picked on a review card.
+    pub none: bool,
 }
 
 impl Draft {
@@ -28,9 +32,10 @@ impl Draft {
     }
 }
 
-/// The value that answers with an option.
+/// The value that answers with an option. An explicit provider value stays exact; a label-only
+/// option uses its trimmed label everywhere (client, shim validator, timeline read model).
 pub fn value(option: &QuestionOption) -> &str {
-    option.value.as_deref().unwrap_or(&option.label)
+    option.value.as_deref().unwrap_or_else(|| option.label.trim())
 }
 
 pub fn takes_text(question: &Question) -> bool {
@@ -48,14 +53,68 @@ fn offered(question: &Question, wanted: &str) -> Option<String> {
 }
 
 fn is_selected(question: &Question, draft: &Draft, option: &str) -> bool {
-    if takes_text(question) && draft.has_text() {
+    // On a review card the typed text is a shared comment; it never clears the picks.
+    if !question.is_review() && takes_text(question) && draft.has_text() {
         return false;
     }
     offered(question, option).is_some_and(|value| draft.selected.contains(&value))
 }
 
+/// A review card's answer: the version it was written against, what was picked (or `none`),
+/// the per-choice comments and the shared comment.
+fn review_answer(question: &Question, draft: &Draft) -> Option<Value> {
+    let version = question.version.as_deref()?;
+    let picked: Vec<String> = draft
+        .selected
+        .iter()
+        .filter(|picked| {
+            question.options.iter().any(|option| {
+                option.pickable()
+                    && offered(question, value(option)).as_deref() == Some(picked.as_str())
+            })
+        })
+        .cloned()
+        .collect();
+    let allow_text = takes_text(question);
+    let comment = if allow_text { draft.text.text.trim() } else { "" };
+    let none = draft.none && picked.is_empty();
+    // Only a picked choice carries its comment; an unpicked choice or None sends none, and a
+    // card that disallows custom answers sends neither notes nor a shared comment.
+    let notes: Map<String, Value> = if none || !allow_text {
+        Map::new()
+    } else {
+        question
+            .options
+            .iter()
+            .filter_map(|option| {
+                let key = value(option);
+                if !picked.iter().any(|pick| pick == key) {
+                    return None;
+                }
+                let note = draft.notes.get(key)?.text.trim();
+                (!note.is_empty()).then(|| (key.to_owned(), Value::from(note)))
+            })
+            .collect()
+    };
+    if picked.is_empty() && !none && comment.is_empty() && notes.is_empty() {
+        return None;
+    }
+    let mut answer = Map::new();
+    answer.insert("version".into(), Value::from(version));
+    answer.insert("picked".into(), Value::from(picked));
+    answer.insert("none".into(), Value::from(none));
+    if !comment.is_empty() {
+        answer.insert("comment".into(), Value::from(comment));
+    }
+    answer.insert("notes".into(), Value::Object(notes));
+    Some(Value::Object(answer))
+}
+
 /// What to send for one question, or none while it is unanswered.
 fn resolve(question: &Question, draft: &Draft) -> Option<Value> {
+    if question.is_review() {
+        return review_answer(question, draft);
+    }
     // Text cannot stand in for a required number of checked options.
     let needs_picks = question.multi_select
         && question.required == Some(true)
@@ -157,9 +216,27 @@ impl Asking {
 
     /// Picks an option, or lets go of it where several may be picked.
     pub fn pick(&mut self, question: &Question, option: &QuestionOption) -> Option<Picked> {
+        if !option.pickable() {
+            return None;
+        }
         let value = offered(question, value(option))?;
         self.turn += 1;
         let draft = self.draft_mut(question);
+        if question.is_review() {
+            draft.none = false;
+            if !question.multi_select {
+                draft.selected = vec![value.clone()];
+                draft.notes.retain(|key, _| key == &value);
+            } else if let Some(at) = draft.selected.iter().position(|it| *it == value) {
+                draft.selected.remove(at);
+                draft.notes.remove(&value);
+            } else {
+                draft.selected.push(value);
+            }
+            // A review card never submits on a click: the person may still add a per-choice
+            // note or the shared comment before pressing Submit.
+            return Some(Picked { settles: false, set_aside: None });
+        }
         let untouched = question.initial_answer.as_deref() == Some(&draft.text.text);
         let set_aside = (draft.has_text() && !untouched).then(|| draft.text.text.trim().to_owned());
         draft.text = TextEdit::default();
@@ -173,9 +250,46 @@ impl Asking {
         Some(Picked { settles: !question.multi_select, set_aside })
     }
 
-    /// Call after each edit of the page's text. Typing lets go of the options.
+    /// Marks "none of these" on a review card. Picking an option takes it back.
+    pub fn set_none(&mut self, question: &Question, none: bool) -> bool {
+        if !question.is_review() {
+            return false;
+        }
+        self.turn += 1;
+        let draft = self.draft_mut(question);
+        draft.none = none;
+        if none {
+            draft.selected.clear();
+            draft.notes.clear();
+        }
+        true
+    }
+
+    pub fn is_none(&self, question: &Question) -> bool {
+        self.draft(question).none
+    }
+
+    /// The comment on one choice, kept apart from the shared comment.
+    pub fn note<'a>(&'a self, question: &Question, option: &QuestionOption) -> Cow<'a, TextEdit> {
+        let key = value(option);
+        match self.drafts.get(&question.id).and_then(|draft| draft.notes.get(key)) {
+            Some(note) => Cow::Borrowed(note),
+            None => Cow::Owned(TextEdit::default()),
+        }
+    }
+
+    pub fn note_mut(&mut self, question: &Question, option: &QuestionOption) -> &mut TextEdit {
+        let key = value(option).to_owned();
+        self.draft_mut(question).notes.entry(key).or_default()
+    }
+
+    /// Call after each edit of the page's text. Typing lets go of the options, except on a review
+    /// card where the text is a shared comment beside them.
     pub fn typed(&mut self, question: &Question) {
         self.turn += 1;
+        if question.is_review() {
+            return;
+        }
         let draft = self.draft_mut(question);
         if question.initial_answer.is_some() || draft.has_text() {
             draft.selected.clear();
@@ -230,6 +344,24 @@ impl Asking {
         self.page = page - 1;
         self.backwards = true;
         true
+    }
+
+    /// The per-choice comments still unsent, for when a review card goes away without an answer.
+    pub fn unsent_notes(&self, questions: &[Question]) -> Vec<String> {
+        let mut texts = Vec::new();
+        for question in questions {
+            let Some(draft) = self.drafts.get(&question.id) else { continue };
+            for option in &question.options {
+                let note = takes_text(question)
+                    .then(|| draft.notes.get(value(option)).map(|note| note.text.trim()))
+                    .flatten()
+                    .filter(|note| !note.is_empty());
+                if let Some(note) = note {
+                    texts.push(format!("{}: {note}", option.label));
+                }
+            }
+        }
+        texts
     }
 
     /// What was typed on any page, for when the questions go away without an answer.
@@ -393,5 +525,185 @@ mod tests {
         assert!(moved(&asking));
         write(&mut asking, &questions[0], "x");
         assert!(moved(&asking));
+    }
+
+    fn review(id: &str, version: &str, labels: &[&str]) -> Question {
+        Question {
+            id: id.into(),
+            version: Some(version.into()),
+            multi_select: true,
+            ..question(id, labels)
+        }
+    }
+
+    #[test]
+    fn a_review_card_keeps_picks_and_its_shared_comment() {
+        let mut asking = Asking::default();
+        let q = review("design", "v2", &["A", "B"]);
+        asking.pick(&q, &q.options[0]);
+        write(&mut asking, &q, "B is calmer, A is faster");
+        assert!(asking.is_selected(&q, &q.options[0]), "the comment does not clear the pick");
+        assert_eq!(
+            sent(&asking, &q),
+            Some(json!({ "design": {
+                "version": "v2", "picked": ["A"], "none": false,
+                "comment": "B is calmer, A is faster", "notes": {}
+            } }))
+        );
+    }
+
+    #[test]
+    fn a_reference_choice_is_read_only_on_a_review_card() {
+        let mut asking = Asking::default();
+        let mut q = review("design", "v2", &["A", "Reference"]);
+        q.options[1].reference = Some(true);
+        assert!(asking.pick(&q, &q.options[1]).is_none());
+        assert_eq!(sent(&asking, &q), None, "nothing is answered by a reference");
+    }
+
+    #[test]
+    fn a_review_answer_carries_version_none_and_per_choice_notes() {
+        let mut asking = Asking::default();
+        let q = review("design", "v3", &["A", "B"]);
+        asking.pick(&q, &q.options[1]);
+        asking.draft_mut(&q).notes.insert("B".into(), TextEdit::new("  Use this spacing "));
+        asking.draft_mut(&q).notes.insert("A".into(), TextEdit::new("   "));
+        assert_eq!(
+            sent(&asking, &q),
+            Some(json!({ "design": {
+                "version": "v3", "picked": ["B"], "none": false,
+                "notes": { "B": "Use this spacing" }
+            } }))
+        );
+
+        let mut none = Asking::default();
+        assert!(none.set_none(&q, true));
+        assert_eq!(
+            sent(&none, &q),
+            Some(json!({ "design": {
+                "version": "v3", "picked": [], "none": true, "notes": {}
+            } }))
+        );
+    }
+
+    #[test]
+    fn notes_for_unpicked_choices_or_after_none_are_not_sent() {
+        let mut asking = Asking::default();
+        let q = review("design", "v2", &["A", "B"]);
+        asking.pick(&q, &q.options[0]);
+        asking.draft_mut(&q).notes.insert("A".into(), TextEdit::new("Keep A"));
+        asking.draft_mut(&q).notes.insert("B".into(), TextEdit::new("B was never picked"));
+        assert_eq!(
+            sent(&asking, &q),
+            Some(json!({ "design": {
+                "version": "v2", "picked": ["A"], "none": false,
+                "notes": { "A": "Keep A" }
+            } })),
+            "a note on an unpicked option is not submitted"
+        );
+
+        // Unpicking A drops its note as well; the draft no longer has an answer.
+        asking.pick(&q, &q.options[0]);
+        assert!(!asking.draft(&q).notes.contains_key("A"), "unpicking clears the choice's note");
+        assert_eq!(sent(&asking, &q), None);
+
+        // Picking and writing a note, then choosing None of these, sends no note.
+        asking.pick(&q, &q.options[0]);
+        asking.draft_mut(&q).notes.insert("A".into(), TextEdit::new("Keep A"));
+        assert!(asking.set_none(&q, true));
+        assert!(asking.draft(&q).notes.is_empty(), "none clears per-choice notes");
+        assert_eq!(
+            sent(&asking, &q),
+            Some(json!({ "design": {
+                "version": "v2", "picked": [], "none": true, "notes": {}
+            } }))
+        );
+
+        // A single-select card switching choices sends only the new choice's note.
+        let mut single = review("design", "v2", &["A", "B"]);
+        single.multi_select = false;
+        let mut asking = Asking::default();
+        asking.pick(&single, &single.options[0]);
+        asking.draft_mut(&single).notes.insert("A".into(), TextEdit::new("Old choice"));
+        asking.pick(&single, &single.options[1]);
+        asking.draft_mut(&single).notes.insert("B".into(), TextEdit::new("New choice"));
+        assert_eq!(
+            sent(&asking, &single),
+            Some(json!({ "design": {
+                "version": "v2", "picked": ["B"], "none": false,
+                "notes": { "B": "New choice" }
+            } }))
+        );
+    }
+
+    #[test]
+    fn a_review_card_with_custom_answers_disabled_sends_no_comment_or_notes() {
+        let mut asking = Asking::default();
+        let q =
+            Question { allow_custom_answer: Some(false), ..review("design", "v2", &["A", "B"]) };
+        asking.pick(&q, &q.options[0]);
+        write(&mut asking, &q, "not allowed");
+        asking.draft_mut(&q).notes.insert("A".into(), TextEdit::new("not allowed either"));
+        assert_eq!(
+            sent(&asking, &q),
+            Some(json!({ "design": {
+                "version": "v2", "picked": ["A"], "none": false, "notes": {}
+            } })),
+            "allow_custom_answer:false drops the shared comment and per-choice notes"
+        );
+        assert!(asking.unsent_notes(std::slice::from_ref(&q)).is_empty());
+    }
+
+    #[test]
+    fn a_padded_label_only_option_uses_its_trimmed_value_everywhere() {
+        let mut asking = Asking::default();
+        let mut q = review("design", "v2", &["placeholder"]);
+        q.options = vec![QuestionOption { label: " A ".into(), ..Default::default() }];
+        assert_eq!(value(&q.options[0]), "A");
+        asking.pick(&q, &q.options[0]).unwrap();
+        assert!(asking.is_selected(&q, &q.options[0]));
+        asking.draft_mut(&q).notes.insert("A".into(), TextEdit::new("trimmed note"));
+        assert_eq!(
+            sent(&asking, &q),
+            Some(json!({ "design": {
+                "version": "v2", "picked": ["A"], "none": false,
+                "notes": { "A": "trimmed note" }
+            } }))
+        );
+    }
+
+    #[test]
+    fn a_single_select_review_choice_waits_for_submit() {
+        let mut asking = Asking::default();
+        let mut q = review("design", "v2", &["A", "B"]);
+        q.multi_select = false;
+        let picked = asking.pick(&q, &q.options[0]).unwrap();
+        assert!(!picked.settles, "clicking a review option never auto-submits");
+        assert!(asking.is_selected(&q, &q.options[0]));
+    }
+
+    #[test]
+    fn an_unanswered_review_card_cannot_be_submitted() {
+        let asking = Asking::default();
+        let q = review("design", "v2", &["A", "B"]);
+        assert_eq!(sent(&asking, &q), None);
+        assert!(!asking.can_advance(std::slice::from_ref(&q)));
+    }
+
+    #[test]
+    fn per_choice_comments_survive_a_card_that_goes_away() {
+        let mut asking = Asking::default();
+        let q = review("design", "v2", &["A. Auto", "B. One picker"]);
+        asking.note_mut(&q, &q.options[1]).text = "  Keep one button  ".to_owned();
+        assert_eq!(
+            asking.unsent_notes(std::slice::from_ref(&q)),
+            ["B. One picker: Keep one button"]
+        );
+        asking.pick(&q, &q.options[1]);
+        asking.set_none(&q, true);
+        assert!(asking.is_selected(&q, &q.options[1]) == false, "none takes the pick back");
+        assert!(asking.is_none(&q));
+        asking.pick(&q, &q.options[0]);
+        assert!(!asking.is_none(&q), "picking takes none back");
     }
 }

@@ -108,83 +108,48 @@ fn absolute(path: impl Into<PathBuf>) -> PathBuf {
 
 /// The real path of the longest part that exists, so a link into the live home is seen through.
 fn resolve(path: &Path) -> PathBuf {
-    match (path.canonicalize(), path.parent(), path.file_name()) {
+    let resolved = match (path.canonicalize(), path.parent(), path.file_name()) {
         (Ok(real), ..) => real,
         (Err(_), Some(parent), Some(name)) => resolve(parent).join(name),
         _ => path.to_owned(),
-    }
-}
-
-/// What starts the server.
-#[derive(Clone, Debug)]
-pub struct Bundle {
-    pub entry: PathBuf,
-    pub node: Option<PathBuf>,
-    pub resource_monitor: Option<PathBuf>,
-    /// The checkout in development, the T3 home in a packaged app.
-    pub cwd: Option<PathBuf>,
-}
-
-impl Bundle {
-    /// Debug builds run the checkout's server from source. A packaged app carries `resources`
-    /// beside its program (`Resources` in a Mac bundle).
-    pub fn find() -> Self {
-        let monitor = format!("t3-resource-monitor{}", std::env::consts::EXE_SUFFIX);
-        if cfg!(debug_assertions) {
-            let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../..");
-            let root = root.canonicalize().unwrap_or(root);
-            let target = root.join("native/resource-monitor/target");
-            return Self {
-                entry: root.join("server/apps/server/dist/bin.mjs"),
-                node: None,
-                resource_monitor: ["release", "debug"]
-                    .map(|profile| target.join(profile).join(&monitor))
-                    .into_iter()
-                    .find(|path| path.is_file()),
-                cwd: Some(root),
-            };
-        }
-        let program = std::env::current_exe().unwrap_or_default();
-        let folder = program.parent().unwrap_or(Path::new(""));
-        let resources = if cfg!(target_os = "macos") { "../Resources" } else { "resources" };
-        let resources = folder.join(resources);
-        let monitor = resources.join("resource-monitor").join(monitor);
-        let node = resources.join(format!("node{}", std::env::consts::EXE_SUFFIX));
-        Self {
-            entry: resources.join("apps/server/dist/bin.mjs"),
-            node: node.is_file().then_some(node),
-            resource_monitor: monitor.is_file().then_some(monitor),
-            cwd: None,
+    };
+    let mut normalized = PathBuf::new();
+    for component in resolved.components() {
+        if component == std::path::Component::ParentDir {
+            normalized.pop();
+        } else {
+            normalized.push(component.as_os_str());
         }
     }
+    #[cfg(windows)]
+    if let Some(plain) = normalized.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
+        return PathBuf::from(plain);
+    }
+    normalized
 }
 
-/// The real Node program. Version managers put a wrapper on `PATH` that runs Node as a child, and
-/// signals sent to a wrapper would not reach the server.
-pub fn find_node(bundle: &Bundle) -> Result<PathBuf, String> {
-    if let Some(node) = &bundle.node {
-        return Ok(node.clone());
-    }
-    let mut ask = rune::process::command("node");
-    ask.args(["-p", "process.execPath"]).stdin(std::process::Stdio::null());
-    clean_env(&mut ask);
-    let output = ask.output().map_err(|error| format!("could not run node: {error}"))?;
-    let path = PathBuf::from(String::from_utf8_lossy(&output.stdout).trim());
-    if output.status.success() && path.is_file() {
-        return Ok(path);
-    }
-    Err(format!("node did not run: {}", String::from_utf8_lossy(&output.stderr).trim()))
-}
-
-/// Drops what belongs to the server this app may have been started from. That includes
-/// `T3_SERVICE_LAUNCHER_CONTEXT`, which would make a new server act as the installed service.
+/// Drops what belongs to a T3 server this app may have been started from. The HelmR launcher sets
+/// `T3_URL`/`T3_TOKEN` and connects the client directly; child helpers should not inherit them.
 pub fn clean_env(command: &mut Command) {
     for (name, _) in std::env::vars_os() {
         let text = name.to_string_lossy();
-        if ["T3CODE_", "T3_", "OTEL_"].iter().any(|prefix| text.starts_with(prefix)) {
+        if ["T3CODE_", "T3_", "OTEL_", "HELMR_"].iter().any(|prefix| text.starts_with(prefix)) {
             command.env_remove(&name);
         }
     }
+}
+
+/// 32 hex characters that stay the same from their first use on.
+pub fn persistent_id(path: &Path) -> Option<String> {
+    let is_id = |text: &str| text.len() == 32 && text.bytes().all(|b| b.is_ascii_hexdigit());
+    if let Ok(text) = std::fs::read_to_string(path)
+        && is_id(text.trim())
+    {
+        return Some(text.trim().to_owned());
+    }
+    let id = crate::random::hex::<16>();
+    write_private(path, id.as_bytes()).ok()?;
+    Some(id)
 }
 
 #[cfg(test)]
@@ -196,6 +161,30 @@ mod tests {
         assert!(Home::at(real_home()).guarded().is_err());
         assert!(Home::at(real_home().join("userdata/logs/..")).guarded().is_err());
         assert!(Home::at(std::env::temp_dir().join("t3-any")).guarded().is_ok());
+    }
+
+    #[test]
+    fn clean_env_removes_helmr_and_t3_variables() {
+        unsafe {
+            std::env::set_var("HELMR_HOST_BOT_TOKENS", "bot-secret");
+            std::env::set_var("HELMR_HOST_TOKEN", "host-secret");
+            std::env::set_var("T3_TOKEN", "t3-secret");
+        }
+        let mut command = Command::new("unused");
+        clean_env(&mut command);
+        let removed: Vec<String> = command
+            .get_envs()
+            .filter(|(_, value)| value.is_none())
+            .map(|(name, _)| name.to_string_lossy().into_owned())
+            .collect();
+        for name in ["HELMR_HOST_BOT_TOKENS", "HELMR_HOST_TOKEN", "T3_TOKEN"] {
+            assert!(removed.iter().any(|entry| entry == name), "{name} not removed: {removed:?}");
+        }
+        unsafe {
+            std::env::remove_var("HELMR_HOST_BOT_TOKENS");
+            std::env::remove_var("HELMR_HOST_TOKEN");
+            std::env::remove_var("T3_TOKEN");
+        }
     }
 
     #[cfg(unix)]

@@ -2,7 +2,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 
 use crate::add::is_target;
-use crate::health::{Health, Kind, Level, SilenceKind, judge};
+use crate::health::{Health, Kind, Level, Reason, Silence, SilenceKind, judge};
 use crate::live::grants;
 use crate::model::*;
 use crate::state::*;
@@ -131,6 +131,33 @@ fn a_machine_that_is_gone_stays_offline_while_the_server_retries() {
 }
 
 #[test]
+fn a_lan_paired_device_stays_distinct_with_its_connection_state() {
+    let mut lan = card("lan-dev-1", "lan", "LAPTOP", "connecting");
+    lan["connectionState"] = json!("reconnecting");
+    lan["lastSeenMs"] = json!(1_700_000_000_000_i64);
+    lan["address"] = json!("192.168.1.20:51234");
+    lan["snapshot"] = json!({
+        "sampledAt": 1, "cpu": {"count": 8, "utilization": 0.25},
+        "memory": {"totalBytes": 100, "availableBytes": 60},
+        "disks": [{"mount": "C:\\", "freeBytes": 40, "totalBytes": 100, "isT3Storage": true}]
+    });
+    let entries = merge(&[source(
+        "a",
+        "This PC",
+        cards(vec![card("local", "local", "LAPTOP", "online"), lan]),
+    )]);
+    assert_eq!(entries.len(), 2);
+    assert_eq!(entries[0].key, "environment:a");
+    assert_eq!(entries[1].key, "lan:a:lan-dev-1");
+    let paired = entries[1].card.as_ref().unwrap();
+    assert_eq!(paired.kind, CardKind::Lan);
+    assert_eq!(paired.connection_state.as_deref(), Some("reconnecting"));
+    assert_eq!(paired.last_seen_ms, Some(1_700_000_000_000_i64));
+    assert_eq!(paired.address.as_deref(), Some("192.168.1.20:51234"));
+    assert_eq!(entries[1].snapshot(), None);
+}
+
+#[test]
 fn permissions_come_from_the_scopes_a_session_has() {
     let parent = Some("orchestration:operate");
     let older = json!({ "authenticated": true, "auth": {}, "scopes": ["orchestration:operate"] });
@@ -153,4 +180,21 @@ fn ssh_targets_and_reasons() {
         Some("Refused the SSH connection")
     );
     assert_eq!(plain_reason("something new"), None);
+}
+
+#[test]
+fn hc_retry_errors_read_as_a_short_card_status_and_keep_the_raw_cause_for_details() {
+    let raw = "cannot reach <target redacted>: doriface-host connect: desktop-4uklfuj is offline (4404 ×155); next try in 226 s";
+    assert_eq!(crate::words::retry_wait(raw), Some(226));
+    assert_eq!(crate::words::retry_words(226), "3m");
+    assert_eq!(crate::words::retry_words(45), "45s");
+    assert_eq!(crate::words::retry_words(7200), "2h");
+    assert_eq!(crate::words::retry_wait("offline without a retry hint"), None);
+    assert_eq!(crate::words::retry_wait("next try in soon"), None);
+    let mut app = t3_core::App::default();
+    t3_prefs::register_in(&mut app, std::path::Path::new("/nonexistent/t3-machines-test"));
+    let silence = Silence { kind: SilenceKind::Offline, reason: Some(Reason::Error(raw.into())) };
+    assert_eq!(crate::words::silence(&app, &silence), "Offline · retry in 3m");
+    assert_eq!(crate::words::silence_detail(&silence).as_deref(), Some(raw));
+    assert!(!crate::words::silence(&app, &silence).contains("target redacted"));
 }

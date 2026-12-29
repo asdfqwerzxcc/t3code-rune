@@ -1,7 +1,6 @@
 //! Secrets and the proofs made from them.
 
 use std::fmt::Write;
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 
@@ -31,22 +30,7 @@ pub fn sha256_hex(text: &str) -> String {
     to_hex(&Sha256::digest(text.as_bytes()))
 }
 
-/// The bootstrap credential the server accepts now. It changes every twelve hours, so derive it
-/// again for each sign-in. Mirrors `packages/shared/src/desktopBootstrapToken.ts`.
-pub fn bootstrap_token(secret: &str) -> String {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis();
-    bootstrap_token_at(secret, now)
-}
-
-fn bootstrap_token_at(secret: &str, now_ms: u128) -> String {
-    hmac_hex(secret, &format!("t3-desktop-bootstrap:{}", now_ms / 43_200_000))
-}
-
-/// What a server that knows `secret` answers to a readiness challenge.
-pub fn readiness_proof(secret: &str, challenge: &str) -> String {
-    hmac_hex(secret, &format!("t3-desktop-readiness:{challenge}"))
-}
-
+#[cfg(test)]
 fn hmac_hex(key: &str, message: &str) -> String {
     let mut block = [0u8; 64];
     let key = key.as_bytes();

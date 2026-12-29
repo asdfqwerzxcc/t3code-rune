@@ -54,6 +54,7 @@ pub fn section(app: &App, cx: &mut Cx<App>, thread: &ThreadRef, flow: &Workflow)
     );
     let cards = flow.items[..shown].iter().enumerate().map(|(index, item)| deck.card(index, item));
     let fold = (count > queue::VISIBLE_ROWS).then(|| fold_button(app, thread, count, expanded));
+    let resume = crate::is_held(app, thread).then(|| resume_button(app, thread));
     col()
         .key("queue")
         .w_full()
@@ -62,7 +63,20 @@ pub fn section(app: &App, cx: &mut Cx<App>, thread: &ThreadRef, flow: &Workflow)
         .px(8.0)
         .py(6.0)
         .children(cards)
+        .children(resume)
         .children(fold)
+}
+
+fn resume_button(app: &App, thread: &ThreadRef) -> El {
+    let thread = thread.clone();
+    let button = Button::new(t(app, "Resume queue", &[]))
+        .key("queue-resume")
+        .kind(ButtonKind::GhostMuted)
+        .size(ButtonSize::Xs)
+        .lead(Icon::Play)
+        .on_press(move |app, tx| crate::resume(app, tx, &thread))
+        .build(app);
+    row().key("queue-resume-row").self_start().pl(25.0).py(2.0).child(button)
 }
 
 fn card_key(item: &Queued) -> String {

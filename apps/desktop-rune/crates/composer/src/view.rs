@@ -402,7 +402,26 @@ fn actions(app: &App, thread: &ThreadRef) -> Vec<El> {
     {
         actions.push(stop_button(app, thread, stop));
     }
+    let writing = !crate::is_empty(app, thread) || t3_attachments::count(app, thread) > 0;
+    if primary != Primary::Stop && writing && stop::can_stop(app, thread) {
+        actions.push(restart_button(app, thread));
+    }
     actions
+}
+
+fn restart_button(app: &App, thread: &ThreadRef) -> El {
+    let label = t(app, "Restart & send", &[]);
+    let tip = t(app, "Stop the current run and send this message", &[]);
+    let of = thread.clone();
+    Button::icon(Icon::RotateCcw, label)
+        .key("restart-send")
+        .kind(ButtonKind::Secondary)
+        .size(ButtonSize::Md)
+        .pill()
+        .tooltip(tip)
+        .on_press(move |app, tx| send::restart_send(app, tx, &of))
+        .build(app)
+        .transition(motion::pop())
 }
 
 fn stop_button(app: &App, thread: &ThreadRef, state: Option<Stop>) -> El {
@@ -430,6 +449,7 @@ fn send_button(app: &App, thread: &ThreadRef, primary: Primary) -> El {
         Primary::Steer => (Icon::CornerUpRight, "Steer message"),
         Primary::Queue => (Icon::ListPlus, "Queue message"),
         Primary::Update => (Icon::Check, "Update queued message"),
+        Primary::Resume if t3_queue::is_held(app, thread) => (Icon::Play, "Resume queue"),
         Primary::Resume => (Icon::Play, "Resume thread"),
         Primary::Send | Primary::Stop => (Icon::ArrowUp, "Submit message"),
     };

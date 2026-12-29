@@ -51,7 +51,7 @@ fn rows_group_by_what_they_are_to_me() {
     let known = merged(vec![
         row(3, |_| {}),
         row(2, by("octocat")),
-        row(1, |entry| entry.viewer_review_requested = true),
+        row(1, |entry| entry.viewer_review_requested = Some(true)),
     ]);
     let filters = Filters::default();
     let all = scene(&known, &filters);

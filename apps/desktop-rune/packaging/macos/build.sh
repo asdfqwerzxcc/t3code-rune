@@ -13,6 +13,8 @@ trap 'rm -rf "$WORK"' EXIT
 APP="$WORK/dmg/T3 Code Rune.app"
 mkdir -p "$APP/Contents/MacOS"
 install -m 755 "$BINARY" "$APP/Contents/MacOS/t3code"
+install -m 755 "$HOST" "$APP/Contents/MacOS/helmr-host"
+install -m 755 "$SHIM" "$APP/Contents/MacOS/helmr-t3shim"
 # A copy with its own DATA_HOME gets no package type: the published app would drop that setting, so
 # this one never replaces itself with it.
 stage_resources "$APP/Contents/Resources" "$([[ -n ${DATA_HOME:-} ]] || echo mac)"
@@ -38,6 +40,9 @@ IDENTITY=${SIGN_IDENTITY:--}
 SIGN=(codesign --force --options runtime --sign "$IDENTITY")
 if [[ $IDENTITY != - ]]; then SIGN+=(--timestamp); fi
 # Inside out: the app's signature covers the programs in it.
+for helper in "$APP/Contents/MacOS/helmr-host" "$APP/Contents/MacOS/helmr-t3shim"; do
+  "${SIGN[@]}" --entitlements "$HERE/entitlements.plist" "$helper"
+done
 find "$APP/Contents/Resources" -type f -print0 | while IFS= read -r -d '' file; do
   if file -b "$file" | grep -q '^Mach-O'; then
     "${SIGN[@]}" --entitlements "$HERE/entitlements.plist" "$file"

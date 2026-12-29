@@ -93,12 +93,18 @@ fn is_current(app: &App, key: Key, job: u64) -> bool {
 fn send(app: &mut App, tx: &mut Tx, key: Key, job: u64, id: Id, url: &str) {
     let state = app.get::<Attachments>();
     let Some(thread) = state.thread_of(key) else { return };
-    let (Some(environment), Some(handle)) =
-        (app.environments.get(&thread.environment), app.handle.clone())
+    let Some(handle) = app.handle.clone() else {
+        return fail(app, tx, key, "Not connected");
+    };
+    let Some(base) = app
+        .environments
+        .get(&thread.environment)
+        .map(|environment| environment.http_base.trim_end_matches('/').to_owned())
     else {
         return fail(app, tx, key, "Not connected");
     };
-    let url = format!("{}{url}", environment.http_base.trim_end_matches('/'));
+    let url = format!("{base}{url}");
+    let headers = app.server_headers(&thread.environment, "POST", &url);
     let Some(item) = app.get_mut::<Attachments>().item_mut(&thread, key) else { return };
     let State::Uploading(upload) = &mut item.state else { return };
     upload.id = Some(id);
@@ -120,7 +126,7 @@ fn send(app: &mut App, tx: &mut Tx, key: Key, job: u64, id: Id, url: &str) {
     };
     // A thread of its own: a large file on a slow line would hold a shared one for minutes.
     let started = std::thread::Builder::new().name("attachment-upload".into()).spawn(move || {
-        let sent = post(&url, &source, size, &mime, cancel, report);
+        let sent = post(&url, &source, size, &mime, headers, cancel, report);
         handle.update(move |app: &mut App, tx: &mut Tx| {
             if is_current(app, key, job) {
                 finish(app, tx, key, sent);
@@ -144,6 +150,7 @@ fn post(
     source: &Source,
     size: u64,
     mime: &str,
+    headers: Vec<(&'static str, String)>,
     cancel: Arc<AtomicBool>,
     report: impl FnMut(u8) + Send + 'static,
 ) -> Result<(), Stopped> {
@@ -160,15 +167,17 @@ fn post(
         Source::Server => return Err(Stopped::Missing),
     };
     let mut body = Body { bytes, sent: 0, size, shown: 0, started: Instant::now(), cancel, report };
-    let sent = ureq::post(url)
+    let request = ureq::post(url)
         .config()
         .timeout_connect(Some(Duration::from_secs(30)))
         .timeout_send_body(Some(PATIENCE + Duration::from_secs(size / SLOWEST)))
         .timeout_recv_response(Some(PATIENCE))
         .build()
         .header("content-type", mime)
-        .header("content-length", size.to_string())
-        .send(ureq::SendBody::from_reader(&mut body));
+        .header("content-length", size.to_string());
+    let request =
+        headers.into_iter().fold(request, |request, (name, value)| request.header(name, value));
+    let sent = request.send(ureq::SendBody::from_reader(&mut body));
     match sent {
         Ok(_) => Ok(()),
         Err(ureq::Error::StatusCode(status)) => Err(Stopped::Rejected(status)),

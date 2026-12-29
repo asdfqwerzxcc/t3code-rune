@@ -80,8 +80,12 @@ pub fn level(app: &App, level: Level) -> String {
 /// What the machine is, how long it has run, and the environment it is relayed through.
 pub fn summary(app: &App, entry: &Entry) -> String {
     let up = entry.snapshot().map(|it| it.uptime_seconds).filter(|seconds| *seconds > 0);
+    let is_lan = entry.card.as_ref().is_some_and(|card| card.kind == crate::model::CardKind::Lan);
     let parts = [
-        (entry.kind == EntryKind::Ssh).then(|| "SSH".to_owned()),
+        is_lan.then(|| "Direct LAN".to_owned()),
+        (entry.kind == EntryKind::Ssh
+            && entry.card.as_ref().is_none_or(|card| card.connection_state.is_none()))
+        .then(|| "SSH".to_owned()),
         entry.card.as_ref().and_then(|card| card.os_name.clone()),
         up.map(|seconds| t!(app, "Up {duration}", duration = uptime(app, seconds))),
         entry.via.as_ref().map(|name| t!(app, "via {name}", name = name)),
@@ -134,9 +138,9 @@ pub fn problem(app: &App, problem: &Problem) -> String {
         Cause::Disk { name, free, .. } => {
             let free = bytes(app, *free);
             if critical {
-                t!(app, "Disk almost full: {free} left on {name}", free = free, name = name)
+                t!(app, "Disk almost full: {free} free ({name})", free = free, name = name)
             } else {
-                t!(app, "Disk filling up: {free} left on {name}", free = free, name = name)
+                t!(app, "Low disk: {free} free ({name})", free = free, name = name)
             }
         }
         Cause::Heat { celsius: None, .. } => t!(app, "Heat is slowing the CPU"),
@@ -245,6 +249,38 @@ pub(crate) fn plain_reason(error: &str) -> Option<&'static str> {
     }
 }
 
+/// The retry delay an unreachable machine's error names: `next try in 226 s` reads `3m`.
+pub(crate) fn retry_wait(error: &str) -> Option<u64> {
+    let lower = error.to_lowercase();
+    let rest = lower.split("next try in ").nth(1)?.trim_start();
+    let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    let seconds: u64 = digits.parse().ok()?;
+    let unit = rest[digits.len()..].trim_start();
+    if unit.starts_with('s') {
+        Some(seconds)
+    } else if unit.starts_with('m') {
+        Some(seconds * 60)
+    } else if unit.starts_with('h') {
+        Some(seconds * 3600)
+    } else {
+        None
+    }
+}
+
+/// A retry delay as a short word: `45s`, `3m`, `2h`.
+pub(crate) fn retry_words(seconds: u64) -> String {
+    if seconds >= 3600 {
+        format!("{}h", seconds / 3600)
+    } else if seconds >= 60 {
+        format!("{}m", seconds / 60)
+    } else {
+        format!("{}s", seconds)
+    }
+}
+
 /// Why a machine shows no live numbers, in a few words.
 pub fn silence(app: &App, silence: &Silence) -> String {
     let reason = || {
@@ -254,7 +290,11 @@ pub fn silence(app: &App, silence: &Silence) -> String {
             }
             Reason::Error(error) => match plain_reason(error) {
                 Some(plain) => t(app, plain, &[]),
-                None => error.clone(),
+                None => retry_wait(error)
+                    .map(|seconds| {
+                        t!(app, "Offline · retry in {wait}", wait = retry_words(seconds))
+                    })
+                    .unwrap_or_else(|| error.clone()),
             },
         })
     };
@@ -268,10 +308,12 @@ pub fn silence(app: &App, silence: &Silence) -> String {
     }
 }
 
-/// The error as it was worded, where [`silence`] says it more plainly.
-pub fn silence_detail(silence: &Silence) -> Option<&str> {
+/// The raw error behind a short silence title, kept for the machine's details.
+pub fn silence_detail(silence: &Silence) -> Option<String> {
     match silence.reason.as_ref()? {
-        Reason::Error(error) => plain_reason(error).map(|_| error.as_str()),
+        Reason::Error(error) => {
+            (plain_reason(error).is_some() || retry_wait(error).is_some()).then(|| error.clone())
+        }
         Reason::LostServer(_) => None,
     }
 }

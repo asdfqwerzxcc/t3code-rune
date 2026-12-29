@@ -1,0 +1,82 @@
+=== Round 3 failing-first: allow_custom_answer:false and padded label-only values against ecf0688 requests/answer.rs ===
+
+failures:
+
+---- answer::tests::a_review_card_with_custom_answers_disabled_sends_no_comment_or_notes stdout ----
+
+thread 'answer::tests::a_review_card_with_custom_answers_disabled_sends_no_comment_or_notes' (19816) panicked at crates\requests\src\answer.rs:655:9:
+assertion `left == right` failed: allow_custom_answer:false drops the shared comment and per-choice notes
+  left: Some(Object {"design": Object {"version": String("v2"), "picked": Array [String("A")], "none": Bool(false), "comment": String("not allowed"), "notes": Object {"A": String("not allowed either")}}})
+ right: Some(Object {"design": Object {"version": String("v2"), "picked": Array [String("A")], "none": Bool(false), "notes": Object {}}})
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    answer::tests::a_review_card_with_custom_answers_disabled_sends_no_comment_or_notes
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 29 filtered out; finished in 0.02s
+
+error: test failed, to rerun pass `-p t3-requests --lib`
+---
+
+failures:
+
+---- answer::tests::a_padded_label_only_option_uses_its_trimmed_value_everywhere stdout ----
+
+thread 'answer::tests::a_padded_label_only_option_uses_its_trimmed_value_everywhere' (25244) panicked at crates\requests\src\answer.rs:670:9:
+assertion `left == right` failed
+  left: " A "
+ right: "A"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    answer::tests::a_padded_label_only_option_uses_its_trimmed_value_everywhere
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 29 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p t3-requests --lib`
+
+=== Round 3 failing-first: shim allow_custom_answer / label-value rules against ecf0688 ===
+running 1 test
+test tests::review_custom_answer_and_label_value_rules_are_consistent ... FAILED
+
+failures:
+
+---- tests::review_custom_answer_and_label_value_rules_are_consistent stdout ----
+
+thread 'tests::review_custom_answer_and_label_value_rules_are_consistent' (28116) panicked at crates\helmr-t3shim\src\main.rs:8788:9:
+assertion `left == right` failed: label-only value is trimmed
+  left: Null
+ right: "A"
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::review_custom_answer_and_label_value_rules_are_consistent
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 33 filtered out; finished in 0.00s
+
+error: test failed, to rerun pass `-p helmr-t3shim --bin helmr-t3shim`
+
+=== Round 3 failing-first: shared dialog id blocked by other thread's history against ecf0688 ===
+running 1 test
+test tests::failing_first_shared_dialog_id_blocked_by_other_thread_history ... FAILED
+
+failures:
+
+---- tests::failing_first_shared_dialog_id_blocked_by_other_thread_history stdout ----
+helmr-host: created local device identity [redacted]
+helmr-host: event {"type":"event","threadId":"thr-b","event":{"type":"dialog","dialogId":"dialog-shared","method":"question","title":"Design review","message":null,"options":[],"requestId":null,"toolCallId":null,"questions":[{"id":"design","header":"Design","question":"Pick","version":"v2","multiSelect":true,"options":[{"label":"A","value":"A"}]}],"placeholder":null,"prefill":null,"secret":null,"permissionRequest":null}}
+
+thread 'tests::failing_first_shared_dialog_id_blocked_by_other_thread_history' (8756) panicked at crates\helmr-host\src\main.rs:6132:9:
+thread B must not be blocked by thread A history: Err("this review card was already submitted")
+note: run with `RUST_BACKTRACE=1` environment variable to display a backtrace
+
+
+failures:
+    tests::failing_first_shared_dialog_id_blocked_by_other_thread_history
+
+test result: FAILED. 0 passed; 1 failed; 0 ignored; 0 measured; 75 filtered out; finished in 0.13s
+
+error: test failed, to rerun pass `-p helmr-host --bin helmr-host`
