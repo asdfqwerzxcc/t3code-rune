@@ -52,6 +52,7 @@ fn poc_options(repo: &Path, base: &Path) -> Options {
         dori_home: base.join("dori-home"),
         dori_bin: "dori".into(),
         dori_bridge_target: None,
+        dori_send_timeout: inbound::DORI_SEND_TIMEOUT,
         human_token: None,
         bot_tokens: Vec::new(),
     }

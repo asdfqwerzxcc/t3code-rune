@@ -6,7 +6,7 @@
 //! needs into the JSONL protocol of `helmr-host`, which owns thread state and runs the real OmO
 //! engine. It is a side-by-side HelmR adapter: no T3 Node server is started or changed.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::io::{BufRead, BufReader, Cursor, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -281,6 +281,16 @@ fn host_reader(reader: BufReader<TcpStream>, host: Arc<Host>, state: Arc<Mutex<S
                 continue;
             }
         }
+        if value.get("type").and_then(Value::as_str) == Some("terminal_event")
+            && value.get("event").and_then(|event| event.get("type")).and_then(Value::as_str)
+                == Some("resync")
+        {
+            let thread_id = value.get("threadId").and_then(Value::as_str).unwrap_or("").to_string();
+            let terminal_id =
+                value.get("terminalId").and_then(Value::as_str).unwrap_or("").to_string();
+            spawn_terminal_resync(Arc::clone(&host), Arc::clone(&state), thread_id, terminal_id);
+            continue;
+        }
         let frames = {
             let mut state = state.lock().unwrap_or_else(PoisonError::into_inner);
             state.on_host_push(&value);
@@ -295,6 +305,84 @@ fn deliver(frames: Vec<(mpsc::Sender<Value>, Value)>) {
     for (tx, frame) in frames {
         let _ = tx.send(frame);
     }
+}
+
+fn spawn_terminal_resync(
+    host: Arc<Host>,
+    state: Arc<Mutex<ShimState>>,
+    thread_id: String,
+    terminal_id: String,
+) {
+    let key = (thread_id.clone(), terminal_id.clone());
+    let pending_key = format!("{thread_id}\u{1f}{terminal_id}");
+    {
+        let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+        if !guard.terminal_resyncs.insert(key.clone()) {
+            return;
+        }
+        if guard.pending_terminal.contains_key(&pending_key) {
+            guard.terminal_resyncs.remove(&key);
+            return;
+        }
+        guard.pending_terminal.insert(pending_key.clone(), Vec::new());
+    }
+    std::thread::spawn(move || {
+        let request = json!({
+            "type": "terminal_attach",
+            "threadId": thread_id,
+            "terminalId": terminal_id,
+            "cols": 80,
+            "rows": 24,
+            "restartIfNotRunning": false,
+            "resume": false,
+        });
+        let result = host.call(request);
+        let mut guard = state.lock().unwrap_or_else(PoisonError::into_inner);
+        let buffered = guard.pending_terminal.remove(&pending_key).unwrap_or_default();
+        guard.terminal_resyncs.remove(&key);
+        match result {
+            Ok(reply) => {
+                let snapshot = reply
+                    .get("event")
+                    .cloned()
+                    .filter(|event| event.get("type").and_then(Value::as_str) == Some("snapshot"));
+                if let Some(snapshot) = snapshot {
+                    let snapshot_sequence = snapshot
+                        .get("snapshot")
+                        .and_then(|snapshot| snapshot.get("sequence"))
+                        .and_then(Value::as_u64);
+                    guard.deliver_terminal(&thread_id, &terminal_id, snapshot);
+                    for event in buffered {
+                        let covered = snapshot_sequence.is_some_and(|sequence| {
+                            event.get("type").and_then(Value::as_str) == Some("output")
+                                && event
+                                    .get("sequence")
+                                    .and_then(Value::as_u64)
+                                    .is_some_and(|event_sequence| event_sequence <= sequence)
+                        });
+                        if !covered {
+                            guard.deliver_terminal(&thread_id, &terminal_id, event);
+                        }
+                    }
+                } else {
+                    eprintln!(
+                        "helmr-t3shim: terminal resync attach returned no snapshot thread={thread_id} terminal={terminal_id}"
+                    );
+                    for event in buffered {
+                        guard.deliver_terminal(&thread_id, &terminal_id, event);
+                    }
+                }
+            }
+            Err(error) => {
+                eprintln!(
+                    "helmr-t3shim: terminal resync attach failed thread={thread_id} terminal={terminal_id}: {error}"
+                );
+                for event in buffered {
+                    guard.deliver_terminal(&thread_id, &terminal_id, event);
+                }
+            }
+        }
+    });
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1806,6 +1894,9 @@ fn wire_inbound_list(value: Option<&Value>) -> Vec<Value> {
 fn inbound_result_frames(id: &str, reply: Result<Value, String>) -> Vec<Value> {
     match reply {
         Ok(value) if value.get("ok").and_then(Value::as_bool) == Some(true) => {
+            if value.get("pending").and_then(Value::as_bool) == Some(true) {
+                return vec![exit_success(id, json!({ "pending": true }))];
+            }
             vec![exit_success(
                 id,
                 json!({
@@ -6976,6 +7067,7 @@ struct ShimState {
     manager_id: String,
     /// Events for a terminal whose attach snapshot has not been delivered yet.
     pending_terminal: HashMap<String, Vec<Value>>,
+    terminal_resyncs: HashSet<(String, String)>,
     engine: String,
     token: String,
     tickets: HashMap<String, u64>,
@@ -7079,6 +7171,7 @@ impl ShimState {
                 hello.get("pid").and_then(Value::as_u64).unwrap_or(0)
             ),
             pending_terminal: HashMap::new(),
+            terminal_resyncs: HashSet::new(),
             engine: hello.get("engine").and_then(Value::as_str).unwrap_or("omo").to_string(),
             token: token.to_string(),
             tickets: HashMap::new(),
@@ -11294,6 +11387,292 @@ mod tests {
             .cloned()
             .unwrap();
         assert_eq!(sent["grantee"], "dori-bot");
+    }
+
+    #[test]
+    fn inbound_pending_reply_does_not_replace_inbound_snapshot() {
+        let frames = inbound_result_frames(
+            "req-pending",
+            Ok(json!({
+                "ok": true,
+                "pending": true,
+                "item": {"id": "in-1", "status": "new"},
+                "inbound": [{"id": "in-1", "status": "new"}],
+                "unread": 1
+            })),
+        );
+        assert_eq!(frames.len(), 1);
+        let value = &frames[0]["exit"]["value"];
+        assert_eq!(value["pending"], true);
+        assert!(value.get("inbound").is_none(), "{frames:?}");
+        assert!(value.get("item").is_none(), "{frames:?}");
+    }
+
+    #[test]
+    fn host_client_keeps_large_response_and_connection_open() {
+        let (host, client) = fake_host(|request| {
+            if request.get("type").and_then(Value::as_str) == Some("inbound_list_large") {
+                json!({
+                    "type": "inbound_list",
+                    "inbound": [{"id": "in-1", "text": "x".repeat(2 * 1024 * 1024 + 1024)}]
+                })
+            } else {
+                json!({"type": "pong"})
+            }
+        });
+        let hello = json!({
+            "project": { "name": "workspace", "root": "." },
+            "model": "test-model", "engine": "omo", "threads": []
+        });
+        let state = Arc::new(Mutex::new(ShimState::new(&hello, "token")));
+        let reader_state = Arc::clone(&state);
+        let reader_host = Arc::clone(&host);
+        std::thread::spawn(move || {
+            host_reader(
+                BufReader::new(client.try_clone().expect("clone")),
+                reader_host,
+                reader_state,
+            )
+        });
+        let large = host.call(json!({"type": "inbound_list_large"})).unwrap();
+        assert!(
+            large["inbound"][0]["text"].as_str().unwrap().len() > 2 * 1024 * 1024,
+            "shim reads the oversized response intact"
+        );
+        let pong = host.call(json!({"type": "ping"})).unwrap();
+        assert_eq!(pong["type"], "pong", "same shim connection stays open: {pong}");
+    }
+
+    #[test]
+    fn terminal_resync_signal_refetches_and_delivers_snapshot() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("fake host port");
+        let addr = listener.local_addr().expect("address");
+        let (attach_tx, attach_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("shim connects");
+            let resync = json!({
+                "type": "terminal_event",
+                "threadId": "t1",
+                "terminalId": "term1",
+                "event": { "type": "resync", "reason": "output_backlog_overflow" },
+            });
+            let _ = stream.write_all(format!("{resync}\n").as_bytes());
+            let _ = stream.flush();
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let request: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+                let mut reply = if request["type"] == "terminal_attach" {
+                    let _ = attach_tx.send(request.clone());
+                    json!({
+                        "type": "terminal_attach",
+                        "event": {
+                            "type": "snapshot",
+                            "snapshot": {"history": "RESYNCED", "sequence": 7, "cols": 80, "rows": 24},
+                        },
+                    })
+                } else {
+                    json!({"type": "pong"})
+                };
+                reply["id"] = request["id"].clone();
+                if stream.write_all(format!("{reply}\n").as_bytes()).is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+            }
+        });
+        let client = TcpStream::connect(addr).expect("connect fake host");
+        let host = Arc::new(Host::new(&client).expect("host client"));
+        let hello = json!({
+            "project": { "name": "workspace", "root": "." },
+            "model": "test-model", "engine": "omo", "threads": []
+        });
+        let state = Arc::new(Mutex::new(ShimState::new(&hello, "token")));
+        let (client_tx, client_rx) = mpsc::channel();
+        {
+            let mut guard = state.lock().unwrap();
+            guard.clients.push(ClientEntry {
+                id: 9001,
+                tx: Some(client_tx),
+                subs: vec![Sub {
+                    request_id: "req-term".into(),
+                    kind: SubKind::Terminal { thread_id: "t1".into(), terminal_id: "term1".into() },
+                }],
+            });
+        }
+        let reader_state = Arc::clone(&state);
+        let reader_host = Arc::clone(&host);
+        std::thread::spawn(move || {
+            host_reader(
+                BufReader::new(client.try_clone().expect("clone")),
+                reader_host,
+                reader_state,
+            )
+        });
+        let frame = client_rx.recv_timeout(Duration::from_secs(3)).expect("snapshot chunk");
+        assert_eq!(frame["requestId"], "req-term");
+        assert_eq!(frame["values"][0]["type"], "snapshot", "{frame}");
+        assert_eq!(frame["values"][0]["snapshot"]["history"], "RESYNCED", "{frame}");
+        let attach = attach_rx.recv_timeout(Duration::from_secs(3)).expect("resync attach call");
+        assert_eq!(attach["threadId"], "t1");
+        assert_eq!(attach["terminalId"], "term1");
+        assert_eq!(attach["resume"], false);
+        assert_eq!(attach["restartIfNotRunning"], false);
+    }
+
+    #[test]
+    fn terminal_resync_buffers_live_output_until_snapshot_delivered() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("fake host port");
+        let addr = listener.local_addr().expect("address");
+        let (attach_tx, attach_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("shim connects");
+            let resync = json!({
+                "type": "terminal_event",
+                "threadId": "t1",
+                "terminalId": "term1",
+                "event": { "type": "resync", "reason": "output_backlog_overflow" },
+            });
+            let _ = stream.write_all(format!("{resync}\n").as_bytes());
+            let _ = stream.flush();
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let request: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+                let mut reply = if request["type"] == "terminal_attach" {
+                    let _ = attach_tx.send(request.clone());
+                    let covered = json!({
+                        "type": "terminal_event",
+                        "threadId": "t1",
+                        "terminalId": "term1",
+                        "event": { "type": "output", "data": "COVERED", "sequence": 7 },
+                    });
+                    let live = json!({
+                        "type": "terminal_event",
+                        "threadId": "t1",
+                        "terminalId": "term1",
+                        "event": { "type": "output", "data": "LIVE", "sequence": 8 },
+                    });
+                    let _ = stream.write_all(format!("{covered}\n{live}\n").as_bytes());
+                    let _ = stream.flush();
+                    json!({
+                        "type": "terminal_attach",
+                        "event": {
+                            "type": "snapshot",
+                            "snapshot": {"history": "RESYNCED", "sequence": 7, "cols": 80, "rows": 24},
+                        },
+                    })
+                } else {
+                    json!({"type": "pong"})
+                };
+                reply["id"] = request["id"].clone();
+                if stream.write_all(format!("{reply}\n").as_bytes()).is_err() {
+                    break;
+                }
+                let _ = stream.flush();
+            }
+        });
+        let client = TcpStream::connect(addr).expect("connect fake host");
+        let host = Arc::new(Host::new(&client).expect("host client"));
+        let hello = json!({
+            "project": { "name": "workspace", "root": "." },
+            "model": "test-model", "engine": "omo", "threads": []
+        });
+        let state = Arc::new(Mutex::new(ShimState::new(&hello, "token")));
+        let (client_tx, client_rx) = mpsc::channel();
+        {
+            let mut guard = state.lock().unwrap();
+            guard.clients.push(ClientEntry {
+                id: 9002,
+                tx: Some(client_tx),
+                subs: vec![Sub {
+                    request_id: "req-term".into(),
+                    kind: SubKind::Terminal { thread_id: "t1".into(), terminal_id: "term1".into() },
+                }],
+            });
+        }
+        let reader_state = Arc::clone(&state);
+        let reader_host = Arc::clone(&host);
+        std::thread::spawn(move || {
+            host_reader(
+                BufReader::new(client.try_clone().expect("clone")),
+                reader_host,
+                reader_state,
+            )
+        });
+        let snapshot = client_rx.recv_timeout(Duration::from_secs(3)).expect("snapshot first");
+        assert_eq!(snapshot["requestId"], "req-term");
+        assert_eq!(snapshot["values"][0]["type"], "snapshot", "{snapshot}");
+        assert_eq!(snapshot["values"][0]["snapshot"]["sequence"], 7, "{snapshot}");
+        let live =
+            client_rx.recv_timeout(Duration::from_secs(3)).expect("live output after snapshot");
+        assert_eq!(live["values"][0]["type"], "output", "{live}");
+        assert_eq!(live["values"][0]["sequence"], 8, "{live}");
+        assert_eq!(live["values"][0]["data"], "LIVE", "{live}");
+        assert!(
+            client_rx.recv_timeout(Duration::from_millis(100)).is_err(),
+            "outputs covered by snapshot sequence are not replayed"
+        );
+        let attach = attach_rx.recv_timeout(Duration::from_secs(3)).expect("resync attach call");
+        assert_eq!(attach["threadId"], "t1");
+        assert_eq!(attach["terminalId"], "term1");
+    }
+
+    #[test]
+    fn host_reader_survives_broadcast_burst_before_response_on_same_connection() {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("fake host port");
+        let addr = listener.local_addr().expect("address");
+        std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().expect("shim connects");
+            let mut reader = BufReader::new(stream.try_clone().expect("clone"));
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0 {
+                    break;
+                }
+                let request: Value = serde_json::from_str(line.trim()).unwrap_or(Value::Null);
+                for _ in 0..1200 {
+                    if stream.write_all(b"{\"type\":\"ignored_burst\"}\n").is_err() {
+                        return;
+                    }
+                }
+                let reply = json!({"type": "pong", "id": request["id"].clone()});
+                if stream.write_all(format!("{reply}\n").as_bytes()).is_err()
+                    || stream.flush().is_err()
+                {
+                    break;
+                }
+            }
+        });
+        let client = TcpStream::connect(addr).expect("connect fake host");
+        let host = Arc::new(Host::new(&client).expect("host client"));
+        let hello = json!({
+            "project": { "name": "workspace", "root": "." },
+            "model": "test-model", "engine": "omo", "threads": []
+        });
+        let state = Arc::new(Mutex::new(ShimState::new(&hello, "token")));
+        let reader_host = Arc::clone(&host);
+        let reader_state = Arc::clone(&state);
+        std::thread::spawn(move || {
+            host_reader(
+                BufReader::new(client.try_clone().expect("clone")),
+                reader_host,
+                reader_state,
+            )
+        });
+        for _ in 0..2 {
+            let pong = host.call(json!({"type": "ping"})).unwrap();
+            assert_eq!(
+                pong["type"], "pong",
+                "shim stays connected across broadcast bursts: {pong}"
+            );
+        }
     }
 
     #[test]

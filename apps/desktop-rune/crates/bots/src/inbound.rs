@@ -334,6 +334,9 @@ fn select(app: &mut App, tx: &mut Tx, id: &str) {
 }
 
 fn apply(app: &mut App, mut value: Value) -> bool {
+    if value.get("pending").and_then(Value::as_bool) == Some(true) {
+        return false;
+    }
     let Some(list) = value.get_mut("inbound").map(Value::take).filter(Value::is_array) else {
         return false;
     };
