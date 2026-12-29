@@ -8,7 +8,7 @@
 //! `--fixture` swaps the real engine for a deterministic local streamer so the UI transport
 //! can be tested without a model call. Everything else (threads, protocol, UI) is identical.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::PathBuf;
@@ -373,6 +373,7 @@ enum Outbound {
     Line(Arc<str>),
     TextDelta { thread_id: String, delta: String },
     TerminalOutput { thread_id: String, terminal_id: String, data: String, sequence: u64 },
+    TerminalResync { thread_id: String, terminal_id: String },
 }
 
 impl Outbound {
@@ -409,6 +410,9 @@ impl Outbound {
             Self::TextDelta { thread_id, delta } => thread_id.len() + delta.len() + 64,
             Self::TerminalOutput { thread_id, terminal_id, data, .. } => {
                 thread_id.len() + terminal_id.len() + data.len() + 96
+            }
+            Self::TerminalResync { thread_id, terminal_id } => {
+                thread_id.len() + terminal_id.len() + 128
             }
         }
     }
@@ -454,6 +458,13 @@ impl Outbound {
                 }))
                 .unwrap_or_default()
             }
+            Self::TerminalResync { thread_id, terminal_id } => serde_json::to_string(&json!({
+                "type": "terminal_event",
+                "threadId": thread_id,
+                "terminalId": terminal_id,
+                "event": { "type": "resync", "reason": "output_backlog_overflow" },
+            }))
+            .unwrap_or_default(),
         }
     }
 }
@@ -475,6 +486,7 @@ struct ClientQueueState {
     items: VecDeque<QueuedOutbound>,
     bytes: usize,
     oversized_bytes: usize,
+    resync_pending: HashSet<(String, String)>,
     closed: bool,
 }
 
@@ -490,6 +502,9 @@ impl ClientQueueState {
         let mut current = self.items.pop_front()?;
         let current_size = current.item.size();
         self.account_removed(current_size);
+        if let Outbound::TerminalResync { thread_id, terminal_id } = &current.item {
+            self.resync_pending.remove(&(thread_id.clone(), terminal_id.clone()));
+        }
         while let Some(next) = self.items.front() {
             if current.direct
                 || next.direct
@@ -584,6 +599,7 @@ impl ClientQueue {
                 items: VecDeque::new(),
                 bytes: 0,
                 oversized_bytes: 0,
+                resync_pending: HashSet::new(),
                 closed: false,
             }),
             ready: Condvar::new(),
@@ -608,6 +624,12 @@ impl ClientQueue {
     }
 
     fn push(&self, item: Outbound, direct: bool) -> bool {
+        let resync_target = match &item {
+            Outbound::TerminalOutput { thread_id, terminal_id, .. } => {
+                Some((thread_id.clone(), terminal_id.clone()))
+            }
+            _ => None,
+        };
         let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         if state.closed {
             drop(state);
@@ -621,6 +643,11 @@ impl ClientQueue {
             state.push_broadcast(item)
         };
         if accepted {
+            self.ready.notify_one();
+        } else if let Some((thread_id, terminal_id)) = resync_target
+            && state.resync_pending.insert((thread_id.clone(), terminal_id.clone()))
+        {
+            state.push_direct(Outbound::TerminalResync { thread_id, terminal_id });
             self.ready.notify_one();
         }
         accepted
@@ -862,41 +889,71 @@ struct PreparedDoriAnswer {
     response: Value,
 }
 
-const DORI_SEND_MAX_WORKERS: usize = 4;
+const DORI_SEND_QUEUE_DEPTH: usize = 32;
 
-struct DoriSendSlots {
-    active: AtomicUsize,
+enum DoriSendJob {
+    Answer(PreparedDoriAnswer),
+    Chat(PreparedDoriChatSend),
 }
 
-impl DoriSendSlots {
-    fn new() -> Arc<Self> {
-        Arc::new(Self { active: AtomicUsize::new(0) })
-    }
+struct DoriSendQueue {
+    state: Mutex<DoriSendQueueState>,
+    ready: Condvar,
+}
 
-    fn try_acquire(self: &Arc<Self>) -> Option<DoriSendPermit> {
-        loop {
-            let current = self.active.load(Ordering::Acquire);
-            if current >= DORI_SEND_MAX_WORKERS {
-                return None;
-            }
-            if self
-                .active
-                .compare_exchange_weak(current, current + 1, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                return Some(DoriSendPermit { slots: Arc::clone(self) });
-            }
+struct DoriSendQueueState {
+    jobs: VecDeque<DoriSendJob>,
+    reserved: usize,
+}
+
+struct DoriSendReservation {
+    queue: Arc<DoriSendQueue>,
+    active: bool,
+}
+
+impl Drop for DoriSendReservation {
+    fn drop(&mut self) {
+        if self.active {
+            let mut state = self.queue.state.lock().unwrap_or_else(|p| p.into_inner());
+            state.reserved = state.reserved.saturating_sub(1);
         }
     }
 }
 
-struct DoriSendPermit {
-    slots: Arc<DoriSendSlots>,
-}
+impl DoriSendQueue {
+    fn new() -> Self {
+        Self {
+            state: Mutex::new(DoriSendQueueState { jobs: VecDeque::new(), reserved: 0 }),
+            ready: Condvar::new(),
+        }
+    }
 
-impl Drop for DoriSendPermit {
-    fn drop(&mut self) {
-        self.slots.active.fetch_sub(1, Ordering::AcqRel);
+    fn try_reserve(self: &Arc<Self>) -> Option<DoriSendReservation> {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        if state.jobs.len() + state.reserved >= DORI_SEND_QUEUE_DEPTH {
+            return None;
+        }
+        state.reserved += 1;
+        Some(DoriSendReservation { queue: Arc::clone(self), active: true })
+    }
+
+    fn submit(&self, mut reservation: DoriSendReservation, job: DoriSendJob) {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        state.reserved = state.reserved.saturating_sub(1);
+        state.jobs.push_back(job);
+        reservation.active = false;
+        drop(state);
+        self.ready.notify_one();
+    }
+
+    fn next(&self) -> DoriSendJob {
+        let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        loop {
+            if let Some(job) = state.jobs.pop_front() {
+                return job;
+            }
+            state = self.ready.wait(state).unwrap_or_else(|p| p.into_inner());
+        }
     }
 }
 
@@ -1835,6 +1892,13 @@ impl Core {
         let position = self.inbound.outbox_position();
         let entries = self.inbound.drain_reply_outbox();
         if entries.is_empty() {
+            if self.outbox_threads_pending {
+                let saved = self.persist();
+                self.outbox_threads_pending = !saved;
+                if !saved {
+                    return (0, None);
+                }
+            }
             return (0, self.inbound.pending_outbox_compaction());
         }
         let mut applied = 0;
@@ -1863,7 +1927,7 @@ impl Core {
                         let thread = &mut self.threads[index];
                         if let Some(existing) = thread.messages.iter().find(|message| {
                             message.reply_id.as_deref() == Some(out.reply_id.as_str())
-                                || message.id == base_message_id
+                                || (message.role == "assistant" && message.id == base_message_id)
                         }) {
                             appended_id = existing.id.clone();
                         } else {
@@ -3881,7 +3945,7 @@ impl Core {
 struct Shared {
     core: Arc<Mutex<Core>>,
     terminals: Arc<Mutex<terminal::TerminalManager>>,
-    dori_send_slots: Arc<DoriSendSlots>,
+    dori_send_queue: Arc<DoriSendQueue>,
 }
 
 /// Reference passed to the OmO stdout reader thread.
@@ -3894,8 +3958,12 @@ struct EngineFeed {
 impl Shared {
     fn new(opts: Options) -> Self {
         let core = Arc::new(Mutex::new(Core::new(opts)));
-        let dori_send_slots = DoriSendSlots::new();
-        let watcher_slots = Arc::clone(&dori_send_slots);
+        let dori_send_queue = Arc::new(DoriSendQueue::new());
+        let worker_queue = Arc::clone(&dori_send_queue);
+        let worker_core = Arc::clone(&core);
+        let _ = std::thread::Builder::new()
+            .name("helmr-dori-send-queue".into())
+            .spawn(move || run_dori_send_worker(worker_core, worker_queue));
         let broadcast_core = Arc::clone(&core);
         let broadcast: terminal::Broadcast = Arc::new(move |value: Value| {
             let mut core = broadcast_core.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -3934,7 +4002,6 @@ impl Shared {
                     if retry_worker.is_some() {
                         continue;
                     }
-                    let Some(retry_permit) = watcher_slots.try_acquire() else { continue };
                     let batch = {
                         let mut core = watcher_core.lock().unwrap_or_else(|p| p.into_inner());
                         core.prepare_dori_retry_batch(now_ms())
@@ -3945,7 +4012,6 @@ impl Shared {
                     let spawned = std::thread::Builder::new()
                         .name("helmr-dori-retry".into())
                         .spawn(move || {
-                            let _permit = retry_permit;
                             let results = worker_batch
                                 .jobs
                                 .iter()
@@ -3981,7 +4047,7 @@ impl Shared {
                     }
                 }
             });
-        Self { core, terminals, dori_send_slots }
+        Self { core, terminals, dori_send_queue }
     }
 
     fn lock(&self) -> std::sync::MutexGuard<'_, Core> {
@@ -4210,7 +4276,7 @@ impl Shared {
             let feed = Shared {
                 core: Arc::clone(&self.core),
                 terminals: Arc::clone(&self.terminals),
-                dori_send_slots: Arc::clone(&self.dori_send_slots),
+                dori_send_queue: Arc::clone(&self.dori_send_queue),
             };
             let thread_id = thread_id.to_string();
             std::thread::spawn(move || fixture_worker(feed, thread_id, seq, stop));
@@ -5407,65 +5473,46 @@ fn project_summary(project: &projects::Project) -> Value {
     summary
 }
 
-fn spawn_dori_answer_worker(
+fn run_dori_send_worker(core: Arc<Mutex<Core>>, queue: Arc<DoriSendQueue>) {
+    loop {
+        match queue.next() {
+            DoriSendJob::Answer(prepared) => {
+                let route = prepared.plan.execute();
+                let mut core = core.lock().unwrap_or_else(|p| p.into_inner());
+                core.finish_answer_inbound_route(
+                    &prepared.id,
+                    &prepared.clean,
+                    &prepared.action,
+                    route,
+                );
+            }
+            DoriSendJob::Chat(prepared) => {
+                let route =
+                    prepared.plan.as_ref().map(|plan| plan.execute()).map_err(|e| e.clone());
+                let mut core = core.lock().unwrap_or_else(|p| p.into_inner());
+                let _ = core.finish_dori_chat_send(prepared, route);
+            }
+        }
+    }
+}
+
+fn enqueue_dori_answer(
     shared: &Arc<Shared>,
     prepared: PreparedDoriAnswer,
-    permit: DoriSendPermit,
+    reservation: DoriSendReservation,
 ) -> Value {
     let response = prepared.response.clone();
-    let slot = Arc::new(Mutex::new(Some(prepared)));
-    let worker_slot = Arc::clone(&slot);
-    let worker_shared = Arc::clone(shared);
-    let spawned = std::thread::Builder::new().name("helmr-dori-answer".into()).spawn(move || {
-        let _permit = permit;
-        let Some(prepared) = worker_slot.lock().unwrap_or_else(|p| p.into_inner()).take() else {
-            return;
-        };
-        let route = prepared.plan.execute();
-        let mut core = worker_shared.lock();
-        core.finish_answer_inbound_route(&prepared.id, &prepared.clean, &prepared.action, route);
-    });
-    if let Err(error) = spawned
-        && let Some(prepared) = slot.lock().unwrap_or_else(|p| p.into_inner()).take()
-    {
-        let mut core = shared.lock();
-        return core.finish_answer_inbound_route(
-            &prepared.id,
-            &prepared.clean,
-            &prepared.action,
-            inbound::DoriRoute::Failed(format!("could not start dori answer worker: {error}")),
-        );
-    }
+    shared.dori_send_queue.submit(reservation, DoriSendJob::Answer(prepared));
     response
 }
 
-fn start_dori_chat_worker(
+fn enqueue_dori_chat(
     shared: &Arc<Shared>,
     prepared: PreparedDoriChatSend,
-    permit: DoriSendPermit,
+    reservation: DoriSendReservation,
 ) -> Value {
     let response = prepared.pending_response();
-    let slot = Arc::new(Mutex::new(Some(prepared)));
-    let worker_slot = Arc::clone(&slot);
-    let worker_shared = Arc::clone(shared);
-    let spawned = std::thread::Builder::new().name("helmr-dori-send".into()).spawn(move || {
-        let _permit = permit;
-        let Some(prepared) = worker_slot.lock().unwrap_or_else(|p| p.into_inner()).take() else {
-            return;
-        };
-        let route = prepared.plan.as_ref().map(|plan| plan.execute()).map_err(|e| e.clone());
-        let mut core = worker_shared.lock();
-        let _ = core.finish_dori_chat_send(prepared, route);
-    });
-    if let Err(error) = spawned
-        && let Some(prepared) = slot.lock().unwrap_or_else(|p| p.into_inner()).take()
-    {
-        let mut core = shared.lock();
-        return core.finish_dori_chat_send(
-            prepared,
-            Err(format!("could not start dori send worker: {error}")),
-        );
-    }
+    shared.dori_send_queue.submit(reservation, DoriSendJob::Chat(prepared));
     response
 }
 
@@ -6078,15 +6125,15 @@ fn dispatch_until_as(
         "dori_chat_send" => {
             let text = request.get("text").and_then(Value::as_str).unwrap_or("");
             let message_id = request.get("messageId").and_then(Value::as_str);
-            match shared.dori_send_slots.try_acquire() {
+            match shared.dori_send_queue.try_reserve() {
                 None => json!({
                     "type": "dori_chat_send",
                     "ok": false,
                     "error": format!(
-                        "too many concurrent Dori sends (limit {DORI_SEND_MAX_WORKERS}); try again"
+                        "Dori send queue is full (limit {DORI_SEND_QUEUE_DEPTH}); try again"
                     ),
                 }),
-                Some(permit) => {
+                Some(reservation) => {
                     let start = {
                         let mut core = shared.lock();
                         core.start_dori_chat_send_in_thread(text, message_id, None)
@@ -6094,7 +6141,7 @@ fn dispatch_until_as(
                     match start {
                         Ok(DoriChatStart::Immediate(value)) => value,
                         Ok(DoriChatStart::Ready(prepared)) => {
-                            start_dori_chat_worker(shared, prepared, permit)
+                            enqueue_dori_chat(shared, prepared, reservation)
                         }
                         Err(error) => {
                             json!({ "type": "dori_chat_send", "ok": false, "error": error })
@@ -6110,15 +6157,15 @@ fn dispatch_until_as(
             if parent_id.trim().is_empty() {
                 json!({ "type": "dori_thread_send", "ok": false, "error": "parentId is required" })
             } else {
-                match shared.dori_send_slots.try_acquire() {
+                match shared.dori_send_queue.try_reserve() {
                     None => json!({
                         "type": "dori_thread_send",
                         "ok": false,
                         "error": format!(
-                            "too many concurrent Dori sends (limit {DORI_SEND_MAX_WORKERS}); try again"
+                            "Dori send queue is full (limit {DORI_SEND_QUEUE_DEPTH}); try again"
                         ),
                     }),
-                    Some(permit) => {
+                    Some(reservation) => {
                         let start = {
                             let mut core = shared.lock();
                             core.start_dori_chat_send_in_thread(text, message_id, Some(parent_id))
@@ -6126,7 +6173,7 @@ fn dispatch_until_as(
                         match start {
                             Ok(DoriChatStart::Immediate(value)) => value,
                             Ok(DoriChatStart::Ready(prepared)) => {
-                                start_dori_chat_worker(shared, prepared, permit)
+                                enqueue_dori_chat(shared, prepared, reservation)
                             }
                             Err(error) => {
                                 json!({ "type": "dori_thread_send", "ok": false, "error": error })
@@ -6262,13 +6309,13 @@ fn dispatch_until_as(
             match start {
                 AnswerInboundStart::Done(value) => value,
                 AnswerInboundStart::SendDori(prepared) => {
-                    match shared.dori_send_slots.try_acquire() {
-                        Some(permit) => spawn_dori_answer_worker(shared, *prepared, permit),
+                    match shared.dori_send_queue.try_reserve() {
+                        Some(reservation) => enqueue_dori_answer(shared, *prepared, reservation),
                         None => json!({
                             "type": "inbound_reply",
                             "ok": false,
                             "error": format!(
-                                "too many concurrent Dori sends (limit {DORI_SEND_MAX_WORKERS}); try again"
+                                "Dori send queue is full (limit {DORI_SEND_QUEUE_DEPTH}); try again"
                             ),
                         }),
                     }
@@ -6876,15 +6923,15 @@ fn dispatch_until_as(
             let model = nonempty("model");
             let runtime_mode = nonempty("runtimeMode");
             if thread_id == inbound::DORI_BOT_THREAD {
-                match shared.dori_send_slots.try_acquire() {
+                match shared.dori_send_queue.try_reserve() {
                     None => json!({
                         "type": "send_result",
                         "ok": false,
                         "error": format!(
-                            "too many concurrent Dori sends (limit {DORI_SEND_MAX_WORKERS}); try again"
+                            "Dori send queue is full (limit {DORI_SEND_QUEUE_DEPTH}); try again"
                         ),
                     }),
-                    Some(permit) => {
+                    Some(reservation) => {
                         let start = {
                             let mut core = shared.lock();
                             core.start_dori_chat_send_in_thread(text, message_id.as_deref(), None)
@@ -6894,7 +6941,7 @@ fn dispatch_until_as(
                                 json!({ "type": "send_result", "ok": true })
                             }
                             Ok(DoriChatStart::Ready(prepared)) => {
-                                let _ = start_dori_chat_worker(shared, prepared, permit);
+                                let _ = enqueue_dori_chat(shared, prepared, reservation);
                                 json!({ "type": "send_result", "ok": true })
                             }
                             Err(message) => {
@@ -9670,19 +9717,15 @@ fn main() {{
         let deadline = Instant::now() + Duration::from_secs(3);
         let row = loop {
             let row = shared.lock().inbound.list().into_iter().next().unwrap_or(Value::Null);
-            if row.get("doriPushStatus").and_then(Value::as_str) == Some("failed") {
+            if row.get("doriPushStatus").and_then(Value::as_str) == Some("queued") {
                 break row;
             }
-            assert!(Instant::now() < deadline, "timeout was not recorded: {row}");
+            assert!(Instant::now() < deadline, "timeout status was not recorded: {row}");
             std::thread::sleep(Duration::from_millis(20));
         };
         let elapsed = started.elapsed();
-        assert!(
-            row.get("doriPushError")
-                .and_then(Value::as_str)
-                .is_some_and(|error| error.contains("timed out")),
-            "timeout reason is recorded: {row}"
-        );
+        assert!(row["doriPushError"].is_null(), "timeout is treated as queued delivery: {row}");
+        assert!(row["doriPushNextAt"].is_null(), "timed-out send is not auto-retried: {row}");
         assert!(elapsed < Duration::from_secs(2), "hard timeout bounded the send: {elapsed:?}");
         let ticks_after_kill = std::fs::read_to_string(&marker).unwrap_or_default().lines().count();
         std::thread::sleep(Duration::from_millis(200));
@@ -9777,6 +9820,51 @@ fn main() {{
         assert!(!tx.is_closed(), "overflow drops broadcasts without closing the connection");
         assert!(tx.send_line("{\"type\":\"late\"}".to_string()));
         assert_eq!(rx.recv_timeout(Duration::from_secs(1)).unwrap(), "{\"type\":\"late\"}");
+    }
+
+    #[test]
+    fn terminal_overflow_emits_resync_signal_without_dropping_silently() {
+        let (tx, rx) = ClientSender::channel();
+        let mut accepted = 0usize;
+        for seq in 1..=(CLIENT_QUEUE_MAX_ITEMS as u64 + 10) {
+            let pushed = tx.push(Outbound::from_broadcast(&json!({
+                "type": "terminal_event",
+                "threadId": "t1",
+                "terminalId": "term1",
+                "event": { "type": "output", "data": format!("chunk{seq};"), "sequence": seq },
+            })));
+            if pushed {
+                accepted += 1;
+            } else {
+                break;
+            }
+        }
+        assert_eq!(accepted, CLIENT_QUEUE_MAX_ITEMS);
+        assert!(!tx.is_closed(), "terminal overflow keeps connection open for resync");
+        let mut resync = None;
+        let mut outputs = 0usize;
+        while let Some(line) = rx.recv_timeout(Duration::from_secs(1)) {
+            let event: Value = serde_json::from_str(&line).unwrap();
+            if event["type"] == "terminal_event" && event["event"]["type"] == "resync" {
+                resync = Some(event);
+                break;
+            }
+            assert_eq!(event["event"]["type"], "output");
+            outputs += 1;
+        }
+        let resync = resync.expect("overflow must emit a terminal resync signal");
+        assert_eq!(resync["threadId"], "t1");
+        assert_eq!(resync["terminalId"], "term1");
+        assert!(outputs >= CLIENT_QUEUE_MAX_ITEMS - 1, "resync fits within bounded queue");
+        assert!(tx.push(Outbound::from_broadcast(&json!({
+            "type": "terminal_event",
+            "threadId": "t1",
+            "terminalId": "term1",
+            "event": { "type": "output", "data": "after;", "sequence": 9999 },
+        }))));
+        let after: Value =
+            serde_json::from_str(&rx.recv_timeout(Duration::from_secs(1)).unwrap()).unwrap();
+        assert_eq!(after["event"]["sequence"], 9999);
     }
 
     #[test]
@@ -9879,6 +9967,15 @@ fn main() {{
                 parent_id: None,
                 reply_id: None,
             });
+            core.threads[index].messages.push(Message {
+                role: "user".into(),
+                text: "unrelated user message".into(),
+                input_intent: Some("turn_start".into()),
+                at: 2,
+                id: "reply-abc".into(),
+                parent_id: None,
+                reply_id: None,
+            });
         }
         let outbox = core.inbound.reply_outbox_path();
         let line = serde_json::to_string(&json!({
@@ -9895,6 +9992,35 @@ fn main() {{
             thread.messages.iter().filter(|m| m.text == "exact reply").collect();
         assert_eq!(exact.len(), 1, "reply abc is not deduped against reply-abc-def");
         assert_eq!(exact[0].reply_id.as_deref(), Some("abc"));
+        assert_eq!(exact[0].role, "assistant");
+        assert_ne!(exact[0].id, "reply-abc", "user message id reply-abc is not the reply");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn empty_outbox_retries_pending_thread_persist() {
+        let base = std::env::temp_dir().join(format!(
+            "helmr-host-outbox-pending-persist-{}-{}",
+            std::process::id(),
+            now_ms()
+        ));
+        let state_dir = base.join("state");
+        std::fs::create_dir_all(&state_dir).unwrap();
+        let dori_home = base.join("dori-home");
+        std::fs::create_dir_all(dori_home.join("state/inbound")).unwrap();
+        std::fs::write(dori_home.join("roles.json"), r#"{"lead":"hc:t1"}"#).unwrap();
+        let mut opts = test_options("outbox-pending-persist");
+        opts.state_dir = state_dir.clone();
+        opts.dori_home = dori_home;
+        opts.dori_bridge_target = Some("lead".into());
+        let mut core = Core::new(opts);
+        core.ensure_dori_bot_thread();
+        core.outbox_threads_pending = true;
+        let (applied, compaction) = core.poll_dori_replies_locked();
+        assert_eq!(applied, 0);
+        assert!(!core.outbox_threads_pending, "empty outbox retries pending thread persist");
+        assert!(compaction.is_none());
+        assert!(state_dir.join("threads.json").is_file(), "threads persisted on retry");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -10073,9 +10199,9 @@ fn main() {{
     }
 
     #[test]
-    fn parallel_dori_requests_are_capped_and_rejected_over_limit() {
+    fn dori_sends_run_in_submission_order_through_fifo_worker() {
         let base = std::env::temp_dir().join(format!(
-            "helmr-host-dori-cap-{}-{}",
+            "helmr-host-dori-fifo-{}-{}",
             std::process::id(),
             now_ms()
         ));
@@ -10089,64 +10215,59 @@ fn main() {{
         let source = format!(
             r#"use std::io::Write;
 fn main() {{
+  let payload = std::env::args().nth(4).unwrap_or_default();
+  let label = if payload.contains("first") {{
+    "first"
+  }} else if payload.contains("second") {{
+    "second"
+  }} else if payload.contains("third") {{
+    "third"
+  }} else if payload.contains("fourth") {{
+    "fourth"
+  }} else if payload.contains("fifth") {{
+    "fifth"
+  }} else {{
+    "sixth"
+  }};
   if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open({:?}) {{
-    let _ = writeln!(file, "run");
+    let _ = writeln!(file, "start {{label}}");
   }}
-  std::thread::sleep(std::time::Duration::from_millis(1500));
+  let delay = if label == "first" {{ 700 }} else {{ 20 }};
+  std::thread::sleep(std::time::Duration::from_millis(delay));
+  if let Ok(mut file) = std::fs::OpenOptions::new().create(true).append(true).open({:?}) {{
+    let _ = writeln!(file, "end {{label}}");
+  }}
   println!("DELIVERED");
 }}
 "#,
+            marker.to_string_lossy(),
             marker.to_string_lossy()
         );
         build_fake_dori_from_source(&script, &source);
-        let mut opts = test_options("dori-cap");
+        let mut opts = test_options("dori-fifo");
         opts.state_dir = state_dir;
         opts.dori_home = dori_home;
         opts.dori_bin = script.to_string_lossy().into_owned();
         opts.dori_bridge_target = Some("lead".into());
         opts.dori_send_timeout = Duration::from_secs(4);
         let shared = Arc::new(Shared::new(opts));
-        let requests = DORI_SEND_MAX_WORKERS + 4;
-        let mut handles = Vec::new();
-        for index in 0..requests {
-            let shared = Arc::clone(&shared);
-            handles.push(std::thread::spawn(move || {
-                dispatch(
-                    &shared,
-                    &json!({
-                        "type": "dori_chat_send",
-                        "text": format!("parallel {index}"),
-                        "messageId": format!("msg-parallel-{index}"),
-                    }),
-                )
-                .unwrap()
-            }));
-        }
+        let labels = ["first", "second", "third", "fourth", "fifth", "sixth"];
         let mut accepted = Vec::new();
-        let mut rejected = 0usize;
-        for handle in handles {
-            let reply = handle.join().unwrap();
-            if reply.get("ok").and_then(Value::as_bool) == Some(true) {
-                accepted.push(reply["inboundId"].as_str().expect("inboundId").to_string());
-            } else {
-                assert!(
-                    reply
-                        .get("error")
-                        .and_then(Value::as_str)
-                        .unwrap_or("")
-                        .contains("too many concurrent Dori sends"),
-                    "unexpected rejection: {reply}"
-                );
-                rejected += 1;
-            }
+        for (index, label) in labels.iter().enumerate() {
+            let reply = dispatch(
+                &shared,
+                &json!({
+                    "type": "dori_chat_send",
+                    "text": format!("{label} message"),
+                    "messageId": format!("msg-order-{index}"),
+                }),
+            )
+            .unwrap();
+            assert_eq!(reply["ok"], true, "{reply}");
+            assert_eq!(reply["status"], "pending", "{reply}");
+            accepted.push(reply["inboundId"].as_str().expect("inboundId").to_string());
         }
-        assert!(accepted.len() <= DORI_SEND_MAX_WORKERS, "workers capped: {}", accepted.len());
-        assert!(
-            rejected >= requests - DORI_SEND_MAX_WORKERS,
-            "over-cap requests rejected: {rejected}"
-        );
-        assert!(!accepted.is_empty(), "at least one request runs");
-        let deadline = Instant::now() + Duration::from_secs(6);
+        let deadline = Instant::now() + Duration::from_secs(8);
         loop {
             let delivered = {
                 let core = shared.lock();
@@ -10159,11 +10280,19 @@ fn main() {{
             if delivered {
                 break;
             }
-            assert!(Instant::now() < deadline, "accepted parallel sends did not deliver");
+            assert!(Instant::now() < deadline, "queued Dori sends did not deliver");
             std::thread::sleep(Duration::from_millis(20));
         }
-        let runs = std::fs::read_to_string(&marker).unwrap_or_default().lines().count();
-        assert_eq!(runs, accepted.len(), "only accepted requests spawned Dori children");
+        let lines: Vec<String> = std::fs::read_to_string(&marker)
+            .unwrap_or_default()
+            .lines()
+            .map(str::to_string)
+            .collect();
+        let expected: Vec<String> = labels
+            .iter()
+            .flat_map(|label| [format!("start {label}"), format!("end {label}")])
+            .collect();
+        assert_eq!(lines, expected, "single FIFO worker preserves submission order");
         let _ = std::fs::remove_dir_all(&base);
     }
 
@@ -10299,19 +10428,15 @@ fn main() {{
         let deadline = Instant::now() + Duration::from_secs(3);
         let row = loop {
             let row = shared.lock().inbound.list().into_iter().next().unwrap_or(Value::Null);
-            if row.get("doriPushStatus").and_then(Value::as_str) == Some("failed") {
+            if row.get("doriPushStatus").and_then(Value::as_str) == Some("queued") {
                 break row;
             }
-            assert!(Instant::now() < deadline, "tree timeout was not recorded: {row}");
+            assert!(Instant::now() < deadline, "tree timeout status was not recorded: {row}");
             std::thread::sleep(Duration::from_millis(20));
         };
         let elapsed = started.elapsed();
-        assert!(
-            row.get("doriPushError")
-                .and_then(Value::as_str)
-                .is_some_and(|error| error.contains("timed out")),
-            "timeout reason recorded: {row}"
-        );
+        assert!(row["doriPushError"].is_null(), "tree timeout is treated as queued: {row}");
+        assert!(row["doriPushNextAt"].is_null(), "timed-out tree send is not auto-retried: {row}");
         assert!(elapsed < Duration::from_secs(2), "run returned within timeout bound: {elapsed:?}");
         let ticks = std::fs::read_to_string(&marker).unwrap_or_default();
         assert!(ticks.lines().any(|line| line.starts_with('g')), "grandchild ran: {ticks}");

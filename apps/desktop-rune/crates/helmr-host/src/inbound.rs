@@ -321,15 +321,21 @@ fn compact_outbox_file(state_dir: &Path, path: &Path, consumed: u64) -> bool {
     let Some(_lock) = lock_outbox(state_dir) else {
         return false;
     };
-    let Ok(bytes) = fs::read(path) else {
+    let Ok(mut file) = fs::File::open(path) else {
         return false;
     };
-    if (bytes.len() as u64) < consumed {
+    let Ok(metadata) = file.metadata() else {
+        return false;
+    };
+    if metadata.len() < consumed || file.seek(SeekFrom::Start(consumed)).is_err() {
         return false;
     }
-    let tail = bytes[consumed as usize..].to_vec();
+    let mut tail = Vec::new();
+    if file.read_to_end(&mut tail).is_err() {
+        return false;
+    }
     let tmp = state_dir.join(format!("dori-replies.tail-{}", std::process::id()));
-    if fs::write(&tmp, &tail).is_err() {
+    if crate::secure_fs::write_private(&tmp, &tail).is_err() {
         let _ = fs::remove_file(&tmp);
         return false;
     }
@@ -1988,10 +1994,7 @@ fn run_dori_send(
     if status.is_none() {
         drain_pipe_readers(&mut reader_handles, Duration::from_millis(50));
         drop(tree);
-        if dori_inbox_has_text(dori_home, target, text) {
-            return DoriRoute::Queued;
-        }
-        return DoriRoute::Failed(format!("dori send timed out after {} ms", timeout.as_millis()));
+        return DoriRoute::Queued;
     }
     drain_pipe_readers(&mut reader_handles, Duration::from_millis(100));
     let stdout_bytes = stdout_buffer.lock().map(|bytes| bytes.clone()).unwrap_or_default();
