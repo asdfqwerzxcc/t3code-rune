@@ -367,6 +367,8 @@ impl Thread {
 
 const CLIENT_QUEUE_MAX_ITEMS: usize = 1024;
 const CLIENT_QUEUE_MAX_BYTES: usize = 2 * 1024 * 1024;
+const CLIENT_DIRECT_MAX_ITEMS: usize = 128;
+const CLIENT_DIRECT_MAX_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone)]
 enum Outbound {
@@ -521,14 +523,34 @@ impl ClientQueueState {
         Some(current.item)
     }
 
-    fn push_direct(&mut self, item: Outbound) {
+    fn enqueue_resync(&mut self, thread_id: String, terminal_id: String) {
+        if !self.resync_pending.insert((thread_id.clone(), terminal_id.clone())) {
+            return;
+        }
+        let item = Outbound::TerminalResync { thread_id, terminal_id };
+        let size = item.size();
+        self.bytes = self.bytes.saturating_add(size);
+        self.items.push_back(QueuedOutbound { item, direct: true });
+    }
+
+    fn push_direct(&mut self, item: Outbound) -> Option<Vec<(String, String)>> {
         let item_size = item.size();
         let item_oversized = item_size > CLIENT_QUEUE_MAX_BYTES;
+        let direct_items = self.items.iter().filter(|entry| entry.direct).count();
+        let direct_bytes: usize =
+            self.items.iter().filter(|entry| entry.direct).map(|entry| entry.item.size()).sum();
+        if direct_items >= CLIENT_DIRECT_MAX_ITEMS
+            || (direct_items > 0
+                && direct_bytes.saturating_add(item_size) > CLIENT_DIRECT_MAX_BYTES)
+        {
+            return None;
+        }
+        let mut resyncs = Vec::new();
         if item_oversized && self.oversized_bytes == 0 {
             self.bytes = self.bytes.saturating_add(item_size);
             self.oversized_bytes = item_size;
             self.items.push_back(QueuedOutbound { item, direct: true });
-            return;
+            return Some(resyncs);
         }
         loop {
             let backlog_bytes = self.bytes.saturating_sub(self.oversized_bytes);
@@ -542,12 +564,19 @@ impl ClientQueueState {
             };
             let Some(removed) = self.items.remove(position) else { break };
             self.account_removed(removed.item.size());
+            if let Outbound::TerminalOutput { thread_id, terminal_id, .. } = &removed.item {
+                let key = (thread_id.clone(), terminal_id.clone());
+                if !resyncs.contains(&key) {
+                    resyncs.push(key);
+                }
+            }
         }
         self.bytes = self.bytes.saturating_add(item_size);
         if item_oversized {
             self.oversized_bytes = self.oversized_bytes.saturating_add(item_size);
         }
         self.items.push_back(QueuedOutbound { item, direct: true });
+        Some(resyncs)
     }
 
     fn push_broadcast(&mut self, item: Outbound) -> bool {
@@ -636,18 +665,25 @@ impl ClientQueue {
             self.shutdown_socket();
             return false;
         }
-        let accepted = if direct {
-            state.push_direct(item);
-            true
-        } else {
-            state.push_broadcast(item)
-        };
+        if direct {
+            let Some(resyncs) = state.push_direct(item) else {
+                state.closed = true;
+                self.ready.notify_all();
+                drop(state);
+                self.shutdown_socket();
+                return false;
+            };
+            for (thread_id, terminal_id) in resyncs {
+                state.enqueue_resync(thread_id, terminal_id);
+            }
+            self.ready.notify_one();
+            return true;
+        }
+        let accepted = state.push_broadcast(item);
         if accepted {
             self.ready.notify_one();
-        } else if let Some((thread_id, terminal_id)) = resync_target
-            && state.resync_pending.insert((thread_id.clone(), terminal_id.clone()))
-        {
-            state.push_direct(Outbound::TerminalResync { thread_id, terminal_id });
+        } else if let Some((thread_id, terminal_id)) = resync_target {
+            state.enqueue_resync(thread_id, terminal_id);
             self.ready.notify_one();
         }
         accepted
@@ -2778,10 +2814,7 @@ impl Core {
     fn broadcast(&mut self, value: &Value) {
         let outbound = Outbound::from_broadcast(value);
         if self.log_events && logger::enabled() {
-            let bytes = match &outbound {
-                Outbound::Line(line) => line.len(),
-                _ => serde_json::to_string(value).map(|line| line.len()).unwrap_or(0),
-            };
+            let bytes = outbound.size();
             logger::info(&event_log_line(value, bytes));
         }
         self.clients.retain(|client| {
@@ -9717,15 +9750,20 @@ fn main() {{
         let deadline = Instant::now() + Duration::from_secs(3);
         let row = loop {
             let row = shared.lock().inbound.list().into_iter().next().unwrap_or(Value::Null);
-            if row.get("doriPushStatus").and_then(Value::as_str) == Some("queued") {
+            if row.get("doriPushStatus").and_then(Value::as_str) == Some("failed") {
                 break row;
             }
-            assert!(Instant::now() < deadline, "timeout status was not recorded: {row}");
+            assert!(Instant::now() < deadline, "timeout failure was not recorded: {row}");
             std::thread::sleep(Duration::from_millis(20));
         };
         let elapsed = started.elapsed();
-        assert!(row["doriPushError"].is_null(), "timeout is treated as queued delivery: {row}");
-        assert!(row["doriPushNextAt"].is_null(), "timed-out send is not auto-retried: {row}");
+        assert!(
+            row.get("doriPushError")
+                .and_then(Value::as_str)
+                .is_some_and(|error| error.contains("timed out")),
+            "timeout reason is recorded: {row}"
+        );
+        assert!(row["doriPushNextAt"].is_u64(), "failed timeout schedules retry visibility: {row}");
         assert!(elapsed < Duration::from_secs(2), "hard timeout bounded the send: {elapsed:?}");
         let ticks_after_kill = std::fs::read_to_string(&marker).unwrap_or_default().lines().count();
         std::thread::sleep(Duration::from_millis(200));
@@ -9865,6 +9903,75 @@ fn main() {{
         let after: Value =
             serde_json::from_str(&rx.recv_timeout(Duration::from_secs(1)).unwrap()).unwrap();
         assert_eq!(after["event"]["sequence"], 9999);
+    }
+
+    #[test]
+    fn direct_response_evicting_terminal_output_emits_resync() {
+        let (tx, rx) = ClientSender::channel();
+        for seq in 1..=(CLIENT_QUEUE_MAX_ITEMS as u64) {
+            assert!(tx.push(Outbound::from_broadcast(&json!({
+                "type": "terminal_event",
+                "threadId": "t1",
+                "terminalId": "term1",
+                "event": { "type": "output", "data": format!("chunk{seq};"), "sequence": seq },
+            }))));
+        }
+        let response = json!({"type": "direct_response", "id": 77}).to_string();
+        assert!(tx.send_response(response.clone()), "direct response admitted by evicting output");
+        let mut saw_response = false;
+        let mut resync = None;
+        let mut outputs = 0usize;
+        for _ in 0..=CLIENT_QUEUE_MAX_ITEMS + 2 {
+            let Some(line) = rx.recv_timeout(Duration::from_secs(1)) else { break };
+            let value: Value = serde_json::from_str(&line).unwrap();
+            if line == response {
+                saw_response = true;
+            } else if value["type"] == "terminal_event" && value["event"]["type"] == "resync" {
+                resync = Some(value);
+            } else {
+                outputs += 1;
+            }
+            if saw_response && resync.is_some() {
+                break;
+            }
+        }
+        assert!(saw_response, "direct response is delivered");
+        let resync = resync.expect("evicted terminal output must trigger resync");
+        assert_eq!(resync["threadId"], "t1");
+        assert_eq!(resync["terminalId"], "term1");
+        assert_eq!(outputs, CLIENT_QUEUE_MAX_ITEMS - 1, "one queued output was evicted");
+        assert!(!tx.is_closed(), "eviction keeps the connection open for resync");
+    }
+
+    #[test]
+    fn direct_backlog_is_bounded_and_closes_stalled_client() {
+        let (tx, rx) = ClientSender::channel();
+        for index in 0..CLIENT_DIRECT_MAX_ITEMS {
+            assert!(tx.send_response(json!({"type": "r", "index": index}).to_string()));
+        }
+        assert!(
+            !tx.send_response(json!({"type": "overflow"}).to_string()),
+            "direct backlog cap rejects more queued responses"
+        );
+        assert!(tx.is_closed(), "stalled direct response backlog closes the queue");
+        assert!(rx.recv_timeout(Duration::from_secs(1)).is_some(), "queued responses remain");
+        let (bytes_tx, _bytes_rx) = ClientSender::channel();
+        let huge = json!({
+            "type": "inbound_list",
+            "data": "q".repeat(CLIENT_QUEUE_MAX_BYTES),
+        })
+        .to_string();
+        let mut accepted = 0usize;
+        for _ in 0..8 {
+            if bytes_tx.send_response(huge.clone()) {
+                accepted += 1;
+            } else {
+                break;
+            }
+        }
+        assert!(accepted >= 1, "one oversized direct response is admitted");
+        assert!(accepted <= 4, "direct byte cap bounds oversized response backlog: {accepted}");
+        assert!(bytes_tx.is_closed(), "stalled oversized direct backlog closes the queue");
     }
 
     #[test]
@@ -10428,15 +10535,23 @@ fn main() {{
         let deadline = Instant::now() + Duration::from_secs(3);
         let row = loop {
             let row = shared.lock().inbound.list().into_iter().next().unwrap_or(Value::Null);
-            if row.get("doriPushStatus").and_then(Value::as_str) == Some("queued") {
+            if row.get("doriPushStatus").and_then(Value::as_str) == Some("failed") {
                 break row;
             }
-            assert!(Instant::now() < deadline, "tree timeout status was not recorded: {row}");
+            assert!(Instant::now() < deadline, "tree timeout failure was not recorded: {row}");
             std::thread::sleep(Duration::from_millis(20));
         };
         let elapsed = started.elapsed();
-        assert!(row["doriPushError"].is_null(), "tree timeout is treated as queued: {row}");
-        assert!(row["doriPushNextAt"].is_null(), "timed-out tree send is not auto-retried: {row}");
+        assert!(
+            row.get("doriPushError")
+                .and_then(Value::as_str)
+                .is_some_and(|error| error.contains("timed out")),
+            "tree timeout reason is recorded: {row}"
+        );
+        assert!(
+            row["doriPushNextAt"].is_u64(),
+            "failed tree timeout schedules retry visibility: {row}"
+        );
         assert!(elapsed < Duration::from_secs(2), "run returned within timeout bound: {elapsed:?}");
         let ticks = std::fs::read_to_string(&marker).unwrap_or_default();
         assert!(ticks.lines().any(|line| line.starts_with('g')), "grandchild ran: {ticks}");

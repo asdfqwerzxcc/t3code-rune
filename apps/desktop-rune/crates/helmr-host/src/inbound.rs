@@ -301,7 +301,9 @@ fn lock_outbox(state_dir: &Path) -> Option<OutboxLock> {
                     && let Ok(modified) = meta.modified()
                     && modified.elapsed().is_ok_and(|age| age > stale)
                 {
-                    let _ = fs::remove_file(&path);
+                    if fs::remove_file(&path).is_err() || Instant::now() >= deadline {
+                        return None;
+                    }
                     continue;
                 }
                 if Instant::now() >= deadline {
@@ -1994,7 +1996,10 @@ fn run_dori_send(
     if status.is_none() {
         drain_pipe_readers(&mut reader_handles, Duration::from_millis(50));
         drop(tree);
-        return DoriRoute::Queued;
+        if dori_inbox_has_text(dori_home, target, text) {
+            return DoriRoute::Queued;
+        }
+        return DoriRoute::Failed(format!("dori send timed out after {} ms", timeout.as_millis()));
     }
     drain_pipe_readers(&mut reader_handles, Duration::from_millis(100));
     let stdout_bytes = stdout_buffer.lock().map(|bytes| bytes.clone()).unwrap_or_default();
@@ -2854,6 +2859,59 @@ mod tests {
             "an old owner must not remove a replacement lock"
         );
         let _ = fs::remove_file(&path);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn unremovable_stale_outbox_lock_returns_within_deadline() {
+        let dir = temp("outbox-lock-unremovable");
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("dori-replies.lock");
+        #[cfg(windows)]
+        let holder = {
+            use std::os::windows::fs::OpenOptionsExt;
+            let file = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create_new(true)
+                .share_mode(1 | 2)
+                .open(&path)
+                .unwrap();
+            let old = SystemTime::now() - Duration::from_secs(60);
+            file.set_times(fs::FileTimes::new().set_modified(old)).unwrap();
+            file
+        };
+        #[cfg(not(windows))]
+        let holder = {
+            fs::create_dir(&path).unwrap();
+            let handle = fs::File::open(&path).unwrap();
+            let old = SystemTime::now() - Duration::from_secs(60);
+            handle.set_times(fs::FileTimes::new().set_modified(old)).unwrap();
+            handle
+        };
+        let dir_for_thread = dir.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let started = Instant::now();
+        std::thread::spawn(move || {
+            let lock = lock_outbox(&dir_for_thread);
+            let _ = tx.send(lock.is_none());
+        });
+        let returned = rx.recv_timeout(Duration::from_secs(2)).expect("lock_outbox must return");
+        assert!(returned, "unremovable stale lock returns None");
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "wait stays bounded: {:?}",
+            started.elapsed()
+        );
+        drop(holder);
+        #[cfg(windows)]
+        {
+            let _ = fs::remove_file(&path);
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = fs::remove_dir_all(&path);
+        }
         let _ = fs::remove_dir_all(&dir);
     }
 
